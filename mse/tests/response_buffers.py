@@ -1,0 +1,245 @@
+r"""Check response buffers in the Windows MSE host with a loopback fixture.
+
+From WebRust2, run:
+  python mse/tests/response_buffers.py --exe .\mse\target\release\webrust2-mse.exe
+  python mse/tests/response_buffers.py --exe .\mse\target\release\webrust2-mse.exe --stream-uncached 0
+"""
+
+import argparse
+from base64 import b64encode
+from collections import Counter
+from contextlib import contextmanager
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler
+import json
+import math
+import os
+from pathlib import Path
+from queue import Empty, Full, Queue
+import re
+from secrets import token_urlsafe
+from tempfile import TemporaryDirectory, TemporaryFile
+from threading import Thread
+from time import monotonic, sleep
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from host_process import _launch_windows
+from presentation import probe_events
+from telemetry import _LoopbackServer
+
+
+CHUNK = 64 * 1024
+STREAM_SIZE = 6 * CHUNK + 23
+PAYLOADS = {
+    "stream": (STREAM_SIZE, 11, "no-store"),
+    "cache": (CHUNK // 2 + 17, 37, "public, max-age=60"),
+    "integrity": (CHUNK // 2 + 19, 71, "no-store"),
+}
+XHR_ROUTES = {
+    ("GET", ""): "page",
+    ("GET", "first"): "xhr-first",
+    ("GET", "second"): "xhr-second",
+    ("HEAD", "empty"): "xhr-head",
+}
+EXPECTED_REQUESTS = dict.fromkeys((*XHR_ROUTES.values(), *PAYLOADS), 1)
+EXPECTED_REQUESTS["integrity"] = 2
+LAST_STAGE = "fetch-integrity-rejection"
+STAGES = {
+    "xhr-first", "xhr-second", "xhr-head", "fetch-stream", "fetch-cache-fill",
+    "fetch-cache-replay", "fetch-integrity", LAST_STAGE,
+}
+PROBE_ERRORS = {"invalid_sample", "evaluation_failed", "evaluation_timeout", "document_timeout"}
+
+
+@contextmanager
+def serve_fixture(events, hits):
+    manifest = {}
+    bodies = {}
+    for name, (length, seed, cache_control) in PAYLOADS.items():
+        body = bytes((index * 29 + (index >> 8) * 13 + seed) & 255 for index in range(length))
+        bodies[name] = body
+        manifest[name] = {"length": length, "seed": seed, "cacheControl": cache_control}
+    digest = b64encode(sha256(bodies["integrity"]).digest()).decode("ascii")
+    invalid_digest = b64encode(sha256(bodies["cache"]).digest()).decode("ascii")
+    manifest["integrity"]["integrity"] = f"sha256-{digest}"
+    manifest["integrity"]["invalidIntegrity"] = f"sha256-{invalid_digest}"
+    page = Path(__file__).with_name("xhr-buffer.html").read_text(encoding="utf-8")
+    page = page.replace(
+        "<!-- response-buffer-config -->",
+        '<script type="application/json" id="response-buffer-config">'
+        + json.dumps(manifest) + "</script>",
+    ).encode("utf-8")
+    prefix = f"/{token_urlsafe(24)}/"
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            pass
+
+        def do_GET(self):
+            self.respond()
+
+        def do_HEAD(self):
+            self.respond()
+
+        def respond(self):
+            url = urlsplit(self.path)
+            query = parse_qs(url.query, max_num_fields=3)
+            asset = url.path.removeprefix(prefix) if url.path.startswith(prefix) else ""
+            if asset == "index.html" and self.command == "GET" and "result" in query:
+                self.accept_result(query)
+                return
+            if asset in PAYLOADS and self.command == "GET" and not query:
+                name, body = asset, bodies[asset]
+                cache = PAYLOADS[asset][2]
+                content_type = "application/octet-stream"
+            elif asset == "index.html" and (name := XHR_ROUTES.get((self.command, query.get("xhr", [""])[0]))):
+                body, cache, content_type = page, "no-cache", "text/html; charset=utf-8"
+            else:
+                self.send_error(404)
+                return
+
+            hits[name] += 1
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            for offset in range(0, len(body), CHUNK):
+                if offset:
+                    sleep(0.01)
+                self.wfile.write(body[offset:offset + CHUNK])
+
+        def accept_result(self, query):
+            status = query["result"][0]
+            stage = query.get("stage", [""])[0]
+            if status not in {"passed", "failed"} or stage not in STAGES:
+                self.send_error(400)
+                return
+            detail = query.get("detail", [""])[0]
+            event = {"status": status, "stage": stage}
+            if re.fullmatch(r"[A-Za-z0-9 ()_-]{1,120}", detail):
+                event["detail"] = detail
+            try:
+                events.put_nowait(event)
+            except Full:
+                pass
+            # A 204 is outside the stream-only path and contributes no bytes.
+            self.send_response(204)
+            self.end_headers()
+
+    with _LoopbackServer(Handler) as server:
+        worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        worker.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}{prefix}index.html"
+        finally:
+            server.shutdown()
+            server.disconnect_clients()
+            worker.join()
+
+
+def collect(process, events, probe_path, report, enabled, timeout):
+    deadline = monotonic() + timeout
+    offset = 0
+    finished_at = None
+    while (remaining := deadline - monotonic()) > 0:
+        for next_offset, event in probe_events(probe_path, offset):
+            after_page = finished_at is not None and offset >= finished_at
+            offset = next_offset
+            if event.get("event") == "start":
+                configured = event.get("streamUncached")
+                report["streamUncached"] = configured if type(configured) is bool else None
+                if configured is not enabled or event.get("muted") is not True:
+                    return "probe-start-mismatch"
+            elif event.get("event") == "sample":
+                counters = event.get("networkBuffers")
+                expected = report["expectedNetworkBuffers"]
+                if not isinstance(counters, dict) or any(
+                    type(counters.get(key)) is not int or counters[key] < 0 for key in expected
+                ):
+                    return "missing-network-counters"
+                report["networkBuffers"] = {key: counters[key] for key in expected}
+                if after_page:
+                    if "streamUncached" not in report:
+                        return "missing-probe-start"
+                    return "pass" if report["networkBuffers"] == expected else "stream-counter-mismatch"
+            elif event.get("event") == "error" and event.get("code") in PROBE_ERRORS:
+                report["probeError"] = event["code"]
+
+        if (code := process.poll()) is not None:
+            report["exitCode"] = code
+            return "host-exited"
+        interval = min(0.05, remaining)
+        if finished_at is not None:
+            sleep(interval)
+            continue
+        try:
+            report["page"] = events.get(timeout=interval)
+        except Empty:
+            continue
+        if report["page"]["status"] != "passed":
+            return "page-failed"
+        if report["page"]["stage"] != LAST_STAGE:
+            return "incomplete-page-checks"
+        # Only accept a sample written after all of the page's awaits finished.
+        finished_at = probe_path.stat().st_size if probe_path.exists() else 0
+
+    if "streamUncached" not in report:
+        return "missing-probe-start"
+    return "missing-final-probe-sample" if finished_at is not None else "missing-page-result"
+
+
+def run(args, report):
+    events = Queue(maxsize=1)
+    hits = Counter()
+    enabled = args.stream_uncached == "1"
+    with TemporaryDirectory(prefix="webrust2-response-buffers-") as directory, TemporaryFile() as log:
+        probe_path = Path(directory).resolve() / "probe.jsonl"
+        with serve_fixture(events, hits) as url:
+            command = [str(args.exe.resolve()), "--probe", "--muted", "--report", str(probe_path), url]
+            with patch.dict(os.environ, WEBRUST2_STREAM_UNCACHED=args.stream_uncached):
+                with _launch_windows(command, log, True) as process:
+                    status = collect(process, events, probe_path, report, enabled, args.timeout)
+    report["requests"] = dict(hits)
+    if status == "pass" and hits != EXPECTED_REQUESTS:
+        return "origin-request-count-mismatch"
+    return status
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--exe", required=True, type=Path, help="WebRust2 MSE host executable")
+    parser.add_argument("--stream-uncached", choices=("0", "1"), default="1",
+                        help="Enable uncached streaming (default) or run the buffered control")
+    parser.add_argument("--timeout", type=float, default=10, help="Host timeout in seconds")
+    args = parser.parse_args()
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be finite and positive")
+    if os.name != "nt" or not args.exe.is_file():
+        parser.error("--exe must point to a built Windows MSE host")
+
+    report = {"expectedNetworkBuffers": {
+        "streamedResponses": int(args.stream_uncached),
+        "streamedBytes": STREAM_SIZE if args.stream_uncached == "1" else 0,
+    }, "expectedRequests": EXPECTED_REQUESTS}
+    start = monotonic()
+    try:
+        report["status"] = run(args, report)
+    except OSError as error:
+        report.update(status="harness-error", osError=getattr(error, "winerror", error.errno))
+    except (RuntimeError, ValueError):
+        report.update(status="harness-error", detail="The host probe report could not be read")
+    report["elapsedSeconds"] = round(monotonic() - start, 3)
+    print(json.dumps(report, indent=2))
+    if report["status"] == "harness-error":
+        return 2
+    return 0 if report["status"] == "pass" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

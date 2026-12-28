@@ -56,7 +56,7 @@ D:\wr-app\webrust2-mse.exe --probe --lightweight --muted --report "$env:TEMP\ser
 
 The probe samples the main player for up to 15 seconds, or 21 seconds for the focused Twitch player to allow its initial quality switch. In Twitch lightweight mode it accepts typed measurements from the expected official player window, origin and media ID. Its muted check can use the Twitch Play button. It cannot prove exact content identity or identify every ad. VideoPlaybackQuality counts frames reported by the video sink and can miss drops elsewhere. Independent native counters count buffers on the output pads of D3D11 decoders and the optional converter across the host. Confirm continued increases alongside playback time and frame progress.
 
-Adding --memory to a probe requests one Servo memory report. It returns a fixed set of byte categories and a count of reporting JavaScript runtimes. This measurement can affect timing. On recent Windows versions the probe also requests a [default process heap summary](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsummary). Categories can overlap or include nonresident storage and only cover part of process memory. Do not sum them as a working set.
+Adding `--memory` to a probe requests one Servo memory report. It returns byte categories and anonymous counts for each type of reporting JavaScript runtime, including nursery capacity and garbage collection counts. Up to 64 runtime details are recorded. This measurement can affect timing. On recent Windows versions the probe also requests a [default process heap summary](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsummary). Categories can overlap or include nonresident storage and only cover part of process memory. Do not sum them as a working set.
 
 ## Check the player while watching
 
@@ -66,7 +66,7 @@ Private RAM is resident memory private to the process. Commit includes private a
 
 ## Graphics and memory settings
 
-The focused player requests D3D11 decode and color conversion. With the `angle` feature, the producer copies the BGRA frame to a shared texture on the same GPU. The ANGLE device copies it into a local texture imported by WebRender through EGLImage. A keyed mutex protects the shared texture with bounded waits. This trades extra VRAM and GPU copies for avoiding CPU staging. The WGL build uses a separate GPU copy with WGL interop on compatible drivers. The process can keep up to three idle presentation textures. Software paths remain available. For a controlled comparison, set these variables in the standalone host's environment.
+The focused player requests D3D11 decode and color conversion. With the `angle` feature, the producer copies the BGRA frame to a shared texture on the same GPU. The ANGLE device copies it into a local texture imported by WebRender through EGLImage. A keyed mutex protects the shared texture with bounded waits. This trades extra VRAM and GPU copies for avoiding CPU staging. The WGL build uses a separate GPU copy with WGL interop on compatible drivers. When the same slot and frame generation are requested again, the ANGLE path reuses its completed local texture and skips both copies. The process can keep up to three idle presentation textures. Software paths remain available. For a controlled comparison, set these variables in the standalone host's environment.
 
 | Setting | Effect |
 | --- | --- |
@@ -74,6 +74,7 @@ The focused player requests D3D11 decode and color conversion. With the `angle` 
 | `WEBRUST2_D3D11_INTEROP=0` | Disable interop while keeping hardware decode eligible. Add `WEBRUST2_D3D11_CONVERT=1` for GPU color conversion followed by CPU staging. |
 | `WEBRUST2_ALL_PLUGINS=1` | Scan the full private plugin directory. The focused path first tries 38 playback plugins and checks that the necessary decoders and parsers loaded. |
 | `WEBRUST2_COMPACT_JS=0` | Restore optimizing JavaScript, WebAssembly and regular expression compilers and the previous collection thresholds for focused players. The compact default uses the baseline compilers and can increase CPU use. |
+| `WEBRUST2_STREAM_UNCACHED=0` | Keep a duplicate network response for comparison. Focused mode normally streams eligible uncached script requests as chunks. Cached, integrity-checked and preloaded responses retain their normal handling. Probe byte counts are cumulative traffic, not live RAM. |
 | `WEBRUST2_MSE_BACK_SECONDS=6` | Focused default. Trim played groups on new appends during steady playback. A seek to older material may require the site to fetch it again. Set 0 for quota-only eviction. |
 | `WEBRUST2_SEGMENT_HEAP=1` | Build-time option used by Windows CI. Embeds the Windows [segment heap manifest](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype). |
 

@@ -4,7 +4,7 @@
 
 [WebRust2 MSE](mse/README.md) embeds a patched Servo engine in a Rust window and connects MediaSource to GStreamer. It uses each site's official player. Short Windows runs showed AV1 and VP9 hardware decoding on YouTube and H.264 hardware decoding on Twitch. On a Radeon RX 9070 XT the host also presented video through reusable D3D11 textures. The Windows streaming build uses ANGLE for D3D11 compositing, with compact JavaScript enabled for the focused player. The host never starts WebView2. This is an unsandboxed experiment for public test media only. Avoid sign-ins, private links and sensitive data.
 
-**[Download WebRust2 MSE 0.1.0 for Windows x64](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.0)** and follow the [verification and installation instructions](mse/package/INSTALL.md). Open a public video or channel from the installed folder. Use the provider's Play control if playback does not start.
+**[Download WebRust2 MSE 0.1.1 for Windows x64](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.1)** and follow the [verification and installation instructions](mse/package/INSTALL.md). Open a public video or channel from the installed folder. Use the provider's Play control if playback does not start.
 
 ~~~powershell
 ./webrust2-mse.exe --lightweight 'https://www.youtube.com/watch?v=8aGhZQkoFbQ'
@@ -13,7 +13,18 @@
 
 Press **F8** to show memory readings in the title bar. Press it again to turn off the monitor. Sampling pauses while the window is minimized.
 
-### What changed on a Radeon RX 9070 XT
+### WebRust2 MSE 0.1.1 on a Radeon RX 9070 XT
+
+This release reuses unchanged frames on redraw, frees a redundant response buffer after JavaScript receives an ArrayBuffer and streams eligible uncached requests without retaining a second response body. Use Astra 0.1.16 for browser integration. Older Astra builds pin a different executable.
+
+| Official player | Private RAM | Private commit | Dedicated VRAM | Shared GPU memory | Decoded frames reported by the player |
+|---|---:|---:|---:|---:|---:|
+| YouTube, 720p AV1 | 207.3 | 513.9 | 277.0 | 6.8 | 320 |
+| Twitch, 1080p H.264 | 314.0 | 596.0 | 255.2 | 13.8 | 476 |
+
+The [Windows package](https://github.com/FahadArfin/WebRust2/actions/runs/52245829156) ran both official players with advancing video, hardware decode, zero reported drops, no CPU readbacks by the video bridge and no detected Chromium process. The values are in MiB, using three one-second playback samples per process. The small differences from 0.1.0 went in opposite directions. Live content and startup timing vary, so these runs cannot establish a consistent RAM saving from the new changes.
+
+### How 0.1.0 compared with the WGL compositor
 
 On this Windows 11 system the largest measured change came from switching Servo composition from WGL to ANGLE on D3D11. Both builds already had D3D11 video decoding and a GPU presentation bridge. The release also uses smaller JavaScript nurseries for focused players.
 

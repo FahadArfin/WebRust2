@@ -27,6 +27,17 @@ The JSON report records event checks, buffered intervals, dimensions and media c
 
 Exit codes are 0 for successful requested checks, 1 for a failed or incomplete host run and 2 for setup errors. Use `--json PATH` to save the report. `--host-log PATH` preserves stdout and stderr in a new file. Keep logs local.
 
+## Response memory and correctness
+
+Run both modes against the same installed Windows host. Each check uses an isolated desktop and an ephemeral HTTP server bound to loopback. It checks repeated XHR ArrayBuffer access, detachment, reuse and an empty HEAD response. It compares every byte of a 393,239-byte uncached response, verifies cache replay without a second origin fetch and checks acceptance and rejection of integrity metadata. Only the uncached response should count toward the streaming counter when enabled.
+
+~~~powershell
+python mse/tests/response_buffers.py --exe $exe --stream-uncached 0
+python mse/tests/response_buffers.py --exe $exe --stream-uncached 1
+~~~
+
+The counter measures traffic that avoided a redundant response body. The fixture does not estimate resident RAM savings.
+
 ## GPU presentation and timing
 
 These short Windows checks run on a private desktop. Point `$exe` to the installed or staged MSE executable. FFmpeg needs libx264 and libaom-av1. The presentation tests read a small set of backbuffer pixels from a synthetic loopback document, check their layout and motion and require increasing decoder and interop counters. They report a failure or missing evidence if the driver lacks the requested hardware path.

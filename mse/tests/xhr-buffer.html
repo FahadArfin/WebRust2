@@ -2,11 +2,17 @@
 <meta charset="utf-8">
 <title>XHR ArrayBuffer check pending</title>
 <pre id="result">Pending</pre>
+<!-- response-buffer-config -->
 <script>
 'use strict';
 
+class FixtureError extends Error {}
+
+const config = document.getElementById('response-buffer-config');
+let stage = 'xhr-first';
+
 function check(condition, message) {
-  if (!condition) throw new Error(message);
+  if (!condition) throw new FixtureError(message);
 }
 
 function request(xhr, method, sequence, onDone) {
@@ -51,9 +57,9 @@ function request(xhr, method, sequence, onDone) {
       checkCompletion(event);
       resolve(body);
     });
-    xhr.onerror = () => reject(new Error('XHR network error'));
-    xhr.onabort = () => reject(new Error('XHR aborted'));
-    xhr.ontimeout = () => reject(new Error('XHR timed out'));
+    xhr.onerror = () => reject(new FixtureError('XHR network error'));
+    xhr.onabort = () => reject(new FixtureError('XHR aborted'));
+    xhr.ontimeout = () => reject(new FixtureError('XHR timed out'));
     const url = new URL(location.href);
     url.searchParams.set('xhr', sequence);
     xhr.open(method, url);
@@ -63,23 +69,75 @@ function request(xhr, method, sequence, onDone) {
   });
 }
 
+async function checkFetch(name, fixture, cache) {
+  let response;
+  try {
+    response = await fetch(name, {
+      mode: 'same-origin', cache, integrity: fixture.integrity || '',
+    });
+  } catch (error) {
+    throw new FixtureError('Fetch rejected (' + error.name + ')');
+  }
+  check(response.status === 200, 'Unexpected fetch status ' + response.status);
+  check(response.headers.get('Content-Type') === 'application/octet-stream',
+    'Unexpected Content-Type');
+  check(response.headers.get('Cache-Control') === fixture.cacheControl, 'Unexpected Cache-Control');
+  check(response.headers.get('Content-Length') === String(fixture.length),
+    'Unexpected Content-Length');
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  check(bytes.length === fixture.length, 'Unexpected fetch body length ' + bytes.length);
+  for (let index = 0; index < bytes.length; index++) {
+    if (bytes[index] !== ((index * 29 + (index >>> 8) * 13 + fixture.seed) & 255)) {
+      throw new FixtureError('Unexpected byte at offset ' + index);
+    }
+  }
+}
+
 async function run() {
   const xhr = new XMLHttpRequest();
   const first = await request(xhr, 'GET', 'first', buffer => {
     check(new Uint8Array(buffer)[0] === 60, 'Unexpected first response bytes');
     if (typeof buffer.transfer === 'function') {
-      buffer.transfer();
-      check(buffer.byteLength === 0, 'Transfer did not detach the first response');
+      const transferred = buffer.transfer();
+      check(new Uint8Array(transferred)[0] === 60, 'Transfer changed the first response');
     } else {
-      new Uint8Array(buffer)[0] = 0;
+      const channel = new MessageChannel();
+      channel.port1.postMessage(buffer, [buffer]);
+      channel.port1.close();
+      channel.port2.close();
     }
+    check(buffer.byteLength === 0, 'Transfer did not detach the first response');
   });
+  stage = 'xhr-second';
   await request(xhr, 'GET', 'second', buffer => {
     check(buffer !== first && new Uint8Array(buffer)[0] === 60, 'Reused XHR returned stale bytes');
   });
+  stage = 'xhr-head';
   await request(xhr, 'HEAD', 'empty', buffer => {
     check(buffer.byteLength === 0, 'HEAD returned response bytes');
+    check(Number(xhr.getResponseHeader('Content-Length')) > 0, 'Missing HEAD Content-Length');
   });
+
+  if (!config) return;
+  const fixtures = JSON.parse(config.textContent);
+  stage = 'fetch-stream';
+  await checkFetch('stream', fixtures.stream, 'no-store');
+  stage = 'fetch-cache-fill';
+  await checkFetch('cache', fixtures.cache, 'default');
+  stage = 'fetch-cache-replay';
+  await checkFetch('cache', fixtures.cache, 'default');
+  stage = 'fetch-integrity';
+  await checkFetch('integrity', fixtures.integrity, 'no-store');
+  stage = 'fetch-integrity-rejection';
+  let rejected = false;
+  try {
+    await fetch('integrity', {
+      mode: 'same-origin', cache: 'no-store', integrity: fixtures.integrity.invalidIntegrity,
+    });
+  } catch (error) {
+    rejected = error instanceof TypeError;
+  }
+  check(rejected, 'Invalid integrity digest did not reject with TypeError');
 }
 
 function finish(status, detail) {
@@ -88,8 +146,14 @@ function finish(status, detail) {
   document.getElementById('result').textContent = title + (detail ? '\n' + detail : '');
   const url = new URL(location.href);
   url.searchParams.set('result', status);
+  if (config) {
+    url.searchParams.set('stage', stage);
+    if (detail) url.searchParams.set('detail', detail);
+  }
   fetch(url, { cache: 'no-store' }).catch(() => {});
 }
 
-run().then(() => finish('passed'), error => finish('failed', error.message));
+run().then(() => finish('passed'), error => {
+  finish('failed', error instanceof FixtureError ? error.message : 'Unexpected error (' + error.name + ')');
+});
 </script>
