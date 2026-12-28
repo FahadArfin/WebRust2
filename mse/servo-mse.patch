@@ -6881,7 +6881,7 @@ index 12b3b0b9fbda8cf97afac09bc4bd860f5f2fa819..05597316e140a7083ab2865af946af1a
                      if network_error == NetworkError::DecompressionError {
                          response.termination_reason = Some(TerminationReason::Fatal);
 diff --git a/components/net/http_cache.rs b/components/net/http_cache.rs
-index 75d8758bdddb90589aba576292e3eebeb630fd4d..944c968453662e5536517fe6155c18e0b3d55bf6 100644
+index 75d8758bdddb90589aba576292e3eebeb630fd4d..064fe788b3018e6b83f5a6bc7f9478562afcb970 100644
 --- a/components/net/http_cache.rs
 +++ b/components/net/http_cache.rs
 @@ -9,7 +9,7 @@
@@ -7102,7 +7102,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..944c968453662e5536517fe6155c18e0
  
          if request.method != Method::GET {
              // Only Get requests are cached.
-@@ -1234,21 +1316,57 @@ impl<'a> CachedResourcesOrGuard<'a> {
+@@ -1234,21 +1316,61 @@ impl<'a> CachedResourcesOrGuard<'a> {
          };
  
          match self {
@@ -7119,15 +7119,19 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..944c968453662e5536517fe6155c18e0
 +                if let Some((limit, capacity)) = body_bytes_per_url.zip(compact_body_capacity) {
 +                    let status = response.status.try_code();
 +                    let content_range = response.headers.get(header::CONTENT_RANGE);
-+                    // A matching completed representation supersedes the old one even
-+                    // when the new body is too large to retain. Keep distinct byte ranges.
++                    // A full response supersedes matching partials even when its body
++                    // cannot be retained. A partial supersedes only the same byte range.
 +                    cached_resources.retain(|resource| {
++                        let stored_status = resource.status.try_code();
++                        let replaces_status = stored_status == status
++                            || (status == Some(StatusCode::OK)
++                                && stored_status == Some(StatusCode::PARTIAL_CONTENT));
 +                        let same_range = status != Some(StatusCode::PARTIAL_CONTENT)
 +                            || content_range.is_some_and(|range| {
 +                                resource.metadata.headers.read().get(header::CONTENT_RANGE)
 +                                    == Some(range)
 +                            });
-+                        resource.status.try_code() != status
++                        !replaces_status
 +                            || !same_range
 +                            || !resource.vary_header_matches(&request.headers)
 +                    });
@@ -7171,7 +7175,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..944c968453662e5536517fe6155c18e0
                  if placeholder_guard
                      .insert(std::sync::Arc::new(TokioRwLock::new(vec![entry_resource])))
                      .is_err()
-@@ -1262,10 +1380,232 @@ impl<'a> CachedResourcesOrGuard<'a> {
+@@ -1262,10 +1384,280 @@ impl<'a> CachedResourcesOrGuard<'a> {
      /// If the guard is a value, return it as a mut reference. If the guard is a guard, return None
      pub fn try_as_mut(&mut self) -> Option<&mut Vec<CachedResource>> {
          match self {
@@ -7181,9 +7185,9 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..944c968453662e5536517fe6155c18e0
              },
 -            CachedResourcesOrGuard::Guard(_) => None,
 +            CachedResourcesOrGuard::Guard(..) => None,
-         }
-     }
- }
++        }
++    }
++}
 +
 +#[cfg(test)]
 +mod tests {
@@ -7342,6 +7346,54 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..944c968453662e5536517fe6155c18e0
 +    }
 +
 +    #[tokio::test]
++    async fn compact_cache_full_response_supersedes_matching_media_range() {
++        for replay_discarded in [false, true] {
++            let cache = cache();
++            let limit = cache.body_bytes_per_url.unwrap();
++            let generation = cache.deferred_admission_generation().unwrap();
++            let (mut request, mut partial) = resource("media", ResponseBody::Done(vec![1]));
++            request
++                .headers
++                .insert(header::RANGE, "bytes=0-0".parse().unwrap());
++            partial.status = StatusCode::PARTIAL_CONTENT.into();
++            partial.headers.insert(
++                header::CONTENT_RANGE,
++                format!("bytes 0-0/{limit}").parse().unwrap(),
++            );
++            partial
++                .headers
++                .insert(header::CONTENT_TYPE, "video/mp4".parse().unwrap());
++            cache
++                .store_completed(&request, &partial, generation, false)
++                .await;
++            let key = CacheKey::new(&request);
++            assert_eq!(cache.entries.get(&key).unwrap().read().await.len(), 1);
++
++            let full_body = if replay_discarded {
++                vec![]
++            } else {
++                vec![2; limit]
++            };
++            let (request, mut full) = resource("media", ResponseBody::Done(full_body));
++            full.headers
++                .insert(header::CONTENT_TYPE, "video/mp4".parse().unwrap());
++            cache
++                .store_completed(&request, &full, generation, replay_discarded)
++                .await;
++
++            let entry = cache.entries.get(&key).unwrap();
++            let stored = entry.read().await;
++            if replay_discarded {
++                assert!(stored.is_empty());
++            } else {
++                assert_eq!(stored.len(), 1);
++                assert_eq!(stored[0].status, StatusCode::OK);
++                assert_eq!(*stored[0].body.lock(), ResponseBody::Done(vec![2; limit]));
++            }
+         }
+     }
++
++    #[tokio::test]
 +    async fn compact_cache_drops_superseded_body_when_replacement_is_oversized() {
 +        let cache = cache();
 +        let limit = cache.body_bytes_per_url.unwrap();
@@ -7405,9 +7457,9 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..944c968453662e5536517fe6155c18e0
 +                .is_none()
 +        );
 +    }
-+}
+ }
 diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
-index cd37583373b575aae5ad2566cdc9c6743a427388..f0f4545e02fd8726d9e75b215cde511dd2f4f80f 100644
+index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9f9aaf91e 100644
 --- a/components/net/http_loader.rs
 +++ b/components/net/http_loader.rs
 @@ -5,7 +5,7 @@
@@ -7766,7 +7818,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..f0f4545e02fd8726d9e75b215cde511d
          possible_length.saturating_mul(multiplier)
      } else {
          // We don't know the length, so we fallback to something to still
-@@ -2412,50 +2657,162 @@
+@@ -2412,50 +2657,178 @@
      }
      .min(pref!(network_max_content_length) as usize);
      let _ = done_sender.send(Data::ContentLength(prealloc_size));
@@ -7841,7 +7893,23 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..f0f4545e02fd8726d9e75b215cde511d
 +        };
 +
 +        let receive = async {
-+            while let Some(chunk) = stream.try_next().await? {
++            loop {
++                // Stop polling the decoder while every credit is held.
++                // This worker is the only acquirer, so a released credit
++                // stays available for the next payload.
++                if let Some(budget) = &budget
++                    && budget.available_permits() == 0
++                {
++                    drop(
++                        budget
++                            .acquire()
++                            .await
++                            .expect("response payload budget is never closed"),
++                    );
++                }
++                let Some(chunk) = stream.try_next().await? else {
++                    break;
++                };
 +                if cancellation_listener.cancelled() {
 +                    return Err(abort());
 +                }
@@ -7968,7 +8036,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..f0f4545e02fd8726d9e75b215cde511d
                  #[cfg(feature = "devtools")]
                  send_response_values_to_devtools(
                      Some(headers),
-@@ -2467,7 +2824,7 @@
+@@ -2467,7 +2840,7 @@
                  );
                  timing_ptr2.set_attribute(ResourceAttribute::ResponseEnd);
                  let _ = done_sender2.send(Data::Done);
@@ -8246,7 +8314,7 @@ index c0678eb9877bc8bb9d7ddc49cbe610dc1a6453d2..2bdb24ccc36ce3c575c1e9a33804628a
                      return true;
                  }
 diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
-index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..0f65be6ee1db6b5d1f34b73e1e2e3c43ebe16da6 100644
+index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc29d08a13 100644
 --- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
 +++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
 @@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
@@ -9022,7 +9090,82 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..0f65be6ee1db6b5d1f34b73e1e2e3c43
                  enter_auto_realm(cx, &**elem)
              },
          };
-@@ -4095,8 +4262,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -3903,7 +4070,15 @@ impl BufferedDataSource {
+         self.locked.set(locked)
+     }
+ 
+-    fn add_buffer_to_queue(&mut self, buffer: DataBuffer) {
++    fn push_buffer(
++        &mut self,
++        player: &Arc<Mutex<dyn Player>>,
++        buffer: DataBuffer,
++    ) -> Result<(), PlayerError> {
++        if !self.locked.get() && self.buffers.is_empty() {
++            return Self::write_to_player(player, buffer);
++        }
++
+         debug_assert_ne!(
+             self.buffers.back(),
+             Some(&DataBuffer::EndOfStream),
+@@ -3911,6 +4086,7 @@ impl BufferedDataSource {
+         );
+ 
+         self.buffers.push_back(buffer);
++        self.process_into_player_from_queue(player)
+     }
+ 
+     fn process_into_player_from_queue(
+@@ -3923,28 +4099,35 @@ impl BufferedDataSource {
+         }
+ 
+         while let Some(buffer) = self.buffers.pop_front() {
+-            match buffer {
+-                DataBuffer::Payload(payload) => {
+-                    if let Err(error) = player.lock().unwrap().push_data(payload) {
+-                        warn!("Could not push input data to player: {error:?}");
+-                        return Err(error);
+-                    }
+-                },
+-                DataBuffer::EndOfStream => {
+-                    if let Err(error) = player.lock().unwrap().end_of_stream() {
+-                        warn!("Could not signal EOS to player: {error:?}");
+-                        return Err(error);
+-                    }
+-                },
++            // After startup or seeking, the unlocked path can pass new buffers
++            // straight through. Release the deque allocation with the last pop.
++            if self.buffers.is_empty() {
++                self.buffers = VecDeque::new();
+             }
++            Self::write_to_player(player, buffer)?;
+         }
+ 
+         Ok(())
+     }
+ 
++    fn write_to_player(
++        player: &Arc<Mutex<dyn Player>>,
++        buffer: DataBuffer,
++    ) -> Result<(), PlayerError> {
++        let player = player.lock().unwrap();
++        match buffer {
++            DataBuffer::Payload(payload) => player.push_data(payload).inspect_err(|error| {
++                warn!("Could not push input data to player: {error:?}");
++            }),
++            DataBuffer::EndOfStream => player.end_of_stream().inspect_err(|error| {
++                warn!("Could not signal EOS to player: {error:?}");
++            }),
++        }
++    }
++
+     fn reset(&mut self) {
+         self.locked.set(true);
+-        self.buffers.clear();
++        self.buffers = VecDeque::new();
+     }
+ }
+ 
+@@ -4095,8 +4278,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
              current_fetch_context.set_origin_clean(cors_status == CorsStatus::Safe);
          }
  
@@ -9033,7 +9176,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..0f65be6ee1db6b5d1f34b73e1e2e3c43
          {
              // For range requests we get the size of the media asset from the Content-Range
              // header. Otherwise, we get it from the Content-Length header.
-@@ -4109,8 +4276,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4109,8 +4292,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
              };
  
              // We only set the expected input size if it changes.
@@ -9044,7 +9187,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..0f65be6ee1db6b5d1f34b73e1e2e3c43
              {
                  self.expected_content_length = Some(content_length);
              }
-@@ -4129,8 +4296,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4129,8 +4312,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
              warn!("Could not set player seekable {:?}", e);
          }
  
@@ -9055,7 +9198,21 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..0f65be6ee1db6b5d1f34b73e1e2e3c43
                  .player
                  .borrow()
                  .as_ref()
-@@ -4227,8 +4394,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4178,9 +4361,10 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+ 
+             if let Err(e) = {
+                 let mut data_source = current_fetch_context.data_source().borrow_mut();
+-                data_source.add_buffer_to_queue(DataBuffer::Payload(payload.to_vec()));
+-                data_source
+-                    .process_into_player_from_queue(element.player.borrow().as_ref().unwrap())
++                data_source.push_buffer(
++                    element.player.borrow().as_ref().unwrap(),
++                    DataBuffer::Payload(payload.to_vec()),
++                )
+             } {
+                 // If we are pushing too much data and we know that we can
+                 // restart the download later from where we left, we cancel
+@@ -4227,8 +4411,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
                  // start and stop positions without the total size of the stream is not
                  // possible. As fallback the media player perform seek with BYTES format
                  // and initiate seek request via "seek-data" callback with required offset.
@@ -9066,7 +9223,23 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..0f65be6ee1db6b5d1f34b73e1e2e3c43
                          .player
                          .borrow()
                          .as_ref()
-@@ -4299,8 +4466,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4240,11 +4424,10 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+                     warn!("Could not set player input size {:?}", e);
+                 }
+ 
+-                let mut data_source = current_fetch_context.data_source().borrow_mut();
+-
+-                data_source.add_buffer_to_queue(DataBuffer::EndOfStream);
+-                let _ = data_source
+-                    .process_into_player_from_queue(element.player.borrow().as_ref().unwrap());
++                let _ = current_fetch_context.data_source().borrow_mut().push_buffer(
++                    element.player.borrow().as_ref().unwrap(),
++                    DataBuffer::EndOfStream,
++                );
+             }
+ 
+             // Step 1. Fire an event named progress at the media element.
+@@ -4299,8 +4482,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
  
          // Whether the current fetch request was cancelled due to a network or decoding error, or
          // was aborted by the user.
@@ -9077,7 +9250,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..0f65be6ee1db6b5d1f34b73e1e2e3c43
          {
              return false;
          }
-@@ -4396,9 +4563,66 @@ impl HTMLMediaElementEventHandler {
+@@ -4396,9 +4579,66 @@ impl HTMLMediaElementEventHandler {
          }
  
          match event {
@@ -10608,7 +10781,7 @@ index 0000000000000000000000000000000000000000..03030b8d38b0074b16c11ad8b93d9b1c
 +    }
 +}
 diff --git a/components/script/dom/workers/dedicatedworkerglobalscope.rs b/components/script/dom/workers/dedicatedworkerglobalscope.rs
-index 21e01027ecbb16530474b2056ec25a025e676fdc..c0007dbc80480bbed549ee125f6e057289cecc0b 100644
+index 21e01027ecbb16530474b2056ec25a025e676fdc..35772a7d3ff66c9dd15577bd65d21034af40fd28 100644
 --- a/components/script/dom/workers/dedicatedworkerglobalscope.rs
 +++ b/components/script/dom/workers/dedicatedworkerglobalscope.rs
 @@ -633,6 +633,7 @@ impl DedicatedWorkerGlobalScope {
@@ -10619,6 +10792,28 @@ index 21e01027ecbb16530474b2056ec25a025e676fdc..c0007dbc80480bbed549ee125f6e0572
                              }
                          },
                          reporter_name,
+@@ -641,6 +642,12 @@ impl DedicatedWorkerGlobalScope {
+                     );
+                 }
+ 
++                // Discard undelivered startup messages before tearing down the runtime.
++                dedicated_worker_global_scope
++                    .queued_worker_tasks
++                    .borrow_mut()
++                    .clear();
++
+                 // Drop worker rAF state before destroying the JS runtime.
+                 dedicated_worker_global_scope.clear_animation_frame_callbacks_and_unregister();
+                 global_scope.tear_down();
+@@ -914,7 +921,7 @@ impl DedicatedWorkerGlobalScope {
+     }
+ 
+     pub(crate) fn fire_queued_messages(&self, cx: &mut JSContext) {
+-        let queue: Vec<_> = self.queued_worker_tasks.borrow_mut().drain(..).collect();
++        let queue = std::mem::take(&mut *self.queued_worker_tasks.borrow_mut());
+         for msg in queue {
+             if self.upcast::<WorkerGlobalScope>().is_closing() {
+                 return;
 diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
 index a062abfa4bbdf439652c7ef8846717026cf59b80..d059efc7634d33584435416254583e3e4bc21cf1 100644
 --- a/components/script/dom/workers/workerglobalscope.rs

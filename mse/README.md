@@ -15,9 +15,15 @@ Use the [Windows installation instructions](package/INSTALL.md). Run these comma
 
 YouTube receives the [desktop app identity](https://developers.google.com/youtube/terms/required-minimum-functionality) only on the official initial embed request. Twitch receives its [player iframe](https://dev.twitch.tv/docs/embed/video-and-clips/) inside an ephemeral loopback document. A bounded local listener serves this one document on 127.0.0.1 and closes with the host. Only validated YouTube video and Twitch channel or recording URLs enter lightweight mode. Without that switch, the standalone host opens the public page directly.
 
+### Media memory and diagnostics in 0.1.10
+
+A full HTTP response now retires matching cached partial responses. The network reader waits when all media queue credits are in use. Progressive video can send data directly to a ready decoder and release drained queue storage. Dedicated workers release their startup message buffers after dispatch or shutdown.
+
+For diagnostic runs, a visible player overlay can set `blockedReason` to `ad`, `consent`, `error`, `gate` or `dialog`. These labels describe matched controls. They do not confirm what content a player delivered. The probe records no message text and takes no action on the overlay.
+
 ### Compact JavaScript experiments
 
-Version 0.1.9 accepts one optional `--compact-gc` setting before the URL with `--lightweight`. The `malloc` setting reduces the initial allocation threshold from 12 to 8 MiB. The `nursery` setting reduces the young generation limit from 4 to 2 MiB. The `growth` setting reduces low-frequency heap growth from 150% to 130%. They can increase collection time or CPU usage. None of the three changes is enabled by default. The host records the selected mode as `compactGc` in its startup diagnostic.
+Version 0.1.9 accepts one optional `--compact-gc` setting before the URL with `--lightweight`. The `malloc` setting reduces the initial allocation threshold from 12 to 8 MiB. The `nursery` setting reduces the young generation limit from 4 to 2 MiB. The `growth` setting reduces low-frequency heap growth from 150% to 130%. They can increase collection time or CPU usage. None of the three changes is enabled by default. When a playback report is requested, its start record includes the selected mode as `compactGc`.
 
 Keep the player, rendition, startup collection, cache and graphics settings fixed when comparing runs. Compare steady private resident memory, commit, CPU, playback progress and frame drops. Report dedicated GPU usage separately. Memory diagnostics can also count fully active and inactive documents without recording URLs.
 

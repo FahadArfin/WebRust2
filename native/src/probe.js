@@ -27,15 +27,25 @@
         return style.display !== 'none' && style.visibility === 'visible' &&
             Number(style.opacity) > 0 && rect.width > 0 && rect.height > 0;
     };
-    const obstacles = youtube
-        ? 'ytd-consent-bump-v2-lightbox, #movie_player.ad-showing, #movie_player.ad-interrupting,' +
-          '.ytp-ad-player-overlay, .ytp-error, ytd-enforcement-message-view-model, ytd-player-error-message-renderer'
-        : '[data-a-target="video-ad-label"], [data-a-target="player-overlay-content-gate"],' +
-          '[data-a-target="player-overlay-mature"], [data-a-target="content-classification-gate"],' +
-          '[data-a-target="player-overlay-error-message"], [data-test-selector="ad-banner-default-text"]';
-    const blocked = Array.from(document.querySelectorAll(
-        obstacles + ', [role="dialog"], [role="alertdialog"], dialog[open], [aria-modal="true"]'
-    )).some(visible);
+    const blockers = youtube ? [
+        ['consent', 'ytd-consent-bump-v2-lightbox'],
+        ['ad', '#movie_player.ad-showing, #movie_player.ad-interrupting, .ytp-ad-player-overlay'],
+        ['error', '.ytp-error, ytd-player-error-message-renderer'],
+        ['gate', 'ytd-enforcement-message-view-model'],
+    ] : [
+        ['ad', '[data-a-target="video-ad-label"], [data-test-selector="ad-banner-default-text"]'],
+        ['error', '[data-a-target="player-overlay-error-message"]'],
+        ['gate', '[data-a-target="player-overlay-content-gate"], [data-a-target="player-overlay-mature"], ' +
+            '[data-a-target="content-classification-gate"]'],
+    ];
+    // Prefer provider markers when the same UI also matches a generic dialog.
+    blockers.push(['dialog', '[role="dialog"], [role="alertdialog"], dialog[open], [aria-modal="true"]']);
+    const visibleBlockers = Array.from(document.querySelectorAll(
+        blockers.map(([, selector]) => selector).join(', ')
+    )).filter(visible);
+    const blocked = visibleBlockers.length > 0;
+    const blockedReason = blockers.find(([, selector]) =>
+        visibleBlockers.some(node => node.matches(selector)))?.[0];
     const candidates = Array.from(document.querySelectorAll(youtube
         ? '#movie_player video.html5-main-video'
         : __CHILD__ ? 'video' : '.video-player video, [data-a-target="video-player"] video')).filter(visible);
@@ -89,5 +99,5 @@
         };
     }
     return JSON.stringify({ __proto__: null, mse, mseMp4, mseWebm, videoCount, video,
-        expectedDocument, primary, blocked, issues: Number(self.__wr2ProbeIssues) >>> 0 });
+        expectedDocument, primary, blocked, blockedReason, issues: Number(self.__wr2ProbeIssues) >>> 0 });
 })()

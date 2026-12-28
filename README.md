@@ -2,22 +2,42 @@
 
 ## Native YouTube and Twitch playback on Windows
 
-[WebRust2 MSE](mse/README.md) embeds a patched Servo engine in a Rust window and connects MediaSource to GStreamer. It uses each site's official player. Short Windows runs showed AV1 and VP9 hardware decoding on YouTube and H.264 hardware decoding on Twitch. On a Radeon RX 9070 XT the host also presented video through reusable D3D11 textures. The Windows streaming build uses ANGLE for D3D11 compositing, with compact JavaScript enabled for the focused player. The host never starts WebView2. This is an unsandboxed experiment for public test media only. Avoid sign-ins, private links and sensitive data.
+[WebRust2 MSE](mse/README.md) embeds a patched Servo engine in a Rust window and connects MediaSource to GStreamer for official YouTube and Twitch playback. On supported Windows hardware it can use D3D11 video decoding and ANGLE compositing. The standalone host runs with your Windows permissions. Use public test media and avoid sign-ins or private links. Availability, playback quality and decoder selection depend on the site, stream and driver.
 
-**[Download WebRust2 MSE 0.1.3 for Windows x64](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.3)** and follow the [verification and installation instructions](mse/package/INSTALL.md). Open a public video or channel from the installed folder. Use the provider's Play control if playback does not start.
+Both packages require x64 PowerShell 7.3 or later for installation. Verify the ZIP against its release checksum before extracting it. Run the installer commands below from the matching extracted package. Click the site's Play button if prompted.
+
+### Astra Browser 0.1.19 integration
+
+Astra 0.1.19 verifies and launches the pinned **WebRust2 MSE 0.1.8** executable and private runtime. The installer creates `WebRust2\mse` in the Astra directory and requires that target to be absent. [Download 0.1.8 and its checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8) · [Verification and installation](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.8/mse/package/INSTALL.md)
 
 ~~~powershell
-./webrust2-mse.exe --lightweight 'https://www.youtube.com/watch?v=8aGhZQkoFbQ'
-./webrust2-mse.exe --lightweight 'https://www.twitch.tv/crittervision'
+$astra = Read-Host 'Directory containing the Astra 0.1.19 astra.exe'
+.\install.ps1 -AstraDirectory $astra
+& (Join-Path $astra 'astra.exe') --webrust2-mse 'https://www.youtube.com/watch?v=8aGhZQkoFbQ'
 ~~~
 
-Press **F8** to show memory readings in the title bar. Press it again to turn off the monitor. Sampling pauses while the window is minimized.
+Short 0.1.8 runs on a Radeon RX 9070 XT recorded advancing YouTube AV1 and Twitch H.264 playback with hardware decode and zero reported drops. ANGLE sampled converted D3D11 textures without copies or CPU readbacks at that handoff. [0.1.8 release measurements](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.8#short-playback-samples-on-a-radeon-rx-9070-xt)
 
-### WebRust2 MSE 0.1.3 on a Radeon RX 9070 XT
+### Standalone WebRust2 MSE 0.1.9 for Windows x64
+
+The new **0.1.9 prerelease** is a standalone experiment. Install it into a fresh local folder using `-Destination`. [Download 0.1.9 and its checksum](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.9) · [Verification and installation](https://github.com/FahadArfin/WebRust2/blob/mse-v0.1.9/mse/package/INSTALL.md)
+
+~~~powershell
+$app = Join-Path $env:LOCALAPPDATA 'WebRust2-MSE-0.1.9'
+.\install.ps1 -Destination $app
+& (Join-Path $app 'webrust2-mse.exe') --lightweight 'https://www.youtube.com/watch?v=8aGhZQkoFbQ'
+& (Join-Path $app 'webrust2-mse.exe') --lightweight 'https://www.twitch.tv/crittervision'
+~~~
+
+Version 0.1.9 releases consumed script buffers earlier and offers [opt-in JavaScript garbage collection settings](mse/README.md#compact-javascript-experiments). A three-second 720p YouTube sample measured 172.0 MiB of private resident RAM and 469.3 MiB of private commit. That sample is too short to establish a RAM saving. The Twitch samples advanced with hardware decode, but a player overlay left playback of the requested stream inconclusive. [0.1.9 release measurements](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.9)
+
+In either player, press **F8** to toggle memory readings in the title bar. Sampling pauses while the window is minimized. Private resident RAM, private commit, dedicated VRAM and shared GPU memory measure different resources and can overlap.
+
+### Historical WebRust2 MSE 0.1.3 measurements on a Radeon RX 9070 XT
 
 Astra 0.1.17 pins this [Windows package](https://github.com/FahadArfin/WebRust2/actions/runs/52255131820). For Astra 0.1.16, keep the [0.1.1 bundle](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.1) with the older browser. Use a new folder for each pair.
 
-The current package includes the MediaSource sample lifetime fix from 0.1.2. A replay of 42 compressed samples through the old GStreamer plugin left 42 samples live at shutdown. The fixed plugin delivered all 42 with zero left live. The [ownership check](mse/tests/check-mse-sample-ownership.ps1) measures that particular leak.
+The 0.1.3 package included the MediaSource sample lifetime fix from 0.1.2. A replay of 42 compressed samples through the old GStreamer plugin left 42 samples live at shutdown. The fixed plugin delivered all 42 with zero left live. The [ownership check](mse/tests/check-mse-sample-ownership.ps1) measures that particular leak.
 
 In the focused player, completed HTTP body allocations are subject to a 32 MiB limit per in-memory cache, including at most 512 KiB per URL. Active responses, JavaScript and media buffers are accounted separately. Set `WEBRUST2_COMPACT_CACHE=0` for the ordinary-cache control when launching the standalone player. The comparisons below used `WEBRUST2_STARTUP_GC=1` for both configurations. This requests a single shrinking collection for each participating JavaScript runtime after playback starts. Collection may briefly pause a script.
 

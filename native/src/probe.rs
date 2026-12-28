@@ -26,8 +26,20 @@ struct Sample {
     expected_document: bool,
     primary: bool,
     blocked: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    blocked_reason: Option<BlockReason>,
     issues: u32,
     video: Option<Video>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum BlockReason {
+    Ad,
+    Consent,
+    Error,
+    Gate,
+    Dialog,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -54,6 +66,14 @@ struct Video {
 }
 
 type Reply = Result<Sample, &'static str>;
+
+fn parse_sample(raw: &str) -> Reply {
+    let sample: Sample = serde_json::from_str(raw).map_err(|_| "invalid_sample")?;
+    if !sample.blocked && sample.blocked_reason.is_some() {
+        return Err("invalid_sample");
+    }
+    Ok(sample)
+}
 
 pub struct Probe {
     report: File,
@@ -326,9 +346,7 @@ impl Probe {
                 self.pending = Some(slot.clone());
                 view.evaluate_javascript(&self.script, move |result| {
                     slot.set(Some(match result {
-                        Ok(JSValue::String(s)) if s.len() <= 2048 => {
-                            serde_json::from_str(&s).map_err(|_| "invalid_sample")
-                        }
+                        Ok(JSValue::String(s)) if s.len() <= 2048 => parse_sample(&s),
                         Ok(_) => Err("invalid_sample"),
                         Err(_) => Err("evaluation_failed"),
                     }));
@@ -361,9 +379,8 @@ impl Probe {
 mod tests {
     use super::*;
 
-    #[test]
-    fn report_does_not_forward_arbitrary_page_fields() {
-        let mut value = json!({
+    fn sample_value() -> serde_json::Value {
+        json!({
             "mse": true, "mseMp4": true, "mseWebm": false,
             "videoCount": 1, "primary": true, "expectedDocument": true, "blocked": false, "issues": 0,
             "video": {
@@ -373,10 +390,39 @@ mod tests {
                 "bufferedStart": 0.0, "bufferedEnd": 8.5, "unbounded": false, "seeking": false,
                 "blobSource": true, "bufferedCount": 1, "totalVideoFrames": null, "droppedVideoFrames": null
             }
-        });
-        let sample = serde_json::from_value::<Sample>(value.clone()).unwrap();
+        })
+    }
+
+    #[test]
+    fn report_does_not_forward_arbitrary_page_fields() {
+        let mut value = sample_value();
+        let sample = parse_sample(&value.to_string()).unwrap();
         assert_eq!(json!(sample), value);
         value["video"]["src"] = json!("unexpected");
-        assert!(serde_json::from_value::<Sample>(value).is_err());
+        assert!(parse_sample(&value.to_string()).is_err());
+    }
+
+    #[test]
+    fn report_accepts_only_known_reasons_for_blocked_samples() {
+        let mut value = sample_value();
+        value["blocked"] = json!(true);
+        assert_eq!(json!(parse_sample(&value.to_string()).unwrap()), value);
+
+        for reason in ["ad", "consent", "error", "gate", "dialog"] {
+            value["blockedReason"] = json!(reason);
+            assert_eq!(json!(parse_sample(&value.to_string()).unwrap()), value);
+        }
+
+        value["blockedReason"] = json!("arbitrary page text");
+        assert!(matches!(
+            parse_sample(&value.to_string()),
+            Err("invalid_sample")
+        ));
+        value["blocked"] = json!(false);
+        value["blockedReason"] = json!("ad");
+        assert!(matches!(
+            parse_sample(&value.to_string()),
+            Err("invalid_sample")
+        ));
     }
 }
