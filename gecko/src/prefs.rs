@@ -10,6 +10,12 @@ user_pref("browser.aboutwelcome.enabled", false);
 user_pref("browser.newtabpage.enabled", false);
 user_pref("browser.newtab.preload", false);
 
+// This is a disposable single-site session. Do not keep spare renderers
+// waiting for unrelated tabs. Site isolation and the sandbox stay enabled.
+user_pref("dom.ipc.processPrelaunch.fission.number", 0);
+user_pref("browser.sessionhistory.max_total_viewers", 0);
+user_pref("image.mem.surfacecache.max_size_kb", 32768);
+
 // Bound the HTTP cache separately from Gecko's media buffers.
 user_pref("browser.cache.disk.enable", false);
 user_pref("browser.cache.memory.capacity", 16384);

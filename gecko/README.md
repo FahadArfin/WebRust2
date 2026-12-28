@@ -1,6 +1,6 @@
 # WebRust2 Gecko
 
-This optional Windows x64 launcher opens **installed Firefox** in a separate window for a public YouTube video or Twitch channel or recording. It runs independently of Astra, Servo and WebView2. It uses the shared WebRust2 media parser to construct a direct official website URL. The regular address bar stays visible so you can see the current origin.
+This experimental Windows x64 launcher opens **installed Firefox** in a separate window for a public YouTube video or Twitch channel or recording. It runs independently of Astra, Servo and WebView2. It uses the shared WebRust2 media parser to construct a direct official website URL. The regular address bar stays visible so you can see the current origin. See the [ZIP user guide](package/README.md) for setup and launch instructions.
 
 Install [Mozilla Firefox for Windows x64](https://www.mozilla.org/firefox/all/desktop-release/) in the default machine-wide Program Files folder. The launcher checks the installed executable's location, AMD64 image type, Windows Authenticode signature and Mozilla Corporation signer. Verification uses local certificate trust data without network revocation checks. The launcher neither downloads nor bundles Firefox.
 
@@ -43,3 +43,15 @@ cargo +1.101.0 build --manifest-path gecko/Cargo.toml --release --locked
 ~~~
 
 The [Windows workflow](../.github/workflows/gecko.yml) builds the standalone launcher and checks local contracts. Live provider playback, memory and graphics require separate measurements.
+
+## Package a reviewed Windows build
+
+From the repository root, use Python 3.9 or newer and the approved SHA-256 from the executable review. The output can be an existing directory or a new `.zip` path in an existing directory.
+
+~~~powershell
+python gecko/package/build_zip.py --exe 'C:\release-review\webrust2-gecko.exe' --sha256 $approvedExeSha256 --output 'dist\WebRust2-Gecko-windows-x64.zip'
+~~~
+
+The packager writes a ZIP and adjacent `.zip.sha256` with the SHA-256 of the ZIP. It preserves the supplied launcher bytes and includes the user guide and third-party notices. Archive entry order, timestamps and permissions are fixed. Packaging uses the Rust 1.101.0 notice files and the crates.io notices for the current `Cargo.lock`. Review those notices when changing the build toolchain or dependencies.
+
+The Rust notice files come from `share/doc/rust` in the `1.101.0-x86_64-pc-windows-msvc` toolchain. The packager restores the copyright HTML byte for byte from the checked-in gzip file and includes the accompanying license texts. The crate notice file lists each locked registry package and its published notices.

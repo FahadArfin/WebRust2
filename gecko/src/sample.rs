@@ -133,6 +133,7 @@ struct Measurement {
     rate: f64,
     total: u64,
     dropped: u64,
+    size: (u64, u64),
 }
 
 impl Measurement {
@@ -140,6 +141,7 @@ impl Measurement {
         if self.document != previous.document
             || self.video != previous.video
             || self.generation != previous.generation
+            || self.size != previous.size
             || self.total < previous.total
             || self.dropped < previous.dropped
             || (self.rate - previous.rate).abs() > 0.01
@@ -250,6 +252,7 @@ impl Tracker {
                     rate,
                     total,
                     dropped,
+                    size: (width, height),
                 };
                 self.previous = Some(current);
                 return Ok((
@@ -333,6 +336,16 @@ mod tests {
         let mut dropped = measure(3.0, 70);
         dropped["dropped_frames"] = json!(30);
         assert!(!tracker.observe(dropped).unwrap().1);
+    }
+
+    #[test]
+    fn quality_changes_start_a_new_measurement_window() {
+        let mut tracker = Tracker::default();
+        tracker.observe(measure(0.0, 30)).unwrap();
+        let mut changed = measure(1.0, 60);
+        changed["width"] = json!(1280);
+        changed["height"] = json!(720);
+        assert!(!tracker.observe(changed).unwrap().1);
     }
 
     #[test]

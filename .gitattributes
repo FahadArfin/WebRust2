@@ -1,0 +1,4 @@
+# Preserve patch context, pinned upstream notices and vendor checksums.
+*.patch -text -whitespace
+gecko/package/rust-1.101.0-LICENSES.txt -text -whitespace
+mse/notices/vendor/** -text -whitespace
