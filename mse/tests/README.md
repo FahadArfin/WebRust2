@@ -13,7 +13,7 @@ python mse/tests/typed.py --exe .\mse\target\release\webrust2-mse.exe --json typ
 | Case | Coverage | FFmpeg encoders |
 | --- | --- | --- |
 | `smoke` (default) | Fragmented H.264/AAC playback and the MediaSource lifecycle | libx264, AAC |
-| `all` | All MP4 cases (`muxed`, `lifecycle`, `negative`, `multi`), including invalid operations, recovery, and separate audio and video buffers | libx264, AAC |
+| `all` | Short MP4 suite (`muxed`, `lifecycle`, `negative`, `multi`), including invalid operations, recovery, and separate audio and video buffers | libx264, AAC |
 | `webm` | Segmented VP8/Opus playback | libvpx, libopus |
 | `vp9` | Segmented VP9 profile 0/Opus playback using `vp09.00.10.08` | libvpx-vp9, libopus |
 
@@ -36,6 +36,15 @@ On Windows open an x64 Visual Studio Developer PowerShell with LLVM and FFmpeg o
 ~~~
 
 This check generates synthetic fragmented MP4, runs it through msesrc, counts samples delivered to a sink, requires end of stream and checks the GStreamer leaks tracer after teardown. Use -ExpectLeaks only on a known affected comparison build. The synthetic check measures retained sample objects. Live private working set needs separate measurement.
+
+## MediaSource back buffer
+
+```powershell
+python mse/tests/smoke.py --exe $exe --case back-buffer --require-frames --isolated-desktop
+python mse/tests/smoke.py --exe $exe --case back-buffer-control --require-frames --isolated-desktop
+```
+
+Each case plays a 14-second local H.264 fixture below the native byte quota. During steady playback, two appends must extend the continuous buffered interval and preserve the playhead. The six-second window case requires both appends to evict complete played groups. The zero-window control must keep the original buffered start. Both cases play beyond the previous buffered end. Each host has a 25-second default deadline. The reported intervals measure MediaSource retention in WebRust2.
 
 ## Response memory and correctness
 
@@ -64,3 +73,16 @@ python mse/tests/offset.py --exe $exe
 ~~~
 
 The CPU control disables the GPU presentation bridge while keeping hardware decoding eligible. Adaptation checks a resolution change on a single video element. The offset test drops a pre-zero keyframe group, measures the remapped media ranges and verifies playback after the offset changes sign. Live player requirements and driver memory can differ from these local checks.
+
+### Cached response sizes and D3D11 upload
+
+Run the response test with the default cache and again with --compact-cache 0.
+Both modes verify every byte and require one origin hit across two reads of a
+512 KiB body. A body one byte larger must be fetched twice in compact mode and
+once in the control. This measures cache behavior independently of uncached
+streaming. It does not estimate process RAM from network traffic.
+
+Use presentation.py --staging with the ANGLE host to exercise the direct
+padded-row upload from the mapped D3D11 staging surface. That control forces
+a readback for a muted loopback fixture only. Use the default presentation
+case to verify GPU sharing without staging.

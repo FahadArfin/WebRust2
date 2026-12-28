@@ -20,8 +20,8 @@ class _Box(NamedTuple):
     end: int
 
 
-_VIDEO = "testsrc2=size=160x90:rate=12:duration=3.5"
-_AUDIO = "sine=frequency=440:sample_rate=48000:duration=3.5"
+_VIDEO = "testsrc2=size=160x90:rate=12"
+_AUDIO = "sine=frequency=440:sample_rate=48000"
 _AVC = (
     "-c:v", "libx264", "-preset", "ultrafast", "-profile:v", "baseline",
     "-level:v", "3.0", "-pix_fmt", "yuv420p", "-threads:v", "1",
@@ -197,11 +197,13 @@ def _webm(directory: Path, name: str, codec: str, data: bytes) -> Fixture:
 
 
 def generate(
-    directory: Path, ffmpeg: str, *, tracks: set[str],
+    directory: Path, ffmpeg: str, *, tracks: set[str], seconds: float = 3.5,
 ) -> dict[str, Fixture]:
     """Write initialization and media segments, returning their relative names."""
     directory.mkdir(parents=True, exist_ok=True)
     fixtures: dict[str, Fixture] = {}
+    video_source = f"{_VIDEO}:duration={seconds}"
+    audio_source = f"{_AUDIO}:duration={seconds}"
     with TemporaryDirectory(prefix="mse-fixtures-") as scratch:
         temporary = Path(scratch)
         for name, video, audio in (
@@ -211,9 +213,9 @@ def generate(
                 continue
             args = []
             if video:
-                args.extend(("-f", "lavfi", "-i", _VIDEO))
+                args.extend(("-f", "lavfi", "-i", video_source))
             if audio:
-                args.extend(("-f", "lavfi", "-i", _AUDIO))
+                args.extend(("-f", "lavfi", "-i", audio_source))
             if video:
                 args.extend(("-map", "0:v:0", *_AVC))
             if audio:
@@ -233,7 +235,7 @@ def generate(
                 continue
             source = temporary / f"{name}.webm"
             _encode(ffmpeg, [
-                "-f", "lavfi", "-i", _VIDEO, "-f", "lavfi", "-i", _AUDIO,
+                "-f", "lavfi", "-i", video_source, "-f", "lavfi", "-i", audio_source,
                 "-map", "0:v:0", "-map", "1:a:0",
                 "-c:v", encoder, "-deadline", "realtime", "-cpu-used", "8",
                 "-pix_fmt", "yuv420p",

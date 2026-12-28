@@ -1,5 +1,5 @@
 diff --git a/components/config/prefs.rs b/components/config/prefs.rs
-index 290d7348de7dda3372efbbea0311cf065e0d3d38..822245012426b4406d8cb2abb5c779a5fb78f8e3 100644
+index 290d7348de7dda3372efbbea0311cf065e0d3d38..e8bd003490d0be784992128f13bba3fc4b8ff960 100644
 --- a/components/config/prefs.rs
 +++ b/components/config/prefs.rs
 @@ -309,7 +309,11 @@ pub struct Preferences {
@@ -14,16 +14,18 @@ index 290d7348de7dda3372efbbea0311cf065e0d3d38..822245012426b4406d8cb2abb5c779a5
      pub js_mem_gc_urgent_threshold_mb: u64,
      pub js_mem_gc_zeal_frequency: u64,
      pub js_mem_gc_zeal_level: u64,
-@@ -377,6 +381,8 @@ pub struct Preferences {
+@@ -377,6 +381,10 @@ pub struct Preferences {
      pub network_enforce_tls_localhost: bool,
      pub network_enforce_tls_onion: bool,
      pub network_http_cache_disabled: bool,
 +    /// Stream eligible uncached fetch/XHR bodies to the consumer without a replay copy.
 +    pub network_stream_uncached_bodies: bool,
++    /// Limit retained response body capacity in the in-memory HTTP cache.
++    pub network_compact_response_cache: bool,
      /// The path to a disk cache file. Empty string disables the disk cache.
      pub network_http_disk_cache: String,
      /// Maximum size of the disk cache file in bytes.
-@@ -574,7 +580,9 @@ impl Preferences {
+@@ -574,7 +582,9 @@ impl Preferences {
              js_mem_gc_incremental_slice_ms: 10,
              js_mem_gc_low_frequency_heap_growth: 150,
              js_mem_gc_malloc_threshold_base_mb: 38,
@@ -33,11 +35,12 @@ index 290d7348de7dda3372efbbea0311cf065e0d3d38..822245012426b4406d8cb2abb5c779a5
              js_mem_gc_urgent_threshold_mb: 16,
              js_mem_gc_zeal_frequency: 100,
              js_mem_gc_zeal_level: 0,
-@@ -609,6 +617,7 @@ impl Preferences {
+@@ -609,6 +619,8 @@ impl Preferences {
              network_enforce_tls_localhost: false,
              network_enforce_tls_onion: false,
              network_http_cache_disabled: false,
 +            network_stream_uncached_bodies: false,
++            network_compact_response_cache: false,
              network_http_disk_cache: String::new(),
              network_http_disk_cache_size: 1024 * 1024 * 100, // Roughtly 100MB
              network_http_proxy_uri: String::new(),
@@ -1760,10 +1763,10 @@ index 0000000000000000000000000000000000000000..42b8161ff186fdd0dd5399c1c61d0141
 +}
 diff --git a/components/media/backends/gstreamer/mse_probe.rs b/components/media/backends/gstreamer/mse_probe.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3cf97a2d705c2cb973e68515b5b8d3be42c0bacc
+index 0000000000000000000000000000000000000000..e8d2090856618ca155f298847b8c9f422edbdd41
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse_probe.rs
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,164 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -1802,6 +1805,19 @@ index 0000000000000000000000000000000000000000..3cf97a2d705c2cb973e68515b5b8d3be
 +    ACTIVE.store(true, Ordering::Relaxed);
 +}
 +
++#[cfg(all(windows, feature = "angle-interop"))]
++static FIXTURE_UPLOAD: AtomicBool = AtomicBool::new(false);
++
++#[cfg(all(windows, feature = "angle-interop"))]
++pub fn enable_fixture_upload() {
++    FIXTURE_UPLOAD.store(true, Ordering::Relaxed);
++}
++
++#[cfg(all(windows, feature = "angle-interop"))]
++pub(crate) fn fixture_upload() -> bool {
++    FIXTURE_UPLOAD.load(Ordering::Relaxed)
++}
++
 +pub fn counts() -> [u64; 5] {
 +    [&AVC, &VP9, &AV1, &OTHER_VIDEO, &CONVERTED].map(|counter| counter.load(Ordering::Relaxed))
 +}
@@ -1812,6 +1828,8 @@ index 0000000000000000000000000000000000000000..3cf97a2d705c2cb973e68515b5b8d3be
 +static SAME_FRAME_HITS: AtomicU64 = AtomicU64::new(0);
 +#[cfg(windows)]
 +static READBACK: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++static PADDED_MAPPED_UPLOAD: AtomicU64 = AtomicU64::new(0);
 +#[cfg(windows)]
 +static FALLBACK: AtomicU64 = AtomicU64::new(0);
 +#[cfg(windows)]
@@ -1859,6 +1877,18 @@ index 0000000000000000000000000000000000000000..3cf97a2d705c2cb973e68515b5b8d3be
 +        READBACK.fetch_add(1, Ordering::Relaxed);
 +    }
 +}
++#[cfg(windows)]
++pub fn padded_mapped_uploads() -> u64 {
++    PADDED_MAPPED_UPLOAD.load(Ordering::Relaxed)
++}
++
++#[cfg(all(windows, feature = "angle-interop"))]
++pub(crate) fn padded_mapped_upload() {
++    if ACTIVE.load(Ordering::Relaxed) {
++        PADDED_MAPPED_UPLOAD.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
 +#[cfg(windows)]
 +pub(crate) fn fallback() {
 +    if ACTIVE.load(Ordering::Relaxed) {
@@ -2487,10 +2517,10 @@ index 0000000000000000000000000000000000000000..0eacb19333874555cd883c8488163fc5
 +}
 diff --git a/components/media/backends/gstreamer/render/interop.rs b/components/media/backends/gstreamer/render/interop.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..af32d4b0706191f21d441bacf8be9b2a43c55699
+index 0000000000000000000000000000000000000000..d6bd1708154cfe608f1aaefda44817879ef44570
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop.rs
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,240 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -2515,17 +2545,34 @@ index 0000000000000000000000000000000000000000..af32d4b0706191f21d441bacf8be9b2a
 +
 +use std::any::Any;
 +use std::ffi::OsStr;
++use std::ops::Range;
++#[cfg(feature = "angle-interop")]
++use std::os::windows::ffi::OsStrExt;
++#[cfg(feature = "angle-interop")]
++use std::path::Path;
 +use std::sync::Arc;
 +use std::sync::atomic::{AtomicBool, Ordering};
 +
-+use gstreamer_video::prelude::*;
-+use servo_media_player::video::{
-+    Buffer, NativeVideoLock, NativeVideoSurface, VideoFrame, VideoFrameData,
-+};
++use gstreamer_video::video_frame::IsVideoFrame;
++use gstreamer_video::{VideoFormat, VideoFrameExt, VideoFrameRef};
++use servo_media_player::video::{NativeVideoLock, NativeVideoSurface, VideoFrame};
++#[cfg(feature = "angle-interop")]
++use winapi::shared::minwindef::HMODULE;
++#[cfg(feature = "angle-interop")]
++use winapi::um::libloaderapi::GetModuleHandleW;
 +
 +use crate::mse_probe;
 +
 +static DISABLED: AtomicBool = AtomicBool::new(false);
++
++#[cfg(feature = "angle-interop")]
++fn loaded_angle_module(path: &Path) -> Option<HMODULE> {
++    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
++    // SAFETY: The full path is NUL terminated. The host keeps its app-local
++    // ANGLE DLLs loaded for the lifetime of the compositor.
++    let module = unsafe { GetModuleHandleW(path.as_ptr()) };
++    (!module.is_null()).then_some(module)
++}
 +
 +pub(super) fn enabled() -> bool {
 +    !DISABLED.load(Ordering::Acquire)
@@ -2569,9 +2616,55 @@ index 0000000000000000000000000000000000000000..af32d4b0706191f21d441bacf8be9b2a
 +    }
 +}
 +
++impl Sample {
++    fn with_mapped_bgra<T>(&self, use_plane: impl FnOnce(&[u8], usize) -> Option<T>) -> Option<T> {
++        let frame = VideoFrameRef::from_buffer_ref_readable(&self.buffer, &self.info).ok()?;
++        mse_probe::readback();
++        let (width, height) = (self.info.width(), self.info.height());
++        if frame.format() != VideoFormat::Bgra
++            || frame.n_planes() != 1
++            || frame.width() < width
++            || frame.height() < height
++        {
++            return None;
++        }
++        let stride = usize::try_from(*frame.plane_stride().first()?).ok()?;
++        let raw = frame.as_raw();
++        let map = &raw.map[0];
++        let data = raw.data[0].cast::<u8>();
++        if map.data.is_null() || data.is_null() {
++            return None;
++        }
++        let offset = data.addr().checked_sub(map.data.addr())?;
++        let range = mapped_bgra_range(offset, map.size, stride, width, height)?;
++        // SAFETY: The frame owns the read map for this callback. The range is
++        // within that map and ends at the last visible pixel, so it does not
++        // assume that the final row has trailing padding.
++        let pixels = unsafe { std::slice::from_raw_parts(map.data.add(range.start), range.len()) };
++        use_plane(pixels, stride)
++    }
++
++    fn upload_fallback(&self, w: u32, h: u32) -> Option<Box<dyn NativeVideoLock>> {
++        mse_probe::fallback();
++        #[cfg(feature = "angle-interop")]
++        let texture =
++            self.with_mapped_bgra(|pixels, stride| upload::upload(pixels, w, h, stride))?;
++        #[cfg(not(feature = "angle-interop"))]
++        let texture = {
++            let pixels = self.readback()?;
++            upload::upload(&pixels, w, h)?
++        };
++        Some(Box::new(texture))
++    }
++}
++
 +impl NativeVideoSurface for Sample {
 +    fn lock(&self, idle: Option<(Box<dyn Any>, bool)>) -> Option<Box<dyn NativeVideoLock>> {
 +        let (w, h) = (self.info.width(), self.info.height());
++        #[cfg(feature = "angle-interop")]
++        if mse_probe::fixture_upload() {
++            return self.upload_fallback(w, h);
++        }
 +        if !DISABLED.load(Ordering::Acquire) {
 +            let (recycled, same_frame) = idle.map_or((None, false), |(value, same_frame)| {
 +                (value.downcast::<platform::LockedTexture>().ok(), same_frame)
@@ -2611,9 +2704,7 @@ index 0000000000000000000000000000000000000000..af32d4b0706191f21d441bacf8be9b2a
 +                    }
 +                    mse_probe::record_transfer_error(reason);
 +                    mse_probe::COPY_FAILED.fetch_add(1, Ordering::Relaxed);
-+                    let pixels = self.readback()?;
-+                    mse_probe::fallback();
-+                    return Some(Box::new(upload::upload(&pixels, w, h)?));
++                    return self.upload_fallback(w, h);
 +                },
 +            };
 +            if let Some(texture) = acquired {
@@ -2623,35 +2714,51 @@ index 0000000000000000000000000000000000000000..af32d4b0706191f21d441bacf8be9b2a
 +            mse_probe::WGL_FAILED.fetch_add(1, Ordering::Relaxed);
 +            DISABLED.store(true, Ordering::Release);
 +        }
-+        mse_probe::fallback();
 +        // Keep an already-submitted external image visible until the next
 +        // appsink sample replaces it with an ordinary software image.
-+        let pixels = self.readback()?;
-+        Some(Box::new(upload::upload(&pixels, w, h)?))
++        self.upload_fallback(w, h)
 +    }
 +
 +    fn readback(&self) -> Option<Arc<Vec<u8>>> {
-+        let frame =
-+            gstreamer_video::VideoFrame::from_buffer_readable(self.buffer.clone(), &self.info)
-+                .ok()?;
 +        let row_bytes = (self.info.width() as usize).checked_mul(4)?;
-+        let stride = usize::try_from(*frame.plane_stride().first()?).ok()?;
-+        if stride < row_bytes {
-+            return None;
-+        }
-+        let packed = super::GStreamerBuffer {
-+            frame,
-+            stride,
-+            row_bytes,
-+        };
-+        let VideoFrameData::Raw(pixels) = packed.to_vec()? else {
-+            return None;
-+        };
-+        if pixels.len() != row_bytes.checked_mul(self.info.height() as usize)? {
-+            return None;
-+        }
-+        mse_probe::readback();
-+        Some(pixels)
++        let len = row_bytes.checked_mul(self.info.height() as usize)?;
++        self.with_mapped_bgra(|pixels, stride| {
++            let mut packed = Vec::new();
++            packed.try_reserve_exact(len).ok()?;
++            for row in pixels.chunks(stride) {
++                packed.extend_from_slice(&row[..row_bytes]);
++            }
++            Some(Arc::new(packed))
++        })
++    }
++}
++
++fn mapped_bgra_range(
++    offset: usize,
++    map_size: usize,
++    stride: usize,
++    width: u32,
++    height: u32,
++) -> Option<Range<usize>> {
++    let row_bytes = (width as usize).checked_mul(4)?;
++    let preceding_rows = (height as usize).checked_sub(1)?;
++    let end = offset
++        .checked_add(preceding_rows.checked_mul(stride)?)?
++        .checked_add(row_bytes)?;
++    (row_bytes != 0 && stride >= row_bytes && end <= map_size && end <= isize::MAX as usize)
++        .then_some(offset..end)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::mapped_bgra_range;
++
++    #[test]
++    fn mapped_plane_requires_only_visible_bytes_of_final_row() {
++        assert_eq!(mapped_bgra_range(4, 24, 12, 2, 2), Some(4..24));
++        assert_eq!(mapped_bgra_range(4, 23, 12, 2, 2), None);
++        assert_eq!(mapped_bgra_range(4, 24, 7, 2, 2), None);
++        assert_eq!(mapped_bgra_range(usize::MAX, usize::MAX, 12, 2, 2), None);
 +    }
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/bridge.rs b/components/media/backends/gstreamer/render/interop/angle/bridge.rs
@@ -2887,10 +2994,10 @@ index 0000000000000000000000000000000000000000..49454cf13029819bc01e6f7fafdc2dd0
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/image.rs b/components/media/backends/gstreamer/render/interop/angle/image.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e9aa3e0e4a48a8f35ba11b6dd37e4cba0409ced9
+index 0000000000000000000000000000000000000000..3ee8f53728646ef12ffcc257a570deb49e4bebb7
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/angle/image.rs
-@@ -0,0 +1,341 @@
+@@ -0,0 +1,338 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -2899,13 +3006,13 @@ index 0000000000000000000000000000000000000000..e9aa3e0e4a48a8f35ba11b6dd37e4cba
 +
 +use std::ffi::{CStr, c_char, c_void};
 +use std::mem;
-+use std::os::windows::ffi::OsStrExt;
-+use std::path::Path;
 +use std::ptr::{NonNull, null_mut};
 +
 +use winapi::shared::minwindef::HMODULE;
 +use winapi::um::d3d11::{ID3D11Device, ID3D11Texture2D};
-+use winapi::um::libloaderapi::{GetModuleHandleW, GetProcAddress};
++use winapi::um::libloaderapi::GetProcAddress;
++
++use super::super::loaded_angle_module;
 +
 +type Handle = *mut c_void;
 +
@@ -2951,13 +3058,6 @@ index 0000000000000000000000000000000000000000..e9aa3e0e4a48a8f35ba11b6dd37e4cba
 +
 +type QueryDisplayAttrib = unsafe extern "system" fn(Handle, i32, *mut isize) -> u32;
 +type QueryDeviceAttrib = unsafe extern "system" fn(Handle, i32, *mut isize) -> u32;
-+
-+fn loaded_module(path: &Path) -> Option<HMODULE> {
-+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-+    // SAFETY: The full path is NUL-terminated. Servo links its app-local ANGLE
-+    // DLLs for the process lifetime, so these handles are borrowed.
-+    NonNull::new(unsafe { GetModuleHandleW(path.as_ptr()) }).map(NonNull::as_ptr)
-+}
 +
 +fn exported_address(module: HMODULE, name: &CStr) -> Option<*const c_void> {
 +    // SAFETY: The module is a loaded app-local ANGLE DLL and the name is terminated.
@@ -3077,7 +3177,9 @@ index 0000000000000000000000000000000000000000..e9aa3e0e4a48a8f35ba11b6dd37e4cba
 +impl Context {
 +    pub(super) fn current() -> Option<Self> {
 +        let executable = std::env::current_exe().ok()?;
-+        let egl = Egl::load(loaded_module(&executable.with_file_name("libEGL.dll"))?)?;
++        let egl = Egl::load(loaded_angle_module(
++            &executable.with_file_name("libEGL.dll"),
++        )?)?;
 +
 +        // SAFETY: These queries inspect the current EGL state of this thread.
 +        let (display, context) = unsafe {
@@ -3086,7 +3188,9 @@ index 0000000000000000000000000000000000000000..e9aa3e0e4a48a8f35ba11b6dd37e4cba
 +                NonNull::new((egl.current_context)())?,
 +            )
 +        };
-+        let gl = Gl::load(loaded_module(&executable.with_file_name("libGLESv2.dll"))?)?;
++        let gl = Gl::load(loaded_angle_module(
++            &executable.with_file_name("libGLESv2.dll"),
++        )?)?;
 +
 +        // SAFETY: The display and GLES context are current on this thread and
 +        // their extension strings remain readable during these checks.
@@ -3323,10 +3427,10 @@ index 0000000000000000000000000000000000000000..e3d03f21d527595540692a618e4da2f9
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/gles_upload.rs b/components/media/backends/gstreamer/render/interop/gles_upload.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8c7b96be5632f493c823104bfbbe6ce3f04cbeb5
+index 0000000000000000000000000000000000000000..d80fa5a1378e3222cec18dea9422b35677b9a79f
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/gles_upload.rs
-@@ -0,0 +1,319 @@
+@@ -0,0 +1,354 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -3334,6 +3438,11 @@ index 0000000000000000000000000000000000000000..8c7b96be5632f493c823104bfbbe6ce3
 +//! Upload a temporary BGRA video texture on the ANGLE compositor thread.
 +
 +use std::ffi::{CStr, c_char, c_void};
++
++use winapi::shared::minwindef::HMODULE;
++use winapi::um::libloaderapi::GetProcAddress;
++
++use super::loaded_angle_module;
 +
 +const GL_TEXTURE_2D: u32 = 0x0DE1;
 +const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
@@ -3367,23 +3476,8 @@ index 0000000000000000000000000000000000000000..8c7b96be5632f493c823104bfbbe6ce3
 +    (GL_UNPACK_SKIP_PIXELS, 0),
 +];
 +
-+type Module = *mut c_void;
 +type CurrentHandle = unsafe extern "system" fn() -> *mut c_void;
 +type GetTexLevel = unsafe extern "system" fn(u32, i32, u32, *mut i32);
-+
-+#[link(name = "kernel32")]
-+unsafe extern "system" {
-+    fn GetModuleHandleW(name: *const u16) -> Module;
-+    fn GetProcAddress(module: Module, name: *const c_char) -> *mut c_void;
-+}
-+
-+fn loaded_module(name: &str) -> Option<Module> {
-+    let name: Vec<_> = name.encode_utf16().chain([0]).collect();
-+    // SAFETY: name is NUL terminated. Surfman's EGL library and ANGLE's GLES
-+    // implementation remain loaded while the compositor uses the context.
-+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
-+    (!module.is_null()).then_some(module)
-+}
 +
 +// Keep the exports and their Windows calling conventions together.
 +macro_rules! angle_exports {
@@ -3395,12 +3489,12 @@ index 0000000000000000000000000000000000000000..8c7b96be5632f493c823104bfbbe6ce3
 +
 +        impl $table {
 +            /// The matching ANGLE module must remain loaded while the table is used.
-+            unsafe fn resolve(module: Module) -> Option<Self> {
++            unsafe fn resolve(module: HMODULE) -> Option<Self> {
 +                Some(Self {
 +                    $($field: {
 +                        // SAFETY: the caller provides the matching live DLL and
 +                        // the declaration describes its export's ABI.
-+                        let address = unsafe { GetProcAddress(module, $name.as_ptr()) };
++                        let address = unsafe { GetProcAddress(module, $name.as_ptr()) }.cast::<c_void>();
 +                        if address.is_null() {
 +                            return None;
 +                        }
@@ -3502,21 +3596,32 @@ index 0000000000000000000000000000000000000000..8c7b96be5632f493c823104bfbbe6ce3
 +    }
 +}
 +
-+/// Upload tightly packed, top-down, straight-alpha BGRA on the current ANGLE context.
-+pub(super) fn upload(bgra: &[u8], width: u32, height: u32) -> Option<UploadedTexture> {
++/// Upload a mapped, top-down, straight-alpha BGRA plane on the current ANGLE context.
++pub(super) fn upload(
++    bgra: &[u8],
++    width: u32,
++    height: u32,
++    stride: usize,
++) -> Option<UploadedTexture> {
 +    let width = i32::try_from(width).ok()?;
 +    let height = i32::try_from(height).ok()?;
-+    let byte_len = (width as usize)
-+        .checked_mul(height as usize)?
-+        .checked_mul(4)?;
-+    if width == 0 || height == 0 || bgra.len() != byte_len {
++    if width == 0 || height == 0 {
++        return None;
++    }
++    let row_bytes = (width as usize).checked_mul(4)?;
++    let rows = height as usize;
++    let mapped_bytes = (rows - 1).checked_mul(stride)?.checked_add(row_bytes)?;
++    if stride < row_bytes || bgra.len() < mapped_bytes {
 +        return None;
 +    }
 +
-+    // SAFETY: resolve the already loaded ANGLE modules and use the calling
-+    // thread's current context. Verify client unpack state before GL reads pixels.
++    let executable = std::env::current_exe().ok()?;
++    // SAFETY: Resolve the app-local ANGLE modules used by the hardware bridge
++    // and verify client unpack state before GL reads pixels.
 +    unsafe {
-+        let egl = Egl::resolve(loaded_module("libEGL.dll")?)?;
++        let egl = Egl::resolve(loaded_angle_module(
++            &executable.with_file_name("libEGL.dll"),
++        )?)?;
 +        let context = Context {
 +            egl,
 +            context: (egl.get_current_context)(),
@@ -3525,10 +3630,11 @@ index 0000000000000000000000000000000000000000..8c7b96be5632f493c823104bfbbe6ce3
 +        if context.context.is_null() || context.display.is_null() {
 +            return None;
 +        }
-+        let gl = Gles::resolve(loaded_module("libGLESv2.dll")?)?;
++        let gl = Gles::resolve(loaded_angle_module(
++            &executable.with_file_name("libGLESv2.dll"),
++        )?)?;
 +        let version = (gl.get_string)(GL_VERSION);
-+        let extensions = (gl.get_string)(GL_EXTENSIONS);
-+        if version.is_null() || extensions.is_null() {
++        if version.is_null() {
 +            return None;
 +        }
 +        let major: u32 = CStr::from_ptr(version)
@@ -3539,6 +3645,10 @@ index 0000000000000000000000000000000000000000..8c7b96be5632f493c823104bfbbe6ce3
 +            .0
 +            .parse()
 +            .ok()?;
++        let extensions = (gl.get_string)(GL_EXTENSIONS);
++        if extensions.is_null() {
++            return None;
++        }
 +        let extensions = CStr::from_ptr(extensions).to_bytes();
 +        let has = |name: &[u8]| {
 +            extensions
@@ -3559,19 +3669,37 @@ index 0000000000000000000000000000000000000000..8c7b96be5632f493c823104bfbbe6ce3
 +            return None;
 +        }
 +
-+        let mut rgba = Vec::new();
-+        let (format, pixels) = if has(b"GL_EXT_texture_format_BGRA8888") {
-+            (GL_BGRA_EXT, bgra)
++        let unpack_subimage = major >= 3 || has(b"GL_EXT_unpack_subimage");
++        let supports_bgra = has(b"GL_EXT_texture_format_BGRA8888");
++        let format = if supports_bgra { GL_BGRA_EXT } else { GL_RGBA };
++        let direct_row_length = if stride == row_bytes {
++            Some(0)
++        } else if unpack_subimage && stride % 4 == 0 {
++            i32::try_from(stride / 4).ok()
 +        } else {
-+            rgba.try_reserve_exact(byte_len).ok()?;
-+            rgba.extend_from_slice(bgra);
-+            for pixel in rgba.chunks_exact_mut(4) {
-+                pixel.swap(0, 2);
-+            }
-+            (GL_RGBA, rgba.as_slice())
++            None
 +        };
++        let mut packed = Vec::new();
++        let (pixels, row_length) =
++            if let Some(row_length) = direct_row_length.filter(|_| supports_bgra) {
++                (bgra, row_length)
++            } else {
++                packed
++                    .try_reserve_exact(rows.checked_mul(row_bytes)?)
++                    .ok()?;
++                for row in 0..rows {
++                    let start = row * stride;
++                    packed.extend_from_slice(&bgra[start..start + row_bytes]);
++                }
++                if !supports_bgra {
++                    for pixel in packed.chunks_exact_mut(4) {
++                        pixel.swap(0, 2);
++                    }
++                }
++                (packed.as_slice(), 0)
++            };
 +
-+        let unpack_settings = if major >= 3 || has(b"GL_EXT_unpack_subimage") {
++        let unpack_settings = if unpack_subimage {
 +            &UNPACK_SETTINGS[..]
 +        } else {
 +            &UNPACK_SETTINGS[..1]
@@ -3580,7 +3708,10 @@ index 0000000000000000000000000000000000000000..8c7b96be5632f493c823104bfbbe6ce3
 +        for (&(parameter, _), value) in unpack_settings.iter().zip(&mut unpack_values) {
 +            *value = integer(parameter)?;
 +        }
-+        let unpack_buffer = if major >= 3 || has(b"GL_NV_pixel_buffer_object") {
++        let unpack_buffer = if major >= 3
++            || has(b"GL_NV_pixel_buffer_object")
++            || has(b"GL_EXT_pixel_buffer_object")
++        {
 +            Some(integer(GL_PIXEL_UNPACK_BUFFER_BINDING)? as u32)
 +        } else {
 +            None
@@ -3611,7 +3742,12 @@ index 0000000000000000000000000000000000000000..8c7b96be5632f493c823104bfbbe6ce3
 +                return None;
 +            }
 +        }
-+        for &(parameter, value) in unpack_settings {
++        for &(parameter, default) in unpack_settings {
++            let value = if parameter == GL_UNPACK_ROW_LENGTH {
++                row_length
++            } else {
++                default
++            };
 +            (gl.pixel_store)(parameter, value);
 +            if integer(parameter)? != value {
 +                return None;
@@ -3642,6 +3778,9 @@ index 0000000000000000000000000000000000000000..8c7b96be5632f493c823104bfbbe6ce3
 +            if actual != expected {
 +                return None;
 +            }
++        }
++        if row_length != 0 {
++            crate::mse_probe::padded_mapped_upload();
 +        }
 +        Some(texture)
 +    }
@@ -5161,8 +5300,387 @@ index b0833ada8610314a2efe7998fbfb7186480ea1d7..0dcd0db01dff5e0d80d46cf4d7e53b64
      fn set_capture_mocking(&self, _mock: bool) {}
      /// Allow muting/unmuting the media instances associated with the given client context identifier.
      /// Backend implementations are responsible for keeping a match between client contexts
+diff --git a/components/net/disk_cache.rs b/components/net/disk_cache.rs
+index 3ebfbd422a8f1696b0f5890641888429e0e9baa9..638615b50302bb8bd639efa85590d1866a4b4312 100644
+--- a/components/net/disk_cache.rs
++++ b/components/net/disk_cache.rs
+@@ -184,6 +184,7 @@ impl DiskCache {
+                 Some(disk_cache_data.clone()),
+                 MemoryCacheLifecycle {
+                     disk_cache: Some(disk_cache_data),
++                    completed_bodies_only: false,
+                 },
+             )
+         } else {
+diff --git a/components/net/http_cache.rs b/components/net/http_cache.rs
+index 75d8758bdddb90589aba576292e3eebeb630fd4d..2487a80857466add986429321a003d6bd74f4e5e 100644
+--- a/components/net/http_cache.rs
++++ b/components/net/http_cache.rs
+@@ -9,7 +9,7 @@
+ 
+ use std::ops::Bound;
+ use std::sync::Arc as StdArc;
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::time::{Duration, SystemTime};
+ 
+ use headers::{
+@@ -262,6 +262,11 @@ pub(crate) struct CachedResponse {
+     pub revalidation_guard: StdArc<AtomicBool>,
+ }
+ 
++// The focused player uses a small memory-only cache. Divide the total body
++// budget by its actual URL capacity so all retained URL bodies fit together.
++const COMPACT_CACHE_BODY_BYTES: u64 = 32 * 1024 * 1024;
++const COMPACT_CACHE_VARIANTS_PER_URL: usize = 16;
++
+ pub(crate) type CacheEntry = std::sync::Arc<TokioRwLock<Vec<CachedResource>>>;
+ type QuickCache =
+     Cache<CacheKey, CacheEntry, UnitWeighter, DefaultHashBuilder, MemoryCacheLifecycle>;
+@@ -292,6 +297,8 @@ pub struct HttpCache {
+     /// cached responses.
+     entries: QuickCache,
+     disk_cache: Option<std::sync::Arc<DiskCache>>,
++    body_bytes_per_url: Option<usize>,
++    generation: AtomicU64,
+ }
+ 
+ impl std::fmt::Debug for HttpCache {
+@@ -305,8 +312,9 @@ impl MallocSizeOf for HttpCache {
+         self.entries
+             .iter()
+             .map(|(_key, entry)| entry.blocking_read().size_of(ops))
+-            .sum::<usize>() +
+-            self.disk_cache
++            .sum::<usize>()
++            + self
++                .disk_cache
+                 .as_ref()
+                 .map(|data| data.size_of(ops))
+                 .unwrap_or(0)
+@@ -320,6 +328,19 @@ impl HttpCache {
+             .try_into()
+             .expect("http_cache_size needs to fit into u64");
+         let (disk_cache, lifecycle) = DiskCache::new(assignment);
++        // WebRust2's focused profile sets this preference. The disk cache has
++        // independent persistence and limits, so keep its existing policy.
++        let compact = disk_cache.is_none() && pref!(network_compact_response_cache);
++        Self::with_memory_cache(size, disk_cache, lifecycle, compact)
++    }
++
++    fn with_memory_cache(
++        size: usize,
++        disk_cache: Option<StdArc<DiskCache>>,
++        mut lifecycle: MemoryCacheLifecycle,
++        compact: bool,
++    ) -> Self {
++        lifecycle.completed_bodies_only = compact;
+         let memory_cache = Cache::with(
+             size,
+             size as u64,
+@@ -328,12 +349,21 @@ impl HttpCache {
+             lifecycle,
+         );
+ 
++        let body_bytes_per_url =
++            compact.then(|| (COMPACT_CACHE_BODY_BYTES / memory_cache.capacity().max(1)) as usize);
+         Self {
+             entries: memory_cache,
+             disk_cache,
++            body_bytes_per_url,
++            generation: AtomicU64::new(0),
+         }
+     }
+ 
++    pub(crate) fn deferred_admission_generation(&self) -> Option<u64> {
++        self.body_bytes_per_url
++            .map(|_| self.generation.load(Ordering::Acquire))
++    }
++
+     #[expect(clippy::len_without_is_empty)]
+     /// The number of entries in the memory cache. This does not say anything about the disk cache.
+     pub fn len(&self) -> usize {
+@@ -357,11 +387,15 @@ impl HttpCache {
+ /// Responsible for moving data to the disk.
+ pub struct MemoryCacheLifecycle {
+     pub(crate) disk_cache: Option<StdArc<DiskCache>>,
++    pub(crate) completed_bodies_only: bool,
+ }
+ 
+ impl MemoryCacheLifecycle {
+     pub(crate) fn empty() -> MemoryCacheLifecycle {
+-        MemoryCacheLifecycle { disk_cache: None }
++        MemoryCacheLifecycle {
++            disk_cache: None,
++            completed_bodies_only: false,
++        }
+     }
+ }
+ 
+@@ -371,6 +405,11 @@ impl Lifecycle<CacheKey, CacheEntry> for MemoryCacheLifecycle {
+     // Cached Resources that are not complete could get evicted which means they cannot fill their body.
+     // We allow unfinished resources to stay in the cache.
+     fn is_pinned(&self, key: &CacheKey, val: &CacheEntry) -> bool {
++        // All compact-cache bodies are complete before insertion. A reader
++        // can finish using its own reference after a completed URL is evicted.
++        if self.completed_bodies_only {
++            return false;
++        }
+         let pinned = val
+             .try_read()
+             .map(|cached_resources| cached_resources.iter().any(|resource| !resource.is_done()))
+@@ -1083,6 +1122,7 @@ impl HttpCache {
+ 
+     /// Clear the contents of this cache.
+     pub(crate) fn clear(&self) {
++        self.generation.fetch_add(1, Ordering::AcqRel);
+         self.entries.clear();
+         if let Some(disk_cache) = &self.disk_cache {
+             disk_cache.clear();
+@@ -1095,6 +1135,20 @@ impl HttpCache {
+         guard.insert(request, response);
+     }
+ 
++    pub(crate) async fn store_completed(
++        &self,
++        request: &Request,
++        response: &Response,
++        generation: u64,
++    ) {
++        let guard = self.get_or_guard(CacheKey::new(request)).await;
++        // The body may have completed after Clear Cache, including while
++        // waiting for another request to release the entry's guard.
++        if self.deferred_admission_generation() == Some(generation) {
++            guard.insert(request, response);
++        }
++    }
++
+     /// Try to construct a cached response for `request`.
+     pub async fn construct_response(
+         &self,
+@@ -1152,7 +1206,10 @@ impl HttpCache {
+     pub async fn get_or_guard(&self, entry_key: CacheKey) -> CachedResourcesOrGuard<'_> {
+         let guard_or_value = self.entries.get_value_or_guard_async(&entry_key).await;
+         if let Ok(value) = guard_or_value {
+-            return CachedResourcesOrGuard::Value(value.write_owned().await);
++            return CachedResourcesOrGuard::Value(
++                value.write_owned().await,
++                self.body_bytes_per_url,
++            );
+         }
+         let guard = guard_or_value.unwrap_err();
+ 
+@@ -1164,13 +1221,10 @@ impl HttpCache {
+                     );
+                 }
+                 let response = response.write_owned().await;
+-                CachedResourcesOrGuard::Value(response)
+-            } else {
+-                CachedResourcesOrGuard::Guard(guard)
++                return CachedResourcesOrGuard::Value(response, self.body_bytes_per_url);
+             }
+-        } else {
+-            CachedResourcesOrGuard::Guard(guard)
+         }
++        CachedResourcesOrGuard::Guard(guard, self.body_bytes_per_url)
+     }
+ }
+ 
+@@ -1178,14 +1232,23 @@ impl HttpCache {
+ /// The guard will block other queries to the cache entry in both cases.
+ pub enum CachedResourcesOrGuard<'a> {
+     /// The value of the resource in the cache.
+-    Value(OwnedRwLockWriteGuard<Vec<CachedResource>>),
++    Value(OwnedRwLockWriteGuard<Vec<CachedResource>>, Option<usize>),
+     /// A guard that blocks requests to the cache entry this guard is for.
+-    Guard(QuickCachePlaceholderGuard<'a>),
++    Guard(QuickCachePlaceholderGuard<'a>, Option<usize>),
+ }
+ 
+ impl<'a> CachedResourcesOrGuard<'a> {
+     /// Insert into the cache according to http spec
+     pub fn insert(self, request: &Request, response: &Response) {
++        let body_bytes_per_url = match &self {
++            Self::Value(_, limit) | Self::Guard(_, limit) => *limit,
++        };
++        if body_bytes_per_url.is_some_and(|limit| {
++            response.aborted.load(Ordering::Acquire) ||
++                !matches!(*response.body.lock(), ResponseBody::Done(ref body) if body.capacity() <= limit)
++        }) {
++            return;
++        }
+         if pref!(network_http_cache_disabled) {
+             return;
+         }
+@@ -1234,21 +1297,36 @@ impl<'a> CachedResourcesOrGuard<'a> {
+         };
+ 
+         match self {
+-            CachedResourcesOrGuard::Value(mut cached_resources) => {
++            CachedResourcesOrGuard::Value(mut cached_resources, _) => {
+                 // Ensure that any existing complete response is replaced by the new
+                 // complete response if the two responses match according to the fields
+                 // named in the `Vary` header.
+-                if response.status == StatusCode::OK {
+-                    cached_resources.retain(|cached_resource| {
+-                        cached_resource.status != StatusCode::OK ||
+-                            !cached_resource.is_done() ||
+-                            !cached_resource.vary_header_matches(&request.headers)
+-                    });
++                let keep_variant = |cached_resource: &CachedResource| {
++                    response.status != StatusCode::OK
++                        || cached_resource.status != StatusCode::OK
++                        || !cached_resource.is_done()
++                        || !cached_resource.vary_header_matches(&request.headers)
++                };
++                if let Some(limit) = body_bytes_per_url {
++                    let body_capacity = |resource: &CachedResource| match *resource.body.lock() {
++                        ResponseBody::Done(ref body) => body.capacity(),
++                        ResponseBody::Empty | ResponseBody::Receiving(_) => usize::MAX,
++                    };
++                    let retained_variants = cached_resources.iter().filter(|r| keep_variant(r));
++                    let (variants, total) = retained_variants.fold(
++                        (1, body_capacity(&entry_resource)),
++                        |(variants, total), variant| {
++                            (variants + 1, total.saturating_add(body_capacity(variant)))
++                        },
++                    );
++                    if variants > COMPACT_CACHE_VARIANTS_PER_URL || total > limit {
++                        return;
++                    }
+                 }
+-
++                cached_resources.retain(keep_variant);
+                 cached_resources.push(entry_resource);
+             },
+-            CachedResourcesOrGuard::Guard(placeholder_guard) => {
++            CachedResourcesOrGuard::Guard(placeholder_guard, _) => {
+                 if placeholder_guard
+                     .insert(std::sync::Arc::new(TokioRwLock::new(vec![entry_resource])))
+                     .is_err()
+@@ -1262,10 +1340,118 @@ impl<'a> CachedResourcesOrGuard<'a> {
+     /// If the guard is a value, return it as a mut reference. If the guard is a guard, return None
+     pub fn try_as_mut(&mut self) -> Option<&mut Vec<CachedResource>> {
+         match self {
+-            CachedResourcesOrGuard::Value(owned_rw_lock_write_guard) => {
++            CachedResourcesOrGuard::Value(owned_rw_lock_write_guard, _) => {
+                 Some(owned_rw_lock_write_guard.as_mut())
+             },
+-            CachedResourcesOrGuard::Guard(_) => None,
++            CachedResourcesOrGuard::Guard(..) => None,
+         }
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use net_traits::blob_url_store::UrlWithBlobClaim;
++    use net_traits::request::{Referrer, RequestBuilder};
++    use net_traits::ResourceTimingType;
++
++    use super::*;
++
++    fn cache() -> HttpCache {
++        HttpCache::with_memory_cache(64, None, MemoryCacheLifecycle::empty(), true)
++    }
++
++    fn resource(path: &str, body: ResponseBody) -> (Request, Response) {
++        let url = ServoUrl::parse(&format!("http://localhost/{path}")).unwrap();
++        let request = RequestBuilder::new(
++            None,
++            UrlWithBlobClaim::new(url.clone(), None),
++            Referrer::NoReferrer,
++        )
++        .origin(url.origin())
++        .build();
++        let mut response = Response::new(
++            url,
++            ResourceFetchTiming::new(ResourceTimingType::Navigation),
++        );
++        response
++            .headers
++            .insert(header::CACHE_CONTROL, "max-age=3600".parse().unwrap());
++        *response.body.lock() = body;
++        (request, response)
++    }
++
++    #[tokio::test]
++    async fn compact_cache_admits_only_completed_bodies_that_fit() {
++        let cache = cache();
++        let limit = cache.body_bytes_per_url.unwrap();
++        assert_eq!(limit, 512 * 1024);
++        let generation = cache.deferred_admission_generation().unwrap();
++
++        let (request, response) = resource("pending", ResponseBody::Receiving(vec![1]));
++        cache.store_completed(&request, &response, generation).await;
++        assert!(cache
++            .construct_response(&request, &mut None)
++            .await
++            .is_none());
++
++        // Capacity is the retained allocation, even if the body has one byte.
++        let mut bytes = Vec::with_capacity(limit + 1);
++        bytes.push(7);
++        let (request, response) = resource("oversized", ResponseBody::Done(bytes));
++        cache.store_completed(&request, &response, generation).await;
++        assert!(cache
++            .construct_response(&request, &mut None)
++            .await
++            .is_none());
++        assert!(matches!(*response.body.lock(), ResponseBody::Done(ref bytes) if bytes.as_slice() == [7]));
++
++        let (request, response) = resource("small", ResponseBody::Done(vec![9]));
++        cache.store_completed(&request, &response, generation).await;
++        let cached = cache.construct_response(&request, &mut None).await.unwrap();
++        assert_eq!(*cached.body.lock(), ResponseBody::Done(vec![9]));
++
++        cache.clear();
++        cache.store_completed(&request, &response, generation).await;
++        assert!(cache
++            .construct_response(&request, &mut None)
++            .await
++            .is_none());
++    }
++
++    #[tokio::test]
++    async fn compact_cache_url_budget_includes_vary_variants() {
++        let cache = cache();
++        let limit = cache.body_bytes_per_url.unwrap();
++        let generation = cache.deferred_admission_generation().unwrap();
++        let (mut english, mut english_response) =
++            resource("variants", ResponseBody::Done(vec![1; limit / 2]));
++        english
++            .headers
++            .insert(header::ACCEPT_LANGUAGE, "en".parse().unwrap());
++        english_response
++            .headers
++            .insert(header::VARY, "accept-language".parse().unwrap());
++        cache
++            .store_completed(&english, &english_response, generation)
++            .await;
++
++        let (mut spanish, mut spanish_response) =
++            resource("variants", ResponseBody::Done(vec![2; limit / 2 + 1]));
++        spanish
++            .headers
++            .insert(header::ACCEPT_LANGUAGE, "es".parse().unwrap());
++        spanish_response
++            .headers
++            .insert(header::VARY, "accept-language".parse().unwrap());
++        cache
++            .store_completed(&spanish, &spanish_response, generation)
++            .await;
++
++        assert!(cache
++            .construct_response(&spanish, &mut None)
++            .await
++            .is_none());
++        let cached = cache.construct_response(&english, &mut None).await.unwrap();
++        assert_eq!(*cached.body.lock(), ResponseBody::Done(vec![1; limit / 2]));
++    }
++}
 diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
-index cd37583373b575aae5ad2566cdc9c6743a427388..720785bd11387cf3c8743487f03247e653a177ef 100644
+index cd37583373b575aae5ad2566cdc9c6743a427388..33edd42af09ce24107cba15eb69afb924854b7aa 100644
 --- a/components/net/http_loader.rs
 +++ b/components/net/http_loader.rs
 @@ -5,7 +5,7 @@
@@ -5188,7 +5706,35 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..720785bd11387cf3c8743487f03247e6
      // Step 9. If request’s mode is "cors", locationURL includes credentials,
      // and request’s origin is not same origin with locationURL’s origin, then return a network error.
      let has_credentials = has_credentials(&location_url);
-@@ -2181,6 +2188,37 @@ impl Drop for ResponseEndTimer {
+@@ -1692,7 +1699,13 @@ async fn http_network_or_cache_fetch(
+ 
+                 // Per https://httpwg.org/specs/rfc9111.html#response.cacheability we must not cache responses
+                 // if the No-Store directive is present
+-                if http_request.cache_mode != CacheMode::NoStore {
++                if http_request.cache_mode != CacheMode::NoStore
++                    && context
++                        .state
++                        .http_cache
++                        .deferred_admission_generation()
++                        .is_none()
++                {
+                     // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
+                     //             "Storing Responses in Caches" chapter of HTTP Caching.
+                     cache_guard.insert(http_request, forward_response);
+@@ -1886,10 +1899,10 @@ async fn block_for_cache_ready<'a>(
+     let guard_result = context.state.http_cache.get_or_guard(entry_key).await;
+ 
+     match guard_result {
+-        CachedResourcesOrGuard::Guard(_) => {
++        CachedResourcesOrGuard::Guard(..) => {
+             *done_chan = None;
+         },
+-        CachedResourcesOrGuard::Value(ref cached_resources) => {
++        CachedResourcesOrGuard::Value(ref cached_resources, _) => {
+             // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
+             // HTTP cache partition, given httpRequest.
+             // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
+@@ -2181,6 +2194,37 @@ impl Drop for ResponseEndTimer {
      }
  }
  
@@ -5226,7 +5772,17 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..720785bd11387cf3c8743487f03247e6
  /// [HTTP network fetch](https://fetch.spec.whatwg.org/#http-network-fetch)
  #[servo_tracing::instrument(skip_all,fields(url=fetch_params.request.url().as_str()))]
  async fn http_network_fetch(
-@@ -2412,7 +2450,14 @@ async fn http_network_fetch(
+@@ -2190,6 +2234,9 @@ async fn http_network_fetch(
+     context: &FetchContext,
+ ) -> Response {
+     let mut response_end_timer = ResponseEndTimer(Some(fetch_params.timing_info.clone()));
++    // A clear during connection setup or while receiving the headers
++    // must also invalidate a deferred cache write.
++    let initial_generation = context.state.http_cache.deferred_admission_generation();
+ 
+     // Step 1: Let request be fetchParams’s request.
+     let request = &mut fetch_params.request;
+@@ -2412,8 +2459,37 @@ async fn http_network_fetch(
      }
      .min(pref!(network_max_content_length) as usize);
      let _ = done_sender.send(Data::ContentLength(prealloc_size));
@@ -5240,9 +5796,32 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..720785bd11387cf3c8743487f03247e6
 +    };
 +    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(capacity));
      let response_body2 = response_body.clone();
++    // The compact cache takes no ownership of growing response bodies.
++    // Admit successful responses before EOF so the next request can replay them.
++    let cache_admission = initial_generation
++        .filter(|_| {
++            !stream_only
++                && request.method == Method::GET
++                && request.cache_mode != CacheMode::NoStore
++                && !request.headers.contains_key(AUTHORIZATION)
++                && response.status != StatusCode::NOT_MODIFIED
++                && !response
++                    .headers
++                    .typed_get::<CacheControl>()
++                    .is_some_and(|cc| cc.no_store())
++        })
++        .map(|generation| {
++            (
++                context.state.clone(),
++                request.clone(),
++                response.clone(),
++                generation,
++            )
++        });
  
      spawn_task(
-@@ -2428,7 +2473,11 @@ async fn http_network_fetch(
+         response_stream
+@@ -2428,34 +2504,47 @@ async fn http_network_fetch(
                      )));
                  }
                  if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
@@ -5255,6 +5834,72 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..720785bd11387cf3c8743487f03247e6
                      let _ = done_sender.send(Data::Payload(chunk));
                  }
                  future::ready(Ok(response_body_accumulator))
+             })
+-            .and_then(move |complete_response_body| {
++            .and_then(move |complete_response_body| async move {
+                 debug!("successfully finished response for {:?}", url1);
+-                let mut body = complete_response_body.lock();
+-                let mut completed_body = match *body {
+-                    ResponseBody::Receiving(ref mut body) => std::mem::take(body),
+-                    _ => vec![],
+-                };
+-                // This allocation may be retained by the http-cache.
+-                completed_body.shrink_to_fit();
+-                // If devtools is disabled avoid cloning, since the result would
+-                // be unused anyway.
+                 #[cfg(feature = "devtools")]
+-                let devtools_response_body = if devtools_chan.is_some() {
+-                    let (data, truncated, content_size) = body_for_devtools(&completed_body);
+-                    Some(DevtoolsHttpResponseBody {
+-                        data: data.into(),
+-                        truncated,
+-                        content_size,
+-                    })
+-                } else {
+-                    None
+-                };
+-                *body = ResponseBody::Done(completed_body);
++                let devtools_response_body;
++                {
++                    let mut body = complete_response_body.lock();
++                    let mut completed_body = match *body {
++                        ResponseBody::Receiving(ref mut body) => std::mem::take(body),
++                        _ => vec![],
++                    };
++                    // This allocation may be retained by the http-cache.
++                    completed_body.shrink_to_fit();
++                    #[cfg(feature = "devtools")]
++                    {
++                        devtools_response_body = devtools_chan.as_ref().map(|_| {
++                            let (data, truncated, content_size) =
++                                body_for_devtools(&completed_body);
++                            DevtoolsHttpResponseBody {
++                                data: data.into(),
++                                truncated,
++                                content_size,
++                            }
++                        });
++                    }
++                    *body = ResponseBody::Done(completed_body);
++                }
++                if let Some((state, request, response, generation)) = cache_admission {
++                    state
++                        .http_cache
++                        .store_completed(&request, &response, generation)
++                        .await;
++                }
+                 #[cfg(feature = "devtools")]
+                 send_response_values_to_devtools(
+                     Some(headers),
+@@ -2467,7 +2556,7 @@ async fn http_network_fetch(
+                 );
+                 timing_ptr2.set_attribute(ResourceAttribute::ResponseEnd);
+                 let _ = done_sender2.send(Data::Done);
+-                future::ready(Ok(()))
++                Ok(())
+             })
+             .map_err(move |error| {
+                 if let std::io::ErrorKind::InvalidData = error.kind() {
 diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
 index c0678eb9877bc8bb9d7ddc49cbe610dc1a6453d2..2bdb24ccc36ce3c575c1e9a33804628af740f289 100644
 --- a/components/script/dom/globalscope/globalscope.rs

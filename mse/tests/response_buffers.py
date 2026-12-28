@@ -33,7 +33,8 @@ CHUNK = 64 * 1024
 STREAM_SIZE = 6 * CHUNK + 23
 PAYLOADS = {
     "stream": (STREAM_SIZE, 11, "no-store"),
-    "cache": (CHUNK // 2 + 17, 37, "public, max-age=60"),
+    "cache": (8 * CHUNK, 37, "public, max-age=60"),
+    "oversize": (8 * CHUNK + 1, 47, "public, max-age=60"),
     "integrity": (CHUNK // 2 + 19, 71, "no-store"),
 }
 XHR_ROUTES = {
@@ -47,7 +48,7 @@ EXPECTED_REQUESTS["integrity"] = 2
 LAST_STAGE = "fetch-integrity-rejection"
 STAGES = {
     "xhr-first", "xhr-second", "xhr-head", "fetch-stream", "fetch-cache-fill",
-    "fetch-cache-replay", "fetch-integrity", LAST_STAGE,
+    "fetch-oversize", "fetch-cache-replay", "fetch-integrity", LAST_STAGE,
 }
 PROBE_ERRORS = {"invalid_sample", "evaluation_failed", "evaluation_timeout", "document_timeout"}
 
@@ -154,7 +155,9 @@ def collect(process, events, probe_path, report, enabled, timeout):
             if event.get("event") == "start":
                 configured = event.get("streamUncached")
                 report["streamUncached"] = configured if type(configured) is bool else None
-                if configured is not enabled or event.get("muted") is not True:
+                report["compactCache"] = event.get("compactCache")
+                if (configured is not enabled or event.get("muted") is not True
+                        or report["compactCache"] is not report["expectedCompactCache"]):
                     return "probe-start-mismatch"
             elif event.get("event") == "sample":
                 counters = event.get("networkBuffers")
@@ -202,11 +205,12 @@ def run(args, report):
         probe_path = Path(directory).resolve() / "probe.jsonl"
         with serve_fixture(events, hits) as url:
             command = [str(args.exe.resolve()), "--probe", "--muted", "--report", str(probe_path), url]
-            with patch.dict(os.environ, WEBRUST2_STREAM_UNCACHED=args.stream_uncached):
+            with patch.dict(os.environ, WEBRUST2_STREAM_UNCACHED=args.stream_uncached,
+                            WEBRUST2_COMPACT_CACHE=args.compact_cache):
                 with _launch_windows(command, log, True) as process:
                     status = collect(process, events, probe_path, report, enabled, args.timeout)
     report["requests"] = dict(hits)
-    if status == "pass" and hits != EXPECTED_REQUESTS:
+    if status == "pass" and hits != report["expectedRequests"]:
         return "origin-request-count-mismatch"
     return status
 
@@ -214,6 +218,8 @@ def run(args, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--exe", required=True, type=Path, help="WebRust2 MSE host executable")
+    parser.add_argument("--compact-cache", choices=("0", "1"), default="1",
+                        help="Compare bounded retention with ordinary cache admission")
     parser.add_argument("--stream-uncached", choices=("0", "1"), default="1",
                         help="Enable uncached streaming (default) or run the buffered control")
     parser.add_argument("--timeout", type=float, default=10, help="Host timeout in seconds")
@@ -226,7 +232,8 @@ def main():
     report = {"expectedNetworkBuffers": {
         "streamedResponses": int(args.stream_uncached),
         "streamedBytes": STREAM_SIZE if args.stream_uncached == "1" else 0,
-    }, "expectedRequests": EXPECTED_REQUESTS}
+    }, "expectedRequests": {**EXPECTED_REQUESTS, "oversize": 1 + int(args.compact_cache)},
+        "expectedCompactCache": args.compact_cache == "1"}
     start = monotonic()
     try:
         report["status"] = run(args, report)

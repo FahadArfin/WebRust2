@@ -3,6 +3,7 @@ r"""Check Windows MSE presentation with an isolated, synthetic H.264 fixture.
 From WebRust2, run:
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --cpu
+  python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --staging
 """
 
 import argparse
@@ -21,7 +22,8 @@ from smoke import HERE
 from telemetry import serve
 
 
-WIDTH, HEIGHT, RATE = 160, 90, 12
+# BGRA rows are 648 bytes before D3D11 pitch alignment.
+WIDTH, HEIGHT, RATE = 162, 90, 12
 CORNERS = ((228, 45, 44), (42, 212, 65), (46, 75, 224), (238, 210, 43))
 CENTER_COLORS = ((237, 237, 237), (17, 17, 17))
 CORNER_INDICES = (0, 2, 6, 8)
@@ -178,6 +180,27 @@ def native_progress(samples, cpu):
     return "pass"
 
 
+def staging_progress(samples):
+    counts = ("d3d11Avc", "d3d11Convert", "surfaceReadbacks", "interopFallbacks", "paddedMappedUploads")
+    bridge = ("d3d11Interop", "createdTextures", "reusedTextures", "sameFrameHits")
+    observed = [sample.get("nativeBuffers") for sample in samples]
+    if len(observed) < 2 or any(
+        not isinstance(row, dict)
+        or any(type(row.get(key)) is not int or row[key] < 0 for key in (*counts, *bridge))
+        for row in observed
+    ):
+        return "missing-staging-samples"
+    if any(row[key] != 0 for row in observed for key in bridge):
+        return "unexpected-interop"
+    if any(not 0 <= row["paddedMappedUploads"] <= row["surfaceReadbacks"] <= row["interopFallbacks"]
+           for row in observed):
+        return "inconsistent-staging-counters"
+    first, latest = observed[0], observed[-1]
+    if not all(latest[key] > first[key] for key in counts):
+        return "stalled-staging-counters"
+    return "pass"
+
+
 def verdict(report):
     if not any(
         event.get("type") == "playing" and (event.get("width"), event.get("height")) == (WIDTH, HEIGHT)
@@ -196,6 +219,8 @@ def verdict(report):
     first_time, first_phase = phases[0]
     if not any(time > first_time and phase != first_phase for time, phase in phases[1:]):
         return "missing-motion"
+    if report["stagingControl"]:
+        return staging_progress(report["nativeSamples"])
     return native_progress(report["nativeSamples"], report["cpuControl"])
 
 
@@ -241,7 +266,11 @@ def run(args, report):
         queue = Queue(maxsize=32)
         with serve(test_page(fixture), media, queue) as url:
             command = [str(args.exe.resolve()), "--probe", "--muted", "--report", str(probe_path), url]
-            env = {"WEBRUST2_FIXTURE_PIXELS": "1", "WEBRUST2_D3D11_INTEROP": "0" if args.cpu else "1"}
+            env = {
+                "WEBRUST2_FIXTURE_PIXELS": "1",
+                "WEBRUST2_D3D11_INTEROP": "0" if args.cpu else "1",
+                "WEBRUST2_FIXTURE_UPLOAD": "1" if args.staging else "0",
+            }
             with (args.host_log.open("xb") if args.host_log else TemporaryFile()) as log:
                 with patch.dict(os.environ, env), _launch_windows(command, log, True) as process:
                     return collect(process, queue, probe_path, report, args.timeout)
@@ -251,7 +280,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--exe", required=True, type=Path, help="WebRust2 MSE host executable")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable with libx264")
-    parser.add_argument("--cpu", action="store_true", help="Verify the control path with interop disabled")
+    controls = parser.add_mutually_exclusive_group()
+    controls.add_argument("--cpu", action="store_true", help="Verify playback with interop disabled")
+    controls.add_argument("--staging", action="store_true", help="Verify ANGLE upload from a mapped D3D11 frame")
     parser.add_argument("--timeout", type=float, default=8, help="Host timeout in seconds")
     parser.add_argument("--json", type=Path, help="Also save the result to this file")
     parser.add_argument("--host-log", type=Path, help="New local file for host stdout/stderr")
@@ -261,7 +292,8 @@ def main():
 
     start = monotonic()
     report = {
-        "cpuControl": args.cpu, "pageEvents": [], "pixelSamples": [], "nativeSamples": [], "probeErrors": [],
+        "cpuControl": args.cpu, "stagingControl": args.staging,
+        "pageEvents": [], "pixelSamples": [], "nativeSamples": [], "probeErrors": [],
     }
     try:
         report["status"] = run(args, report)

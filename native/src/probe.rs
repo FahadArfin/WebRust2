@@ -99,10 +99,44 @@ impl Probe {
                 "compactJs": crate::compact_playback(!direct),
                 "angleBuild": cfg!(feature = "angle"),
                 "streamUncached": crate::stream_uncached(!direct),
+                "compactCache": crate::compact_cache(!direct),
                 "startupGc": crate::startup_gc(!direct),
             })
         )?;
         servo_media_gstreamer::mse_probe::enable();
+        let fixture = (muted
+            && direct
+            && std::env::var_os("WEBRUST2_FIXTURE_PIXELS").as_deref()
+                == Some(std::ffi::OsStr::new("1")))
+        .then(|| url::Url::parse(expected).ok())
+        .flatten()
+        .filter(|url| {
+            url.scheme() == "http"
+                && url.host_str() == Some("127.0.0.1")
+                && url.port().is_some()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        });
+        #[cfg(all(windows, feature = "angle"))]
+        if fixture.as_ref().is_some_and(|url| {
+            url.username().is_empty()
+                && url.password().is_none()
+                && url
+                    .path()
+                    .strip_prefix('/')
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(token, page)| {
+                        page == "index.html"
+                            && token.len() == 32
+                            && token.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+                            })
+                    })
+        }) && std::env::var_os("WEBRUST2_FIXTURE_UPLOAD").as_deref()
+            == Some(std::ffi::OsStr::new("1"))
+        {
+            servo_media_gstreamer::mse_probe::enable_fixture_upload();
+        }
         let start = Instant::now();
         Ok(Self {
             report,
@@ -119,20 +153,7 @@ impl Probe {
             pending: None,
             request_memory,
             memory: None,
-            fixture: (muted
-                && direct
-                && std::env::var_os("WEBRUST2_FIXTURE_PIXELS").as_deref()
-                    == Some(std::ffi::OsStr::new("1")))
-            .then(|| url::Url::parse(expected).ok())
-            .flatten()
-            .filter(|url| {
-                url.scheme() == "http"
-                    && url.host_str() == Some("127.0.0.1")
-                    && url.port().is_some()
-                    && url.query().is_none()
-                    && url.fragment().is_none()
-            })
-            .map(|url| (url, start)),
+            fixture: fixture.map(|url| (url, start)),
         })
     }
 
@@ -219,6 +240,8 @@ impl Probe {
                         line["nativeBuffers"]["d3d11Interop"] = json!(surfaces);
                         line["nativeBuffers"]["surfaceReadbacks"] = json!(copies);
                         line["nativeBuffers"]["interopFallbacks"] = json!(fallback);
+                        line["nativeBuffers"]["paddedMappedUploads"] =
+                            json!(servo_media_gstreamer::mse_probe::padded_mapped_uploads());
                         let [
                             created,
                             reused,

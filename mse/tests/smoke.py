@@ -3,10 +3,12 @@
 import argparse
 import json
 import math
+import os
 from pathlib import Path
 from queue import Empty, Queue
 from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic
+from unittest.mock import patch
 
 from fixtures import WEBM_CODECS, generate
 from host_process import launch
@@ -17,14 +19,18 @@ SUITES = {
     "smoke": ["muxed", "lifecycle"],
     "all": ["muxed", "lifecycle", "negative", "multi"],
 }
-PLAYBACK = {"muxed", "multi", *WEBM_CODECS}
+BACK_BUFFER_WINDOWS = {"back-buffer": 6, "back-buffer-control": 0}
+PLAYBACK = {"muxed", "multi", *WEBM_CODECS, *BACK_BUFFER_WINDOWS}
 
 
 def test_page(cases, files):
     # Separate script tags allow the bootstrap to report case syntax errors.
+    sources = ["harness", "playback", "lifecycle", "negative"]
+    if BACK_BUFFER_WINDOWS.keys() & set(cases):
+        sources.append("back_buffer")
     scripts = "".join(
         "<script>\n" + (HERE / f"{name}.js").read_text(encoding="utf-8") + "\n</script>"
-        for name in ("harness", "playback", "lifecycle", "negative")
+        for name in sources
     )
     return (
         "<!doctype html><meta charset=utf-8><title>WebRust2 MSE</title><body>"
@@ -102,25 +108,36 @@ def collect(process, queue, report, timeout):
 def run(args, report):
     if not args.exe.is_file():
         raise FileNotFoundError(f"Host executable was not found: {args.exe}")
+    back_window = BACK_BUFFER_WINDOWS.get(args.case)
     with TemporaryDirectory(prefix="webrust2-mse-") as tmp:
         directory = Path(tmp)
         cases = set(report["cases"])
         tracks = cases & {"muxed", *WEBM_CODECS}
-        if cases & {"lifecycle", "negative", "multi"}:
+        if cases & {"lifecycle", "negative", "multi", *BACK_BUFFER_WINDOWS}:
             tracks.add("video")
         if "multi" in cases:
             tracks.add("audio")
-        files = generate(directory, args.ffmpeg, tracks=tracks)
+        files = generate(directory, args.ffmpeg, tracks=tracks,
+                         seconds=14 if back_window is not None else 3.5)
         media = {path.name: path.read_bytes() for path in directory.iterdir()}
     report["fixtures"] = {
         key: {"mime": fixture["mime"], "fragments": len(fixture["segments"])}
         for key, fixture in files.items()
     }
+    host_env = {}
+    if back_window is not None:
+        fixture_bytes = sum(map(len, media.values()))
+        if len(files["video"]["segments"]) != 14 or not 0 < fixture_bytes < 1024 * 1024:
+            raise ValueError("Expected 14 one-second fragments below the native byte quota")
+        report.update(backBufferWindowSeconds=back_window, fixtureBytes=fixture_bytes)
+        host_env["WEBRUST2_MSE_BACK_SECONDS"] = str(back_window)
     queue = Queue(maxsize=256)
     page = test_page(report["cases"], files)
     with serve(page, media, queue) as url:
         with (args.host_log.open("xb") if args.host_log else TemporaryFile()) as log:
-            with launch(args.exe, url, log, args.isolated_desktop) as process:
+            with patch.dict(os.environ, host_env), launch(
+                args.exe, url, log, args.isolated_desktop
+            ) as process:
                 return collect(process, queue, report, args.timeout)
 
 
@@ -129,13 +146,16 @@ def main():
     parser.add_argument("--exe", required=True, type=Path, help="WebRust2 MSE host executable")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable")
     parser.add_argument("--isolated-desktop", action="store_true", help="Windows only")
-    parser.add_argument("--case", choices=[*SUITES, *SUITES["all"], *WEBM_CODECS], default="smoke")
-    parser.add_argument("--timeout", type=float, default=8, help="Host timeout in seconds")
+    parser.add_argument("--case", choices=[*SUITES, *SUITES["all"], *WEBM_CODECS,
+                                          *BACK_BUFFER_WINDOWS], default="smoke")
+    parser.add_argument("--timeout", type=float, help="Host timeout in seconds (8 or 25 for eviction)")
     parser.add_argument("--require-frames", action="store_true",
                         help="Require changing canvas pixels or multiple video frame callbacks")
     parser.add_argument("--json", type=Path, help="Also save the result to this file")
     parser.add_argument("--host-log", type=Path, help="New local file for host stdout/stderr")
     args = parser.parse_args()
+    if args.timeout is None:
+        args.timeout = 25 if args.case in BACK_BUFFER_WINDOWS else 8
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be finite and positive")
     start = monotonic()

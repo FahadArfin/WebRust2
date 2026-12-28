@@ -98,7 +98,10 @@ async function runCase(name, files) {
     check(ms.readyState === 'open', 'MediaSource state after sourceopen');
     note('sourceopen');
     const t = { files, video, url, ms, add, append, bytes, check, note, until, update };
-    const test = name === 'lifecycle' ? lifecycle : name === 'negative' ? negative : playback;
+    let test = playback;
+    if (name === 'lifecycle') test = lifecycle;
+    if (name === 'negative') test = negative;
+    if (name === 'back-buffer' || name === 'back-buffer-control') test = backBuffer;
     return { updates, evidence: await test(t, name) };
   } catch (error) {
     note('failure context', {
