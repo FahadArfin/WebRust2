@@ -1,0 +1,32 @@
+# WebRust2
+
+An experimental Windows x64 Servo backend for [Astra Browser](https://github.com/FahadArfin/Astra-Browser). It runs the [official Servo 0.9.0 engine](https://github.com/servo/servo/releases/tag/v0.9.0) in its own window. The small Rust host starts one Servo session with a fresh configuration directory, a two-thread layout setting and a Windows job that closes the engine with the host.
+
+**For public test pages only.** A job controls process lifetime and provides no security sandbox. This experiment has no WebView2 isolation guarantee, extension support, shared logins, or certified DRM support. The URL is visible in process arguments. Avoid private links and sensitive data. Configuration cleanup is best effort after abnormal termination. The address restrictions govern the starting URL only.
+
+## Try it
+
+Download WebRust2-win-x64.zip from Releases or the Windows workflow artifact. Extract the WebRust2 folder next to astra.exe. Open PowerShell 7 in the directory containing astra.exe and run
+
+~~~powershell
+./WebRust2/scripts/runtime.ps1 -Destination ./WebRust2/servo
+./astra.exe --webrust2 https://example.org/
+~~~
+
+The setup helper downloads Servo once and verifies the pinned SHA-256 before extraction. Keep the entire folder together. It never replaces an existing runtime. The portable Astra package is convenient for this layout. Astra also offers **Tools → Open in WebRust2**. The menu keeps the current tab open. Launch directly for a clean measurement without a second engine.
+
+For a standalone session, run **WebRust2/webrust2.exe https://example.org/**. The host accepts one HTTPS address or numeric HTTP loopback address. No file, data, or browser flags are passed through. To remove the optional backend, close its windows and remove its WebRust2 folder.
+
+## Build and verify
+
+Use Windows x64, the MSVC toolchain, Rust 1.101 and PowerShell 7.
+
+~~~powershell
+cargo build --locked --release
+./scripts/runtime.ps1 -Destination target/release/servo
+python tests/smoke.py --exe target/release/webrust2.exe
+~~~
+
+The Windows workflow compiles the host, stages the official runtime and verifies a one-time loopback beacon after Servo executes JavaScript and computes CSS layout. [Runtime provenance and licenses](scripts/THIRD_PARTY.md).
+
+Servo chooses its own rendering and media paths. The stable Astra backend keeps its existing D3D11 path. A lower working set on an incomplete page is not evidence of more efficient video playback. Compare identical content, resolution, frame progress, dropped frames, CPU, private working set, commit and GPU counters before drawing conclusions.
