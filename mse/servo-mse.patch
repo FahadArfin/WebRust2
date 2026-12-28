@@ -6099,17 +6099,19 @@ index 790c6192674e0ff1e991a12ddcafc9f513f0640e..ea72b7374869fbef82192f7d7522dcb7
              },
              StreamType::Seekable => (),
 diff --git a/components/media/media-thread/lib.rs b/components/media/media-thread/lib.rs
-index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..9129c17adc98b44422640316a6376464bfee1ab8 100644
+index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..9b67afd67d93bce468d9c6cc5982dd4a159e016d 100644
 --- a/components/media/media-thread/lib.rs
 +++ b/components/media/media-thread/lib.rs
-@@ -6,6 +6,16 @@
+@@ -6,6 +6,18 @@
  #![allow(clippy::type_complexity)]
  
  mod media_thread;
 +#[cfg(windows)]
 +mod native_video;
 +#[cfg(windows)]
-+pub use native_video::{NativeVideoImage, native_video_frame_counts};
++pub use native_video::{
++    NativeVideoImage, native_video_frame_counts, native_video_frame_needs_acquire,
++};
 +
 +/// Return zero counts on platforms without the Windows native video path.
 +#[cfg(not(windows))]
@@ -6119,7 +6121,7 @@ index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..9129c17adc98b44422640316a6376464
  
  use std::sync::Mutex;
  
-@@ -144,6 +154,11 @@
+@@ -144,6 +156,11 @@
      }
  
      pub fn initialize_image_handler(external_image_handlers: &mut WebRenderExternalImageHandlers) {
@@ -6133,10 +6135,10 @@ index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..9129c17adc98b44422640316a6376464
          }
 diff --git a/components/media/media-thread/native_video.rs b/components/media/media-thread/native_video.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4c5925678503b0b3c06b6a5de54f499a608d91b2
+index 0000000000000000000000000000000000000000..2e4420a64de2eacd4235db0e15d7fe2ed3d3598e
 --- /dev/null
 +++ b/components/media/media-thread/native_video.rs
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,487 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -6183,6 +6185,14 @@ index 0000000000000000000000000000000000000000..4c5925678503b0b3c06b6a5de54f499a
 +/// Return process-wide native video publications, first acquisitions and repeated acquisitions.
 +pub fn native_video_frame_counts() -> [u64; 3] {
 +    COUNTS.get().map_or([0; 3], |counts| counts.snapshot())
++}
++
++/// Whether the latest publication on this registered slot still needs a lock.
++pub fn native_video_frame_needs_acquire(id: ExternalImageId) -> Option<bool> {
++    let registry = ACTIVE.lock().ok()?.upgrade()?;
++    let slot = registry.frames.lock().ok()?.get(&id.0)?.upgrade()?;
++    let snapshot = slot.frame.lock().ok()?;
++    Some(!snapshot.acquired)
 +}
 +
 +struct Registry {
@@ -8271,32 +8281,96 @@ index d8c298c7c93b8ae6d719e17ab782cc8444861251..317c1092d06db5a3f1756f1073db9a50
              }
          }
 diff --git a/components/paint/painter.rs b/components/paint/painter.rs
-index 4a4ba11416da9d4bc7405817a45f54de5cd25715..aa387d51b90057cc4ebb73528688a22faf0c2dbf 100644
+index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe648dea6f39 100644
 --- a/components/paint/painter.rs
 +++ b/components/paint/painter.rs
-@@ -91,6 +91,8 @@
+@@ -91,6 +91,11 @@
  
      /// The number of frames pending to receive from WebRender.
      pub(crate) pending_frames: Cell<usize>,
 +    /// A visible native video image changed after the last requested frame.
 +    native_video_frame_pending: Cell<bool>,
++    // Track a single dirty slot when possible. Several dirty slots use the
++    // ordinary follow-up so one image can never suppress another's update.
++    native_video_pending_image: Cell<Option<webrender_api::ExternalImageId>>,
  
      /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
      refresh_driver: Rc<BaseRefreshDriver>,
-@@ -283,6 +285,7 @@
+@@ -283,6 +288,8 @@
              rendering_context,
              needs_repaint: Cell::default(),
              pending_frames: Default::default(),
 +            native_video_frame_pending: Cell::new(false),
++            native_video_pending_image: Cell::new(None),
              screenshot_taker: Default::default(),
              refresh_driver,
              animation_refresh_driver_observer,
-@@ -610,6 +613,16 @@
+@@ -410,6 +417,10 @@
+ 
+     #[servo_tracing::instrument(skip_all)]
+     pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
++        #[cfg(windows)]
++        let awaiting_native_image = self.native_video_pending_image.get().filter(|image| {
++            media::native_video_frame_needs_acquire(*image) == Some(true)
++        });
+         let refresh_driver = self.refresh_driver.clone();
+         let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
+ 
+@@ -420,7 +431,7 @@
+ 
+         self.rendering_context.prepare_for_rendering();
+ 
+-        time_profile!(
++        let painted = time_profile!(
+             ProfilerCategory::Painting,
+             None,
+             time_profiler_channel.clone(),
+@@ -434,7 +445,9 @@
+                 self.clear_background();
+                 if let Some(renderer) = self.webrender_renderer.as_mut() {
+                     let size = self.rendering_context.size2d().to_i32();
+-                    renderer.render(size, 0 /* buffer_age */).ok();
++                    renderer.render(size, 0 /* buffer_age */).is_ok()
++                } else {
++                    false
+                 }
+             }
+         );
+@@ -447,8 +460,23 @@
+             self.set_needs_repaint(RepaintReason::FrameStart);
+         }
+ 
++        #[cfg(windows)]
++        if painted && awaiting_native_image.is_some_and(|image| {
++            media::native_video_frame_needs_acquire(image) == Some(false)
++        }) {
++            // This paint sampled the newest frame on the only pending slot.
++            // A second video-only request would just draw that texture again.
++            self.clear_native_video_frame_request();
++        }
++        #[cfg(not(windows))]
++        let _ = painted;
++
+         self.screenshot_taker.maybe_take_screenshots(self);
+         self.send_pending_paint_metrics_messages_after_composite();
++
++        if native_video_paint_cadence_enabled() {
++            self.send_pending_native_video_frame();
++        }
+     }
+ 
+     fn clear_background(&self) {
+@@ -610,6 +638,30 @@
      pub(crate) fn generate_frame(&self, transaction: &mut Transaction, reason: RenderReasons) {
          transaction.generate_frame(0, true /* present */, false /* tracked */, reason);
          self.pending_frames.set(self.pending_frames.get() + 1);
 +        // Any subsequent frame sees the native image updates already submitted.
++        self.clear_native_video_frame_request();
++    }
++
++    fn clear_native_video_frame_request(&self) {
 +        self.native_video_frame_pending.set(false);
++        self.native_video_pending_image.set(None);
 +    }
 +
 +    fn should_generate_native_video_frame(&self) -> bool {
@@ -8304,11 +8378,20 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..aa387d51b90057cc4ebb73528688a22f
 +            && self.pending_frames.get() == 0
 +            && !self.frame_delayer.pending_frame
 +            && self.frame_delayer.pending_canvas_images.is_empty()
++            && (!native_video_paint_cadence_enabled() || self.needs_repaint.get().is_empty())
 +            && self.webview_renderers.values().any(|view| !view.hidden())
++    }
++
++    fn send_pending_native_video_frame(&mut self) {
++        if self.should_generate_native_video_frame() {
++            let mut transaction = Transaction::new();
++            self.generate_frame(&mut transaction, RenderReasons::SCENE);
++            self.send_transaction(transaction);
++        }
      }
  
      pub(crate) fn hit_test_at_point_with_api_and_document(
-@@ -841,8 +854,15 @@
+@@ -841,8 +893,15 @@
      }
  
      pub(crate) fn report_memory(&self) -> MemoryReport {
@@ -8326,20 +8409,32 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..aa387d51b90057cc4ebb73528688a22f
      }
  
      pub(crate) fn change_running_animations_state(
-@@ -1185,6 +1205,12 @@
+@@ -1185,6 +1244,24 @@
                      }
                      txn.update_image(key, desc, data.into(), &DirtyRect::All)
                  },
 +                ImageUpdate::UpdateNativeVideoFrame(view, key, desc, data) => {
-+                    txn.update_image(key, desc, data.into(), &DirtyRect::All);
 +                    if self.webview_renderer(view).is_some_and(|view| !view.hidden()) {
-+                        self.native_video_frame_pending.set(true);
++                        let already_pending = self.native_video_frame_pending.replace(true);
++                        if native_video_paint_cadence_enabled() {
++                            let image = match &data {
++                                SerializableImageData::External(data) => Some(data.id),
++                                _ => None,
++                            };
++                            let single_image = if already_pending {
++                                image.filter(|id| self.native_video_pending_image.get() == Some(*id))
++                            } else {
++                                image
++                            };
++                            self.native_video_pending_image.set(single_image);
++                        }
 +                    }
++                    txn.update_image(key, desc, data.into(), &DirtyRect::All);
 +                },
                  ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
                      let Some(image) = self.animation_image_cache.get(&image_key) else {
                          error!("Could not find image key in image cache.");
-@@ -1213,6 +1239,8 @@
+@@ -1213,6 +1290,8 @@
  
              self.screenshot_taker
                  .prepare_screenshot_requests_for_render(&*self);
@@ -8348,7 +8443,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..aa387d51b90057cc4ebb73528688a22f
          }
  
          self.send_transaction(txn);
-@@ -1551,7 +1579,7 @@
+@@ -1551,7 +1630,7 @@
          }
      }
  
@@ -8357,21 +8452,37 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..aa387d51b90057cc4ebb73528688a22f
          if repaint_needed {
              self.refresh_cursor()
          }
-@@ -1566,6 +1594,14 @@
-         if !repaint_needed {
+@@ -1567,6 +1646,10 @@
              self.screenshot_taker
                  .maybe_trigger_paint_for_screenshot(self);
-+        }
-+
-+        if self.should_generate_native_video_frame() {
-+            // If updates arrived during the outstanding frame, request just
-+            // one more scene using the latest resource data already submitted.
-+            let mut transaction = Transaction::new();
-+            self.generate_frame(&mut transaction, RenderReasons::SCENE);
-+            self.send_transaction(transaction);
          }
++
++        // The opt-in cadence waits for an already-ready repaint to sample the
++        // slot. A readiness notification without a repaint can still drain it.
++        self.send_pending_native_video_frame();
      }
  
+     pub(crate) fn webviews_needing_repaint(&self) -> Vec<WebViewId> {
+@@ -1589,6 +1672,19 @@
+             .map(|renderer| renderer.scroll_trees_memory_usage(ops))
+             .sum::<usize>()
+     }
++}
++
++fn native_video_paint_cadence_enabled() -> bool {
++    #[cfg(windows)]
++    {
++        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        *ENABLED.get_or_init(|| {
++            std::env::var_os("WEBRUST2_D3D11_VIDEO_PAINT_CADENCE").as_deref()
++                == Some(std::ffi::OsStr::new("1"))
++        })
++    }
++    #[cfg(not(windows))]
++    false
+ }
+ 
+ /// A struct that is reponsible for delaying frame requests until all new canvas images
 diff --git a/components/script/dom/fetch/response.rs b/components/script/dom/fetch/response.rs
 index e1850c22cefd2d81a0a685469a71fbb18c0f11af..0afcb4d84f76f00d20b8ce6b9c622aef58507f34 100644
 --- a/components/script/dom/fetch/response.rs

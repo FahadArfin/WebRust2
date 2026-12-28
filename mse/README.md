@@ -15,6 +15,12 @@ Use the [Windows installation instructions](package/INSTALL.md). Run these comma
 
 YouTube receives the [desktop app identity](https://developers.google.com/youtube/terms/required-minimum-functionality) only on the official initial embed request. Twitch receives its [player iframe](https://dev.twitch.tv/docs/embed/video-and-clips/) inside an ephemeral loopback document. A bounded local listener serves this one document on 127.0.0.1 and closes with the host. Only validated YouTube video and Twitch channel or recording URLs enter lightweight mode. Without that switch, the standalone host opens the public page directly.
 
+### Native video paint timing in 0.1.13
+
+For a comparison with the 0.1.12 experiment, set both `WEBRUST2_D3D11_VIDEO_REPAINT=1` and `WEBRUST2_D3D11_VIDEO_PAINT_CADENCE=1` for the standalone player process. The probe reports `videoRepaint` and `videoPaintCadence`. Both options default to off.
+
+A scheduled paint can pick up a newer texture before another scene is needed. The second switch lets the current paint finish before deciding whether to request a follow-up. A successful paint that acquires the latest image can retire a single pending video refresh. Multiple pending video slots and ambiguous results keep the follow-up. No extra decoded images are queued.
+
 ### Native video scheduling experiment in 0.1.12
 
 Set `WEBRUST2_D3D11_VIDEO_REPAINT=1` for a comparison run on Windows. By default the player retains its original repaint path. When enabled, a visible video updating a stable D3D11 texture may request a WebRender frame directly. Updates coalesce while a frame is outstanding. New image keys, dimension changes and software frames retain their normal layout path. The experiment adds no polling or queue of decoded frames.

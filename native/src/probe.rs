@@ -112,6 +112,9 @@ impl Probe {
         direct: bool,
         compact_gc: Option<crate::mse_args::CompactGc>,
     ) -> io::Result<Self> {
+        let video_repaint = cfg!(windows)
+            && std::env::var_os("WEBRUST2_D3D11_VIDEO_REPAINT").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
         writeln!(
             report,
             "{}",
@@ -130,8 +133,9 @@ impl Probe {
                 "compactMediaCache": crate::compact_media_cache(!direct),
                 "discardHistoryDocuments": crate::discard_history_documents(),
                 "startupGc": crate::startup_gc(!direct),
-                "videoRepaint": cfg!(windows)
-                    && std::env::var_os("WEBRUST2_D3D11_VIDEO_REPAINT").as_deref()
+                "videoRepaint": video_repaint,
+                "videoPaintCadence": video_repaint
+                    && std::env::var_os("WEBRUST2_D3D11_VIDEO_PAINT_CADENCE").as_deref()
                         == Some(std::ffi::OsStr::new("1")),
             })
         )?;
