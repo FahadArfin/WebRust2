@@ -47,6 +47,17 @@ jobs:
           rustup override set 1.101.0
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./prepare.ps1
+          # Fail before the expensive Windows build on stale patch object IDs.
+          @'
+          from pathlib import Path
+          from types import SimpleNamespace
+          from notices.collect import servo_inputs
+
+          _, _, gaps = servo_inputs(SimpleNamespace(servo_patch=None), Path.cwd())
+          if gaps:
+              raise SystemExit("\n".join(gaps))
+          '@ | python -B -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./sdk/stage.ps1 -Destination D:\sdk
       - name: Build the matching GStreamer MSE library and corresponding source
         run: |

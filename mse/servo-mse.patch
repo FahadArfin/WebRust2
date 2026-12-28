@@ -7407,7 +7407,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..944c968453662e5536517fe6155c18e0
 +    }
 +}
 diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
-index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e92f574f5 100644
+index cd37583373b575aae5ad2566cdc9c6743a427388..f0f4545e02fd8726d9e75b215cde511dd2f4f80f 100644
 --- a/components/net/http_loader.rs
 +++ b/components/net/http_loader.rs
 @@ -5,7 +5,7 @@
@@ -7419,7 +7419,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
  use std::time::{Duration, SystemTime};
  
  use async_recursion::async_recursion;
-@@ -68,6 +68,7 @@ use servo_base::generic_channel::GenericSharedMemory;
+@@ -68,6 +68,7 @@
  use servo_base::id::HistoryStateId;
  use servo_config::pref;
  use servo_url::{ImmutableOrigin, ServoUrl};
@@ -7427,7 +7427,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
  use tokio::sync::mpsc::{
      Receiver as TokioReceiver, Sender as TokioSender, UnboundedReceiver, UnboundedSender, channel,
      unbounded_channel,
-@@ -1278,6 +1279,13 @@ pub async fn http_redirect_fetch(
+@@ -1278,6 +1279,13 @@
      // Step 8: Increase request’s redirect count by 1.
      request.redirect_count += 1;
  
@@ -7441,7 +7441,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
      // Step 9. If request’s mode is "cors", locationURL includes credentials,
      // and request’s origin is not same origin with locationURL’s origin, then return a network error.
      let has_credentials = has_credentials(&location_url);
-@@ -1692,7 +1700,13 @@ async fn http_network_or_cache_fetch(
+@@ -1692,7 +1700,13 @@
  
                  // Per https://httpwg.org/specs/rfc9111.html#response.cacheability we must not cache responses
                  // if the No-Store directive is present
@@ -7456,7 +7456,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
                      // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
                      //             "Storing Responses in Caches" chapter of HTTP Caching.
                      cache_guard.insert(http_request, forward_response);
-@@ -1886,10 +1900,10 @@ async fn block_for_cache_ready<'a>(
+@@ -1886,10 +1900,10 @@
      let guard_result = context.state.http_cache.get_or_guard(entry_key).await;
  
      match guard_result {
@@ -7469,7 +7469,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
              // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
              // HTTP cache partition, given httpRequest.
              // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
-@@ -2015,7 +2029,10 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut
+@@ -2015,7 +2029,10 @@
  
          loop {
              match ch.1.recv().await {
@@ -7481,7 +7481,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
                  Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
                  Some(Data::Cancelled) => {
                      // The response was cancelled while the fetch was ongoing.
-@@ -2181,6 +2198,234 @@ impl Drop for ResponseEndTimer {
+@@ -2181,6 +2198,234 @@
      }
  }
  
@@ -7716,7 +7716,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
  /// [HTTP network fetch](https://fetch.spec.whatwg.org/#http-network-fetch)
  #[servo_tracing::instrument(skip_all,fields(url=fetch_params.request.url().as_str()))]
  async fn http_network_fetch(
-@@ -2190,6 +2435,9 @@ async fn http_network_fetch(
+@@ -2190,6 +2435,9 @@
      context: &FetchContext,
  ) -> Response {
      let mut response_end_timer = ResponseEndTimer(Some(fetch_params.timing_info.clone()));
@@ -7726,7 +7726,47 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
  
      // Step 1: Let request be fetchParams’s request.
      let request = &mut fetch_params.request;
-@@ -2412,50 +2660,162 @@ async fn http_network_fetch(
+@@ -2360,14 +2608,14 @@
+ 
+     let response_body = response.body.clone();
+ 
+-    // We're about to spawn a future to be waited on here
+-    let (done_sender, done_receiver) = unbounded_channel();
+-    *done_chan = Some((done_sender.clone(), done_receiver));
+-
+     let cancellation_listener = context.cancellation_listener.clone();
+     if cancellation_listener.cancelled() {
+         return Response::network_error(NetworkError::LoadCancelled);
+     }
++
++    // Publish the completion channel only when a worker will own it.
++    let (done_sender, done_receiver) = unbounded_channel();
++    *done_chan = Some((done_sender.clone(), done_receiver));
+ 
+     #[cfg(feature = "devtools")]
+     let (devtools_request, status, headers, devtools_chan) = {
+@@ -2391,6 +2639,7 @@
+     let url1 = request.url();
+     let url2 = url1.clone();
+ 
++    let encoded = response_stream.body().is_encoded();
+     let prealloc_size: usize = if let Some(possible_length) = response_stream
+         .headers()
+         .get(http::header::CONTENT_LENGTH)
+@@ -2399,11 +2648,7 @@
+     {
+         // For compressed content, we pre-allocate a multiple of the
+         // compressed size, assuming typical content will be highly compressed.
+-        let multiplier: usize = if response_stream.body().is_encoded() {
+-            5
+-        } else {
+-            1
+-        };
++        let multiplier = if encoded { 5 } else { 1 };
+         possible_length.saturating_mul(multiplier)
+     } else {
+         // We don't know the length, so we fallback to something to still
+@@ -2412,50 +2657,162 @@
      }
      .min(pref!(network_max_content_length) as usize);
      let _ = done_sender.send(Data::ContentLength(prealloc_size));
@@ -7772,19 +7812,20 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
 +            // Keep one copy with the consumer and skip replay allocation.
 +            ResponseReplay::Media(0)
 +        } else {
-+            ResponseReplay::bounded(
-+                limit,
-+                response_stream.headers(),
-+                response_stream.body().is_encoded(),
-+            )
++            ResponseReplay::bounded(limit, response_stream.headers(), encoded)
 +        }
 +    } else {
 +        ResponseReplay::Full
 +    };
 +    let limit_media_payload = matches!(replay, ResponseReplay::Media(_))
 +        || (matches!(replay, ResponseReplay::Uncached) && skip_media_replay());
-+    *response_body.lock() =
-+        ResponseBody::Receiving(Vec::with_capacity(replay.capacity(prealloc_size)));
++    // A compressed Content-Length cannot size the decoded replay buffer.
++    // Let incoming chunks grow it within the compact per-response limit.
++    let replay_capacity = match replay {
++        ResponseReplay::Bounded(_) if encoded => 0,
++        _ => replay.capacity(prealloc_size),
++    };
++    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(replay_capacity));
 +
 +    let complete_response_body = response_body.clone();
 +    let stream = response_stream.into_body();
@@ -7798,25 +7839,12 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
 +            let _ = done_sender.send(Data::Cancelled);
 +            std::io::Error::new(std::io::ErrorKind::Interrupted, "Fetch aborted")
 +        };
- 
--    spawn_task(
--        response_stream
--            .into_body()
--            .try_fold(response_body, move |response_body_accumulator, chunk| {
++
 +        let receive = async {
 +            while let Some(chunk) = stream.try_next().await? {
-                 if cancellation_listener.cancelled() {
--                    *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
--                    let _ = done_sender.send(Data::Cancelled);
--                    return future::ready(Err(std::io::Error::new(
--                        std::io::ErrorKind::Interrupted,
--                        "Fetch aborted",
--                    )));
++                if cancellation_listener.cancelled() {
 +                    return Err(abort());
-                 }
--                if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
--                    body.extend_from_slice(&chunk);
--                    let _ = done_sender.send(Data::Payload(chunk));
++                }
 +                let credit = match &budget {
 +                    Some(budget) => Some(
 +                        budget
@@ -7834,52 +7862,40 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
 +                        None => Data::Payload(chunk),
 +                    };
 +                    let _ = done_sender.send(payload);
-                 }
--                future::ready(Ok(response_body_accumulator))
--            })
--            .and_then(move |complete_response_body| {
++                }
 +            }
 +            Ok(replay)
 +        };
 +
-+        if limit_media_payload {
-+            tokio::select! {
-+                biased;
-+                _ = cancellation_listener.wait_for_cancellation() => Err(abort()),
-+                _ = done_sender.closed() => Err(std::io::Error::new(
-+                    std::io::ErrorKind::Interrupted,
-+                    "Fetch response target closed",
-+                )),
-+                result = receive => result,
-+            }
-+        } else {
-+            receive.await
++        // Explicit cancellation must interrupt a stalled read, even when
++        // there is no media credit budget. Keep draining other responses if
++        // their receiver closes so redirect bodies can still fill the cache.
++        tokio::select! {
++            biased;
++            _ = cancellation_listener.wait_for_cancellation() => Err(abort()),
++            _ = done_sender.closed(), if limit_media_payload => Err(std::io::Error::new(
++                std::io::ErrorKind::Interrupted,
++                "Fetch response target closed",
++            )),
++            result = receive => result,
 +        }
 +    };
-+
-+    spawn_task(
+ 
+     spawn_task(
+-        response_stream
+-            .into_body()
+-            .try_fold(response_body, move |response_body_accumulator, chunk| {
+-                if cancellation_listener.cancelled() {
+-                    *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
+-                    let _ = done_sender.send(Data::Cancelled);
+-                    return future::ready(Err(std::io::Error::new(
+-                        std::io::ErrorKind::Interrupted,
+-                        "Fetch aborted",
+-                    )));
 +        receive_body
 +            .and_then(move |replay| async move {
-                 debug!("successfully finished response for {:?}", url1);
--                let mut body = complete_response_body.lock();
--                let mut completed_body = match *body {
--                    ResponseBody::Receiving(ref mut body) => std::mem::take(body),
--                    _ => vec![],
--                };
--                // This allocation may be retained by the http-cache.
--                completed_body.shrink_to_fit();
--                // If devtools is disabled avoid cloning, since the result would
--                // be unused anyway.
-                 #[cfg(feature = "devtools")]
--                let devtools_response_body = if devtools_chan.is_some() {
--                    let (data, truncated, content_size) = body_for_devtools(&completed_body);
--                    Some(DevtoolsHttpResponseBody {
--                        data: data.into(),
--                        truncated,
--                        content_size,
--                    })
--                } else {
--                    None
++                debug!("successfully finished response for {:?}", url1);
++                #[cfg(feature = "devtools")]
 +                let devtools_response_body;
 +                {
 +                    let mut body = complete_response_body.lock();
@@ -7902,7 +7918,10 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
 +                        });
 +                    }
 +                    *body = ResponseBody::Done(completed_body);
-+                }
+                 }
+-                if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
+-                    body.extend_from_slice(&chunk);
+-                    let _ = done_sender.send(Data::Payload(chunk));
 +                let replay_discarded = match replay {
 +                    ResponseReplay::Media(bytes) => {
 +                        SKIPPED_MEDIA_REPLAYS.fetch_add(1, Ordering::Relaxed);
@@ -7914,18 +7933,42 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e
 +                        true
 +                    },
 +                    _ => false,
-                 };
--                *body = ResponseBody::Done(completed_body);
++                };
 +                if let Some((state, request, response, generation)) = cache_admission {
 +                    state
 +                        .http_cache
 +                        .store_completed(&request, &response, generation, replay_discarded)
 +                        .await;
-+                }
+                 }
+-                future::ready(Ok(response_body_accumulator))
+-            })
+-            .and_then(move |complete_response_body| {
+-                debug!("successfully finished response for {:?}", url1);
+-                let mut body = complete_response_body.lock();
+-                let mut completed_body = match *body {
+-                    ResponseBody::Receiving(ref mut body) => std::mem::take(body),
+-                    _ => vec![],
+-                };
+-                // This allocation may be retained by the http-cache.
+-                completed_body.shrink_to_fit();
+-                // If devtools is disabled avoid cloning, since the result would
+-                // be unused anyway.
+-                #[cfg(feature = "devtools")]
+-                let devtools_response_body = if devtools_chan.is_some() {
+-                    let (data, truncated, content_size) = body_for_devtools(&completed_body);
+-                    Some(DevtoolsHttpResponseBody {
+-                        data: data.into(),
+-                        truncated,
+-                        content_size,
+-                    })
+-                } else {
+-                    None
+-                };
+-                *body = ResponseBody::Done(completed_body);
                  #[cfg(feature = "devtools")]
                  send_response_values_to_devtools(
                      Some(headers),
-@@ -2467,7 +2827,7 @@ async fn http_network_fetch(
+@@ -2467,7 +2824,7 @@
                  );
                  timing_ptr2.set_attribute(ResourceAttribute::ResponseEnd);
                  let _ = done_sender2.send(Data::Done);
@@ -9386,6 +9429,39 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..20507ce00744c596699371ee3e4d3809
  
                  self.current_frame_holder = Some(FrameHolder::new(frame));
  
+diff --git a/components/script/dom/html/scripting/htmlscriptelement.rs b/components/script/dom/html/scripting/htmlscriptelement.rs
+index fc061f87406b7009f9ed76f9bdd91e48e9ec4077..be377ffbe27f70a83f2e03bc224d69ebc26cc6a8 100644
+--- a/components/script/dom/html/scripting/htmlscriptelement.rs
++++ b/components/script/dom/html/scripting/htmlscriptelement.rs
+@@ -385,6 +385,8 @@
+                     error, self.url
+                 );
+                 // Step 6, response is an error.
++                // Release any partial body before dispatching the error.
++                drop(self.data);
+                 *elem.result.borrow_mut() = Some(Err(()));
+                 elem.finish_fetching_a_script(cx, self.kind);
+                 return;
+@@ -431,7 +433,8 @@
+                 1,
+             );
+ 
+-            let src = Arc::new(source_text.to_string());
++            let src = Arc::new(source_text.into_owned());
++            drop(self.data);
+ 
+             let task_source = global
+                 .task_manager()
+@@ -474,6 +477,9 @@
+             Some(IntroductionType::SRC_SCRIPT),
+             1,
+         );
++        // Compilation consumed the source. Release the body before the
++        // document may execute the script or dispatch its load event.
++        drop(self.data);
+ 
+         let load = Script::Classic(script);
+         *elem.result.borrow_mut() = Some(Ok(load.into()));
 diff --git a/components/script/dom/mediasource.rs b/components/script/dom/mediasource.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..8fa25f24206c0abf4e2f668eef0854888de45ad7
@@ -10723,7 +10799,7 @@ index d92346ab7c8a1bbb6833f483857872f67b3c2dd3..4cf5f068625aca6575ade64574d8ad25
  
      /// <https://xhr.spec.whatwg.org/#document-response>
 diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
-index be6202515a837f0e2d99a6d43ef68fc63181e78c..abd4a1d33b2eb461dc19f9e0a06ef73b9f5b9c7b 100644
+index be6202515a837f0e2d99a6d43ef68fc63181e78c..b1f5b32f48c48f0dab5c2d8f186420e1299469fd 100644
 --- a/components/script/event_loop/script_thread.rs
 +++ b/components/script/event_loop/script_thread.rs
 @@ -1054,6 +1054,9 @@ impl ScriptThread {
