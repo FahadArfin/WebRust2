@@ -36,7 +36,18 @@ PAYLOADS = {
     "cache": (8 * CHUNK, 37, "public, max-age=60"),
     "oversize": (8 * CHUNK + 1, 47, "public, max-age=60"),
     "integrity": (CHUNK // 2 + 19, 71, "no-store"),
+    "media": (2 * CHUNK + 17, 73, "public, max-age=60"),
+    "media-range": (CHUNK + 29, 79, "public, max-age=60"),
+    "media-integrity": (CHUNK + 31, 83, "public, max-age=60"),
 }
+MEDIA_TYPES = {
+    "media": "video/mp4; codecs=avc1",
+    "media-range": "Video/MP2T",
+    "media-integrity": "audio/mp4",
+}
+MEDIA_RANGE_LENGTH = PAYLOADS["media-range"][0]
+MEDIA_RANGE = f"bytes=16-{15 + MEDIA_RANGE_LENGTH}"
+MEDIA_CONTENT_RANGE = f"bytes 16-{15 + MEDIA_RANGE_LENGTH}/{MEDIA_RANGE_LENGTH + 32}"
 XHR_ROUTES = {
     ("GET", ""): "page",
     ("GET", "first"): "xhr-first",
@@ -49,7 +60,8 @@ EXPECTED_REQUESTS["growing"] = 2
 LAST_STAGE = "fetch-integrity-rejection"
 STAGES = {
     "xhr-first", "xhr-second", "xhr-head", "fetch-stream", "fetch-cache-fill",
-    "fetch-growth", "fetch-oversize", "fetch-cache-replay", "fetch-integrity", LAST_STAGE,
+    "fetch-growth", "fetch-oversize", "fetch-cache-replay", "fetch-media",
+    "fetch-media-range", "fetch-media-integrity", "fetch-integrity", LAST_STAGE,
 }
 PROBE_ERRORS = {"invalid_sample", "evaluation_failed", "evaluation_timeout", "document_timeout"}
 
@@ -61,7 +73,16 @@ def serve_fixture(events, hits):
     for name, (length, seed, cache_control) in PAYLOADS.items():
         body = bytes((index * 29 + (index >> 8) * 13 + seed) & 255 for index in range(length))
         bodies[name] = body
-        manifest[name] = {"length": length, "seed": seed, "cacheControl": cache_control}
+        manifest[name] = {
+            "length": length, "seed": seed, "cacheControl": cache_control,
+            "contentType": MEDIA_TYPES.get(name, "application/octet-stream"),
+        }
+    manifest["media-range"].update(
+        status=206, range=MEDIA_RANGE, contentRange=MEDIA_CONTENT_RANGE,
+    )
+    manifest["media-integrity"]["integrity"] = (
+        "sha256-" + b64encode(sha256(bodies["media-integrity"]).digest()).decode("ascii")
+    )
     digest = b64encode(sha256(bodies["integrity"]).digest()).decode("ascii")
     invalid_digest = b64encode(sha256(bodies["cache"]).digest()).decode("ascii")
     manifest["integrity"]["integrity"] = f"sha256-{digest}"
@@ -94,6 +115,7 @@ def serve_fixture(events, hits):
                 self.accept_result(query)
                 return
             chunked = False
+            status = 200
             if asset == "growing" and self.command == "GET" and not query:
                 name = "growing"
                 # A reload replaces a previously fresh cacheable representation.
@@ -105,7 +127,12 @@ def serve_fixture(events, hits):
             elif asset in PAYLOADS and self.command == "GET" and not query:
                 name, body = asset, bodies[asset]
                 cache = PAYLOADS[asset][2]
-                content_type = "application/octet-stream"
+                content_type = manifest[asset]["contentType"]
+                if name == "media-range":
+                    if self.headers.get("Range") != MEDIA_RANGE:
+                        self.send_error(416)
+                        return
+                    status = 206
             elif asset == "index.html" and (name := XHR_ROUTES.get((self.command, query.get("xhr", [""])[0]))):
                 body, cache, content_type = page, "no-cache", "text/html; charset=utf-8"
             else:
@@ -113,8 +140,10 @@ def serve_fixture(events, hits):
                 return
 
             hits[name] += 1
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", content_type)
+            if status == 206:
+                self.send_header("Content-Range", MEDIA_CONTENT_RANGE)
             if chunked:
                 self.send_header("Transfer-Encoding", "chunked")
             else:
@@ -175,8 +204,10 @@ def collect(process, events, probe_path, report, enabled, timeout):
                 configured = event.get("streamUncached")
                 report["streamUncached"] = configured if type(configured) is bool else None
                 report["compactCache"] = event.get("compactCache")
+                report["compactMediaCache"] = event.get("compactMediaCache")
                 if (configured is not enabled or event.get("muted") is not True
-                        or report["compactCache"] is not report["expectedCompactCache"]):
+                        or report["compactCache"] is not report["expectedCompactCache"]
+                        or report["compactMediaCache"] is not report["expectedCompactMediaCache"]):
                     return "probe-start-mismatch"
             elif event.get("event") == "sample":
                 counters = event.get("networkBuffers")
@@ -225,7 +256,8 @@ def run(args, report):
         with serve_fixture(events, hits) as url:
             command = [str(args.exe.resolve()), "--probe", "--muted", "--report", str(probe_path), url]
             with patch.dict(os.environ, WEBRUST2_STREAM_UNCACHED=args.stream_uncached,
-                            WEBRUST2_COMPACT_CACHE=args.compact_cache):
+                            WEBRUST2_COMPACT_CACHE=args.compact_cache,
+                            WEBRUST2_COMPACT_MEDIA_CACHE=args.compact_media_cache):
                 with _launch_windows(command, log, True) as process:
                     status = collect(process, events, probe_path, report, enabled, args.timeout)
     report["requests"] = dict(hits)
@@ -239,6 +271,8 @@ def main():
     parser.add_argument("--exe", required=True, type=Path, help="WebRust2 MSE host executable")
     parser.add_argument("--compact-cache", choices=("0", "1"), default="1",
                         help="Compare bounded retention with ordinary cache admission")
+    parser.add_argument("--compact-media-cache", choices=("0", "1"), default="1",
+                        help="Compare skipping eligible media replays with normal compact admission")
     parser.add_argument("--stream-uncached", choices=("0", "1"), default="1",
                         help="Enable uncached streaming (default) or run the buffered control")
     parser.add_argument("--timeout", type=float, default=10, help="Host timeout in seconds")
@@ -248,13 +282,27 @@ def main():
     if os.name != "nt" or not args.exe.is_file():
         parser.error("--exe must point to a built Windows MSE host")
 
-    report = {"expectedNetworkBuffers": {
-        "streamedResponses": int(args.stream_uncached),
-        "streamedBytes": STREAM_SIZE if args.stream_uncached == "1" else 0,
-        "discardedOversizedReplays": 4 if args.compact_cache == args.stream_uncached == "1" else 0,
-    }, "expectedRequests": {**EXPECTED_REQUESTS, "oversize": 1 + int(args.compact_cache),
-                             "growing": 2 + int(args.compact_cache)},
-        "expectedCompactCache": args.compact_cache == "1"}
+    skip_media_replay = args.compact_media_cache == args.compact_cache == args.stream_uncached == "1"
+    report = {
+        "expectedNetworkBuffers": {
+            "streamedResponses": int(args.stream_uncached),
+            "streamedBytes": STREAM_SIZE if args.stream_uncached == "1" else 0,
+            "discardedOversizedReplays": 4 if args.compact_cache == args.stream_uncached == "1" else 0,
+            "skippedMediaReplays": 4 if skip_media_replay else 0,
+            "skippedMediaReplayBytes": (
+                2 * (PAYLOADS["media"][0] + MEDIA_RANGE_LENGTH) if skip_media_replay else 0
+            ),
+        },
+        "expectedRequests": {
+            **EXPECTED_REQUESTS,
+            "oversize": 1 + int(args.compact_cache),
+            "growing": 2 + int(args.compact_cache),
+            "media": 1 + int(skip_media_replay),
+            "media-range": 1 + int(skip_media_replay),
+        },
+        "expectedCompactCache": args.compact_cache == "1",
+        "expectedCompactMediaCache": skip_media_replay,
+    }
     start = monotonic()
     try:
         report["status"] = run(args, report)

@@ -74,13 +74,16 @@ async function checkFetch(name, fixture, cache, lengthHeader = String(fixture.le
   try {
     response = await fetch(name, {
       mode: 'same-origin', cache, integrity: fixture.integrity || '',
+      headers: fixture.range ? { Range: fixture.range } : undefined,
     });
   } catch (error) {
     throw new FixtureError('Fetch rejected (' + error.name + ')');
   }
-  check(response.status === 200, 'Unexpected fetch status ' + response.status);
-  check(response.headers.get('Content-Type') === 'application/octet-stream',
-    'Unexpected Content-Type');
+  check(response.status === (fixture.status || 200), 'Unexpected fetch status ' + response.status);
+  check(response.headers.get('Content-Type') === fixture.contentType, 'Unexpected Content-Type');
+  if (fixture.contentRange) {
+    check(response.headers.get('Content-Range') === fixture.contentRange, 'Unexpected Content-Range');
+  }
   check(response.headers.get('Cache-Control') === fixture.cacheControl, 'Unexpected Cache-Control');
   check(response.headers.get('Content-Length') === lengthHeader,
     'Unexpected Content-Length');
@@ -133,6 +136,13 @@ async function run() {
   await checkFetch('growing', fixtures.cache, 'default');
   await checkFetch('growing', fixtures.oversize, 'reload', null);
   await checkFetch('growing', fixtures.oversize, 'default', null);
+  for (const name of ['media', 'media-range']) {
+    stage = 'fetch-' + name;
+    await checkFetch(name, fixtures[name], 'default');
+    await checkFetch(name, fixtures[name], 'default');
+  }
+  stage = 'fetch-media-integrity';
+  await checkFetch('media-integrity', fixtures['media-integrity'], 'default');
   stage = 'fetch-integrity';
   await checkFetch('integrity', fixtures.integrity, 'no-store');
   stage = 'fetch-integrity-rejection';

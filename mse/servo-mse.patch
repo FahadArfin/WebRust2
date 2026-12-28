@@ -1,5 +1,5 @@
 diff --git a/components/config/prefs.rs b/components/config/prefs.rs
-index 290d7348de7dda3372efbbea0311cf065e0d3d38..e8bd003490d0be784992128f13bba3fc4b8ff960 100644
+index 290d7348de7dda3372efbbea0311cf065e0d3d38..9f50eb32a56ba7d5aaf3716505cce43c3f80a7e2 100644
 --- a/components/config/prefs.rs
 +++ b/components/config/prefs.rs
 @@ -309,7 +309,11 @@ pub struct Preferences {
@@ -14,7 +14,7 @@ index 290d7348de7dda3372efbbea0311cf065e0d3d38..e8bd003490d0be784992128f13bba3fc
      pub js_mem_gc_urgent_threshold_mb: u64,
      pub js_mem_gc_zeal_frequency: u64,
      pub js_mem_gc_zeal_level: u64,
-@@ -377,6 +381,10 @@ pub struct Preferences {
+@@ -377,6 +381,12 @@ pub struct Preferences {
      pub network_enforce_tls_localhost: bool,
      pub network_enforce_tls_onion: bool,
      pub network_http_cache_disabled: bool,
@@ -22,10 +22,12 @@ index 290d7348de7dda3372efbbea0311cf065e0d3d38..e8bd003490d0be784992128f13bba3fc
 +    pub network_stream_uncached_bodies: bool,
 +    /// Limit retained response body capacity in the in-memory HTTP cache.
 +    pub network_compact_response_cache: bool,
++    /// Avoid replay copies of eligible encoded media in the compact HTTP cache.
++    pub network_skip_media_replay: bool,
      /// The path to a disk cache file. Empty string disables the disk cache.
      pub network_http_disk_cache: String,
      /// Maximum size of the disk cache file in bytes.
-@@ -574,7 +582,9 @@ impl Preferences {
+@@ -574,7 +584,9 @@ impl Preferences {
              js_mem_gc_incremental_slice_ms: 10,
              js_mem_gc_low_frequency_heap_growth: 150,
              js_mem_gc_malloc_threshold_base_mb: 38,
@@ -35,12 +37,13 @@ index 290d7348de7dda3372efbbea0311cf065e0d3d38..e8bd003490d0be784992128f13bba3fc
              js_mem_gc_urgent_threshold_mb: 16,
              js_mem_gc_zeal_frequency: 100,
              js_mem_gc_zeal_level: 0,
-@@ -609,6 +619,8 @@ impl Preferences {
+@@ -609,6 +621,9 @@ impl Preferences {
              network_enforce_tls_localhost: false,
              network_enforce_tls_onion: false,
              network_http_cache_disabled: false,
 +            network_stream_uncached_bodies: false,
 +            network_compact_response_cache: false,
++            network_skip_media_replay: false,
              network_http_disk_cache: String::new(),
              network_http_disk_cache_size: 1024 * 1024 * 100, // Roughtly 100MB
              network_http_proxy_uri: String::new(),
@@ -1970,10 +1973,10 @@ index 0000000000000000000000000000000000000000..42b8161ff186fdd0dd5399c1c61d0141
 +}
 diff --git a/components/media/backends/gstreamer/mse_probe.rs b/components/media/backends/gstreamer/mse_probe.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..51d681675373999f2681aa9a2e8f48fb1428edf0
+index 0000000000000000000000000000000000000000..9e10972d428dab8122524284ff19f47791f81a84
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse_probe.rs
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,217 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -2028,6 +2031,8 @@ index 0000000000000000000000000000000000000000..51d681675373999f2681aa9a2e8f48fb
 +#[cfg(all(windows, feature = "angle-interop"))]
 +pub(crate) static DIRECT_UNLOCKS: AtomicU64 = AtomicU64::new(0);
 +#[cfg(all(windows, feature = "angle-interop"))]
++pub(crate) static CONVERTER_UNLOCKS: AtomicU64 = AtomicU64::new(0);
++#[cfg(all(windows, feature = "angle-interop"))]
 +pub(crate) static LOCAL_COPIES: AtomicU64 = AtomicU64::new(0);
 +#[cfg(all(windows, feature = "angle-interop"))]
 +pub(crate) static DIRECT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
@@ -2041,6 +2046,11 @@ index 0000000000000000000000000000000000000000..51d681675373999f2681aa9a2e8f48fb
 +pub fn angle_texture_counts() -> [u64; 3] {
 +    [&DIRECT_UNLOCKS, &LOCAL_COPIES, &DIRECT_FALLBACKS]
 +        .map(|counter| counter.load(Ordering::Relaxed))
++}
++
++#[cfg(all(windows, feature = "angle-interop"))]
++pub fn angle_converter_texture_unlocks() -> u64 {
++    CONVERTER_UNLOCKS.load(Ordering::Relaxed)
 +}
 +
 +pub fn counts() -> [u64; 5] {
@@ -2632,10 +2642,10 @@ index 1da16df270e1c3b2f2899c54299375942ae8770e..fc6bfec35b4039a153abdc155f06d6ef
  
 diff --git a/components/media/backends/gstreamer/render/d3d11.rs b/components/media/backends/gstreamer/render/d3d11.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0eacb19333874555cd883c8488163fc519dd3291
+index 0000000000000000000000000000000000000000..496de8bddfafe53082d4817fd1ab0034c7cefc3a
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/d3d11.rs
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,134 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -2722,6 +2732,8 @@ index 0000000000000000000000000000000000000000..0eacb19333874555cd883c8488163fc5
 +    let hardware = gst::ElementFactory::make("d3d11convert")
 +        .name("servo-mse-d3d11convert")
 +        .build()?;
++    #[cfg(feature = "angle-interop")]
++    super::interop::propose_angle_converter_pool(&hardware);
 +    let hardware_input = hardware
 +        .static_pad("sink")
 +        .ok_or_else(|| glib::bool_error!("The D3D11 converter has no sink pad"))?;
@@ -2770,23 +2782,25 @@ index 0000000000000000000000000000000000000000..0eacb19333874555cd883c8488163fc5
 +}
 diff --git a/components/media/backends/gstreamer/render/interop.rs b/components/media/backends/gstreamer/render/interop.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3f17ec2ab3908ebffd99c88938cc42f2768ba2c6
+index 0000000000000000000000000000000000000000..4b88f785b576933b5e1c80fdc1e853c26aa0878a
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop.rs
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,320 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 +
 +//! Keep the GStreamer BGRA sample device-resident until WebRender requests it.
-+//! Use an owned GPU copy by default. WGL can also sample a compatible converter
-+//! buffer directly while the registration retains that buffer.
++//! Sample a compatible converter buffer directly or use the owned-copy bridge.
++//! Retain the converter buffer while a direct sampling registration is live.
 +
 +#[cfg(feature = "angle-interop")]
 +mod angle;
 +#[cfg(feature = "angle-interop")]
 +mod gles_upload;
 +mod surface;
++#[cfg(feature = "angle-interop")]
++pub(super) use angle::propose_angle_converter_pool;
 +#[cfg(feature = "angle-interop")]
 +use {angle as platform, gles_upload as upload};
 +#[cfg(not(feature = "angle-interop"))]
@@ -2871,9 +2885,8 @@ index 0000000000000000000000000000000000000000..3f17ec2ab3908ebffd99c88938cc42f2
 +            DISABLED.store(true, Ordering::Release);
 +            return None;
 +        }
-+        #[cfg(not(feature = "angle-interop"))]
 +        if self.is_borrowed() {
-+            // Drop the WGL registration before returning the GstBuffer to the
++            // Drop the registration before returning the GstBuffer to the
 +            // converter pool. Only owned copies can enter the idle cache.
 +            return None;
 +        }
@@ -2995,6 +3008,16 @@ index 0000000000000000000000000000000000000000..3f17ec2ab3908ebffd99c88938cc42f2
 +            return self.upload_fallback();
 +        }
 +        if !DISABLED.load(Ordering::Acquire) {
++            #[cfg(feature = "angle-interop")]
++            if let Some(surface) = surface::borrow_shared_converter(&self.buffer, w, h) {
++                if let Some(texture) = platform::lock(surface) {
++                    mse_probe::imported();
++                    return Some(Box::new(texture));
++                }
++                // The texture belongs to the converter's pool. Once the
++                // failed import has released the mutex, use the staging path.
++                return self.upload_fallback();
++            }
 +            let (recycled, same_frame) = idle.map_or((None, false), |(value, same_frame)| {
 +                (value.downcast::<platform::LockedTexture>().ok(), same_frame)
 +            });
@@ -3085,10 +3108,10 @@ index 0000000000000000000000000000000000000000..3f17ec2ab3908ebffd99c88938cc42f2
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/bridge.rs b/components/media/backends/gstreamer/render/interop/angle/bridge.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..0b94f8c0702fbb4fa6b8e7fe70d122f1d92cdb68
+index 0000000000000000000000000000000000000000..78ec7377d47252b8c6a97bce64da95a9e867c572
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/angle/bridge.rs
-@@ -0,0 +1,299 @@
+@@ -0,0 +1,314 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -3103,23 +3126,22 @@ index 0000000000000000000000000000000000000000..0b94f8c0702fbb4fa6b8e7fe70d122f1
 +    DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1,
 +};
 +use winapi::shared::dxgiformat::DXGI_FORMAT_B8G8R8A8_UNORM;
++use winapi::shared::ntdef::HANDLE;
 +use winapi::shared::winerror::S_OK;
 +use winapi::um::d3d11::{
-+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
-+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
++    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
++    D3D11_USAGE_DEFAULT, ID3D11Device,
 +    ID3D11DeviceContext, ID3D11Texture2D,
 +};
 +use winapi::um::d3d11_1::ID3D11Device1;
 +use winapi::um::unknwnbase::IUnknown;
 +
-+use super::super::surface::Surface;
++use super::super::surface::{SHARE_FLAGS, Surface};
 +
 +const PRODUCER_KEY: u64 = 0;
 +const CONSUMER_KEY: u64 = 1;
 +const ACQUIRE_TIMEOUT_MS: u32 = 8;
 +const BIND_FLAGS: u32 = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-+const SHARED_FLAGS: u32 =
-+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
 +
 +// Owns one COM reference and keeps the native resource on the render thread.
 +struct ComPtr<T>(NonNull<T>);
@@ -3193,7 +3215,7 @@ index 0000000000000000000000000000000000000000..0b94f8c0702fbb4fa6b8e7fe70d122f1
 +        && desc.Usage == D3D11_USAGE_DEFAULT
 +        && desc.BindFlags == BIND_FLAGS
 +        && desc.CPUAccessFlags == 0
-+        && desc.MiscFlags == SHARED_FLAGS)
++        && desc.MiscFlags == SHARE_FLAGS)
 +        .then_some(desc)
 +}
 +
@@ -3252,13 +3274,16 @@ index 0000000000000000000000000000000000000000..0b94f8c0702fbb4fa6b8e7fe70d122f1
 +
 +        let desc = shared_desc(producer_texture)?;
 +        let device = query::<ID3D11Device1>(consumer)?;
++        if producer.is_borrowed() {
++            // GStreamer creates a share handle once per pool allocation and
++            // retains it with the source memory. Close only handles we create.
++            return Self::open(device, producer.shared_handle()?, desc);
++        }
++
 +        let resource = query::<IDXGIResource1>(producer_texture)?;
 +        let mut handle = null_mut();
-+        let mut shared = null_mut();
-+        let mut context = null_mut();
-+        // SAFETY: Both devices share an adapter. The checked resource was created with
-+        // the NT-handle and keyed-mutex flags. Successful calls transfer owned handles
-+        // or COM references, each immediately wrapped for cleanup.
++        // SAFETY: Both devices share an adapter and the checked resource was
++        // created with the NT-handle and keyed-mutex flags.
 +        unsafe {
 +            if resource.as_ref().CreateSharedHandle(
 +                null(),
@@ -3271,8 +3296,22 @@ index 0000000000000000000000000000000000000000..0b94f8c0702fbb4fa6b8e7fe70d122f1
 +                return None;
 +            }
 +            let handle = OwnedHandle::from_raw_handle(handle.cast());
++            Self::open(device, handle.as_raw_handle().cast(), desc)
++        }
++    }
++
++    fn open(
++        device: ComPtr<ID3D11Device1>,
++        handle: HANDLE,
++        desc: D3D11_TEXTURE2D_DESC,
++    ) -> Option<Self> {
++        let mut shared = null_mut();
++        let mut context = null_mut();
++        // SAFETY: The handle and device come from the checked sharing path
++        // above. Successful calls return owned references.
++        unsafe {
 +            if device.as_ref().OpenSharedResource1(
-+                handle.as_raw_handle().cast(),
++                handle,
 +                &ID3D11Texture2D::uuidof(),
 +                &mut shared,
 +            ) != S_OK
@@ -3280,7 +3319,6 @@ index 0000000000000000000000000000000000000000..0b94f8c0702fbb4fa6b8e7fe70d122f1
 +                return None;
 +            }
 +            let shared = ComPtr::<ID3D11Texture2D>::from_raw(shared.cast())?;
-+            drop(handle);
 +
 +            let opened_desc = shared_desc(shared.as_ref())?;
 +            if (opened_desc.Width, opened_desc.Height) != (desc.Width, desc.Height) {
@@ -3387,6 +3425,146 @@ index 0000000000000000000000000000000000000000..0b94f8c0702fbb4fa6b8e7fe70d122f1
 +        assert_eq!(Frame::Cached.acquire_key(), PRODUCER_KEY);
 +        assert_ne!(Frame::Updated.acquire_key(), Frame::Cached.acquire_key());
 +    }
++}
+diff --git a/components/media/backends/gstreamer/render/interop/angle/converter_pool.rs b/components/media/backends/gstreamer/render/interop/angle/converter_pool.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..413f6e7271b0f48ffa088eea6dc918b705637af5
+--- /dev/null
++++ b/components/media/backends/gstreamer/render/interop/angle/converter_pool.rs
+@@ -0,0 +1,134 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Offer a converter output pool whose BGRA textures ANGLE can sample in place.
++
++use std::ffi::{OsStr, c_int};
++use std::ptr::NonNull;
++
++use gstreamer as gst;
++use gstreamer::glib::translate::{ToGlibPtr, from_glib_full};
++use gstreamer::prelude::*;
++use gstreamer_video::{VideoFormat, VideoInfo};
++use winapi::um::d3d11::{D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE};
++
++use super::super::super::d3d11::D3D11_MEMORY;
++use super::super::surface::{GstD3D11Device, SHARE_FLAGS};
++
++const DEVICE_CONTEXT: &str = "gst.d3d11.device.handle";
++
++#[repr(C)]
++struct AllocationParams {
++    _private: [u8; 0],
++}
++
++#[link(name = "gstd3d11-1.0")]
++unsafe extern "C" {
++    fn gst_d3d11_device_get_type() -> gst::glib::ffi::GType;
++    fn gst_d3d11_buffer_pool_new(device: *mut GstD3D11Device) -> *mut gst::ffi::GstBufferPool;
++    fn gst_d3d11_allocation_params_new(
++        device: *mut GstD3D11Device,
++        info: *const gstreamer_video::ffi::GstVideoInfo,
++        allocation_flags: c_int,
++        bind_flags: u32,
++        misc_flags: u32,
++    ) -> *mut AllocationParams;
++    fn gst_buffer_pool_config_set_d3d11_allocation_params(
++        config: *mut gst::ffi::GstStructure,
++        params: *mut AllocationParams,
++    );
++    fn gst_d3d11_allocation_params_free(params: *mut AllocationParams);
++}
++
++pub(in crate::render) fn propose_angle_converter_pool(converter: &gst::Element) {
++    if !super::super::enabled()
++        || !super::prefer_direct()
++        || crate::mse_probe::fixture_upload()
++        || std::env::var_os("WEBRUST2_ANGLE_CONVERTER_SHARE").as_deref() == Some(OsStr::new("0"))
++    {
++        return;
++    }
++    let Some(src) = converter.static_pad("src") else {
++        return;
++    };
++    let _ = src.add_probe(gst::PadProbeType::QUERY_DOWNSTREAM, |pad, probe| {
++        if super::DIRECT_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
++            return gst::PadProbeReturn::Ok;
++        }
++        let Some(query) = probe.query_mut() else {
++            return gst::PadProbeReturn::Ok;
++        };
++        if let gst::QueryViewMut::Allocation(query) = query.view_mut()
++            && offer_pool(pad, query).is_some()
++        {
++            return gst::PadProbeReturn::Handled;
++        }
++        gst::PadProbeReturn::Ok
++    });
++}
++
++fn offer_pool(pad: &gst::Pad, query: &mut gst::query::Allocation) -> Option<()> {
++    let caps = query.caps()?;
++    if !query.need_pool()
++        || query.allocation_pools().len() != 0
++        || !caps.features(0)?.contains(D3D11_MEMORY)
++    {
++        return None;
++    }
++    let info = VideoInfo::from_caps(caps).ok()?;
++    if info.format() != VideoFormat::Bgra
++        || !(1..=8192).contains(&info.width())
++        || !(1..=8192).contains(&info.height())
++    {
++        return None;
++    }
++
++    // Query the converter's own src pad directly. Its device may change when
++    // the decoder changes, so resolve the device at each allocation query.
++    let mut context = gst::query::Context::new(DEVICE_CONTEXT);
++    if !pad.query(&mut context) {
++        return None;
++    }
++    let device = context
++        .context()?
++        .structure()
++        .get::<gst::Object>("device")
++        .ok()?;
++    let raw_device = device.as_ptr().cast::<GstD3D11Device>();
++    // SAFETY: Check the underlying GObject subtype before passing it to the
++    // D3D11 allocation API. The context and owned object keep it alive.
++    if unsafe {
++        gst::glib::gobject_ffi::g_type_check_instance_is_a(
++            raw_device.cast(),
++            gst_d3d11_device_get_type(),
++        )
++    } == 0
++    {
++        return None;
++    }
++
++    // SAFETY: raw_device has the verified type and the factory returns a full
++    // reference. The config copies allocation parameters before we free them.
++    let pool: gst::BufferPool = unsafe {
++        from_glib_full(NonNull::new(gst_d3d11_buffer_pool_new(raw_device))?.as_ptr())
++    };
++    let mut config = pool.config();
++    config.add_option(gstreamer_video::BUFFER_POOL_OPTION_VIDEO_META);
++    config.set_params(Some(caps), u32::try_from(info.size()).ok()?, 0, 0);
++    unsafe {
++        let params = NonNull::new(gst_d3d11_allocation_params_new(
++            raw_device,
++            info.to_glib_none().0,
++            0, // GST_D3D11_ALLOCATION_FLAG_DEFAULT
++            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
++            SHARE_FLAGS,
++        ))?;
++        gst_buffer_pool_config_set_d3d11_allocation_params(config.as_mut_ptr(), params.as_ptr());
++        gst_d3d11_allocation_params_free(params.as_ptr());
++    }
++    pool.set_config(config).ok()?;
++    let (_, size, min, max) = pool.config().params()?;
++    query.add_allocation_pool(Some(&pool), size, min, max);
++    Some(())
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/image.rs b/components/media/backends/gstreamer/render/interop/angle/image.rs
 new file mode 100644
@@ -4002,19 +4180,21 @@ index 0000000000000000000000000000000000000000..058a954839d72effd86bf024438b2a3d
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/mod.rs b/components/media/backends/gstreamer/render/interop/angle/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..01ecdb09c49999e5fd7b6cc7f08201cea2f51d2a
+index 0000000000000000000000000000000000000000..1d63d61337abb693e025abfe3de80e372b0c5924
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/angle/mod.rs
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,225 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 +
-+//! Share a keyed, GPU-only producer copy with the compositor. Sample the
-+//! opened texture through an EGL pbuffer while keyed, and detach it before
++//! Sample a keyed GPU texture through an EGL pbuffer and detach it before
 +//! returning the key. Fall back to copying into a private EGLImage.
 +mod bridge;
++mod converter_pool;
 +mod image;
++
++pub(in crate::render) use converter_pool::propose_angle_converter_pool;
 +
 +use std::ffi::OsStr;
 +use std::sync::OnceLock;
@@ -4028,7 +4208,7 @@ index 0000000000000000000000000000000000000000..01ecdb09c49999e5fd7b6cc7f08201ce
 +
 +static PREFER_DIRECT: OnceLock<bool> = OnceLock::new();
 +static DIRECT_DISABLED: AtomicBool = AtomicBool::new(false);
-+use crate::mse_probe::{DIRECT_FALLBACKS, DIRECT_UNLOCKS, LOCAL_COPIES};
++use crate::mse_probe::{CONVERTER_UNLOCKS, DIRECT_FALLBACKS, DIRECT_UNLOCKS, LOCAL_COPIES};
 +
 +enum Texture {
 +    Direct(Pbuffer),
@@ -4096,8 +4276,15 @@ index 0000000000000000000000000000000000000000..01ecdb09c49999e5fd7b6cc7f08201ce
 +    // context stay live throughout bridge creation and EGL image import.
 +    let mut bridge = unsafe { Bridge::new(&surface, context.device()) }
 +        .or_else(|| failed("angle-bridge"))?;
++    // The converter pool's producer returns key 0 via GstD3D11Memory.
++    // Our owned-copy bridge explicitly releases key 1 after writing.
++    let frame = if surface.is_borrowed() {
++        Frame::Cached
++    } else {
++        Frame::Updated
++    };
 +    let texture = if prefer_direct() && !DIRECT_DISABLED.load(Ordering::Relaxed) {
-+        if !bridge.acquire(Frame::Updated) {
++        if !bridge.acquire(frame) {
 +            disable_direct("key acquisition");
 +            return failed("angle-direct-acquire");
 +        }
@@ -4121,7 +4308,7 @@ index 0000000000000000000000000000000000000000..01ecdb09c49999e5fd7b6cc7f08201ce
 +            },
 +        }
 +    } else {
-+        copied_texture(context, &mut bridge, Some(Frame::Updated))?
++        copied_texture(context, &mut bridge, Some(frame))?
 +    };
 +    Some(LockedTexture {
 +        texture,
@@ -4141,8 +4328,13 @@ index 0000000000000000000000000000000000000000..01ecdb09c49999e5fd7b6cc7f08201ce
 +        }
 +    }
 +
++    pub(super) fn is_borrowed(&self) -> bool {
++        self.surface.is_borrowed()
++    }
++
 +    pub(super) fn reusable(&self) -> Option<&Surface> {
-+        (!self.locked && !self.retired && self.context.is_current()).then_some(&self.surface)
++        (!self.locked && !self.retired && !self.is_borrowed() && self.context.is_current())
++            .then_some(&self.surface)
 +    }
 +
 +    pub(super) fn unlock(&mut self) -> bool {
@@ -4157,6 +4349,9 @@ index 0000000000000000000000000000000000000000..01ecdb09c49999e5fd7b6cc7f08201ce
 +                return false;
 +            }
 +            record_count(&DIRECT_UNLOCKS, "direct_unlocks");
++            if self.is_borrowed() {
++                record_count(&CONVERTER_UNLOCKS, "converter_texture_unlocks");
++            }
 +        }
 +        self.locked = false;
 +        true
@@ -4559,10 +4754,10 @@ index 0000000000000000000000000000000000000000..c72e68a037e87adcd2dd96ee1c6e0f71
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/surface.rs b/components/media/backends/gstreamer/render/interop/surface.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899e6287225
+index 0000000000000000000000000000000000000000..e9e0c0bd093b776662210f0015f76c2b2620e338
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/surface.rs
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,567 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -4584,15 +4779,22 @@ index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899
 +};
 +
 +#[cfg(feature = "angle-interop")]
++use winapi::shared::ntdef::HANDLE;
++#[cfg(feature = "angle-interop")]
 +use winapi::um::d3d11::{
 +    D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
 +};
 +
 +const GST_D3D11_MEMORY_NATIVE_TYPE_TEXTURE_2D: c_int = 2;
 +const GST_MAP_D3D11: gst::ffi::GstMapFlags = gst::ffi::GST_MAP_FLAG_LAST << 1;
++#[cfg(feature = "angle-interop")]
++const GST_D3D11_MEMORY_NEEDS_UPLOAD: u32 = gst::ffi::GST_MEMORY_FLAG_LAST << 1;
++#[cfg(feature = "angle-interop")]
++pub(super) const SHARE_FLAGS: u32 =
++    D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
 +
 +#[repr(C)]
-+struct GstD3D11Device {
++pub(super) struct GstD3D11Device {
 +    _private: [u8; 0],
 +}
 +
@@ -4613,6 +4815,11 @@ index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899
 +        stride: *mut u32,
 +    ) -> gst::glib::ffi::gboolean;
 +    fn gst_d3d11_memory_get_subresource_index(memory: *mut GstD3D11Memory) -> u32;
++    #[cfg(feature = "angle-interop")]
++    fn gst_d3d11_memory_get_nt_handle(
++        memory: *mut GstD3D11Memory,
++        handle: *mut HANDLE,
++    ) -> gst::glib::ffi::gboolean;
 +    fn gst_d3d11_device_get_type() -> gst::glib::ffi::GType;
 +    fn gst_d3d11_device_get_device_handle(device: *mut GstD3D11Device) -> *mut ID3D11Device;
 +    fn gst_d3d11_device_get_device_context_handle(
@@ -4671,9 +4878,7 @@ index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899
 +    texture: NonNull<ID3D11Texture2D>,
 +    size: (u32, u32),
 +    device: NonNull<ID3D11Device>,
-+    // A referenced GstBuffer prevents the converter pool from reissuing its
-+    // texture while WGL owns the registration, even after the native map ends.
-+    #[cfg(not(feature = "angle-interop"))]
++    // Retain the GstBuffer until after the compositor releases its texture.
 +    converter_buffer: Option<gst::Buffer>,
 +}
 +
@@ -4738,9 +4943,21 @@ index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899
 +        self.texture.as_ptr().cast()
 +    }
 +
-+    #[cfg(not(feature = "angle-interop"))]
 +    pub(super) fn is_borrowed(&self) -> bool {
 +        self.converter_buffer.is_some()
++    }
++
++    #[cfg(feature = "angle-interop")]
++    pub(super) fn shared_handle(&self) -> Option<HANDLE> {
++        let memory = self.converter_buffer.as_ref()?.peek_memory(0);
++        let mut handle = null_mut();
++        // SAFETY: borrow_shared_converter validated the GstD3D11Memory type
++        // and descriptor. GStreamer caches and owns this handle. Its call
++        // acquires the memory lock before the device lock.
++        let ok = unsafe {
++            gst_d3d11_memory_get_nt_handle(memory.as_mut_ptr().cast(), &mut handle)
++        };
++        (ok != 0 && !handle.is_null()).then_some(handle)
 +    }
 +}
 +
@@ -4776,7 +4993,6 @@ index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899
 +    device: NonNull<ID3D11Device>,
 +    context: NonNull<ID3D11DeviceContext>,
 +    subresource: u32,
-+    #[cfg(not(feature = "angle-interop"))]
 +    desc: D3D11_TEXTURE2D_DESC,
 +}
 +
@@ -4784,6 +5000,7 @@ index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899
 +    buffer: &gst::BufferRef,
 +    width: u32,
 +    height: u32,
++    expected_misc_flags: u32,
 +    use_source: impl FnOnce(Source) -> Result<T, &'static str>,
 +) -> Result<T, &'static str> {
 +    if width == 0 || height == 0 || buffer.n_memory() != 1 {
@@ -4875,13 +5092,13 @@ index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899
 +            .GetDesc(desc.as_mut_ptr());
 +        desc.assume_init()
 +    };
-+    // Skip shared/keyed resources and textures with private layout or access restrictions.
++    // Match the expected sharing contract and exclude private layout or access flags.
 +    if source_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
 +        || source_desc.SampleDesc.Count != 1
 +        || source_desc.SampleDesc.Quality != 0
 +        || source_desc.Usage != D3D11_USAGE_DEFAULT
 +        || source_desc.CPUAccessFlags != 0
-+        || source_desc.MiscFlags != 0
++        || source_desc.MiscFlags != expected_misc_flags
 +        || source_desc.MipLevels == 0
 +        || subresource
 +            >= source_desc
@@ -4921,36 +5138,62 @@ index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899
 +        return Err("device");
 +    }
 +
-+    // Only map after rejecting shared/keyed resources. They could block the
-+    // renderer on an external producer. The map synchronizes pending uploads
-+    // and returns the native texture without staging a download.
-+    let mapping = NativeMap::new(memory).ok_or("native-map")?;
-+    if mapping.info.data.cast::<ID3D11Resource>() != source.as_ptr() {
-+        return Err("native-handle");
-+    }
-+
-+    use_source(Source {
++    let source = Source {
 +        texture: source,
 +        device,
 +        context,
 +        subresource,
-+        #[cfg(not(feature = "angle-interop"))]
 +        desc: source_desc,
-+    })
++    };
++    if expected_misc_flags != 0 {
++        // The ANGLE consumer acquires key 0 with a bounded wait, after the
++        // converter's native write has returned that same key. A GStreamer
++        // native map here would acquire the key with an infinite wait.
++        #[cfg(feature = "angle-interop")]
++        // SAFETY: GstMemory's mini-object prefix is owned by the live buffer.
++        if unsafe { (*gst_memory).mini_object.flags } & GST_D3D11_MEMORY_NEEDS_UPLOAD != 0 {
++            return Err("pending-upload");
++        }
++        return use_source(source);
++    }
++
++    // Synchronize pending uploads on unshared memory without a CPU download.
++    let mapping = NativeMap::new(memory).ok_or("native-map")?;
++    if mapping.info.data.cast::<ID3D11Resource>() != source.texture.as_ptr() {
++        return Err("native-handle");
++    }
++    use_source(source)
 +}
 +
 +#[cfg(not(feature = "angle-interop"))]
 +pub(super) fn borrow_converter(buffer: &gst::Buffer, width: u32, height: u32) -> Option<Surface> {
-+    with_source(buffer, width, height, |source| {
-+        // WGL binds a whole texture, so an array, mip chain, or padding
-+        // outside the visible dimensions requires the existing cropped copy.
++    borrow_whole_texture(buffer, width, height, 0)
++}
++
++#[cfg(feature = "angle-interop")]
++pub(super) fn borrow_shared_converter(
++    buffer: &gst::Buffer,
++    width: u32,
++    height: u32,
++) -> Option<Surface> {
++    borrow_whole_texture(buffer, width, height, SHARE_FLAGS)
++}
++
++fn borrow_whole_texture(
++    buffer: &gst::Buffer,
++    width: u32,
++    height: u32,
++    misc_flags: u32,
++) -> Option<Surface> {
++    with_source(buffer, width, height, misc_flags, |source| {
++        // A whole-texture registration needs exactly the visible dimensions.
 +        if source.subresource != 0
 +            || source.desc.MipLevels != 1
 +            || source.desc.ArraySize != 1
 +            || (source.desc.Width, source.desc.Height) != (width, height)
 +            || source.desc.BindFlags & D3D11_BIND_SHADER_RESOURCE == 0
 +        {
-+            return Err("wgl-direct-descriptor");
++            return Err("direct-descriptor");
 +        }
 +        let texture = source.texture.cast::<ID3D11Texture2D>();
 +        // SAFETY: with_source verified both interfaces and holds their owning
@@ -4976,7 +5219,7 @@ index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899
 +    height: u32,
 +    reusable: Option<&Surface>,
 +) -> Result<Transfer, &'static str> {
-+    with_source(buffer, width, height, |source| {
++    with_source(buffer, width, height, 0, |source| {
 +        copy_source(source, width, height, reusable)
 +    })
 +}
@@ -5009,7 +5252,7 @@ index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899
 +        BindFlags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
 +        CPUAccessFlags: 0,
 +        #[cfg(feature = "angle-interop")]
-+        MiscFlags: D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
++        MiscFlags: SHARE_FLAGS,
 +        #[cfg(not(feature = "angle-interop"))]
 +        MiscFlags: 0,
 +    };
@@ -5062,7 +5305,6 @@ index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899
 +            texture,
 +            device,
 +            size: (width, height),
-+            #[cfg(not(feature = "angle-interop"))]
 +            converter_buffer: None,
 +        };
 +        surface.write(|| {
@@ -6387,7 +6629,7 @@ index 3ebfbd422a8f1696b0f5890641888429e0e9baa9..638615b50302bb8bd639efa85590d186
              )
          } else {
 diff --git a/components/net/http_cache.rs b/components/net/http_cache.rs
-index 75d8758bdddb90589aba576292e3eebeb630fd4d..55ba1eb7dbdcb3d529c2592c90e981ec7647e838 100644
+index 75d8758bdddb90589aba576292e3eebeb630fd4d..944c968453662e5536517fe6155c18e0b3d55bf6 100644
 --- a/components/net/http_cache.rs
 +++ b/components/net/http_cache.rs
 @@ -9,7 +9,7 @@
@@ -6637,8 +6879,8 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..55ba1eb7dbdcb3d529c2592c90e981ec
 +                            || !same_range
 +                            || !resource.vary_header_matches(&request.headers)
 +                    });
-+                    // The network delivered the complete response in chunks,
-+                    // but discarded the replay bytes as it crossed the limit.
++                    // The network delivered the complete response in chunks.
++                    // Its replay copy was skipped or discarded.
 +                    // Remove a matching older response without storing an empty body.
 +                    if replay_discarded {
 +                        return;
@@ -6913,7 +7155,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..55ba1eb7dbdcb3d529c2592c90e981ec
 +    }
 +}
 diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
-index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b617c17f5 100644
+index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640bfbea44ba 100644
 --- a/components/net/http_loader.rs
 +++ b/components/net/http_loader.rs
 @@ -5,7 +5,7 @@
@@ -6967,13 +7209,15 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b
              // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
              // HTTP cache partition, given httpRequest.
              // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
-@@ -2181,6 +2194,115 @@ impl Drop for ResponseEndTimer {
+@@ -2181,6 +2194,151 @@ impl Drop for ResponseEndTimer {
      }
  }
  
 +static STREAMED_RESPONSES: AtomicU64 = AtomicU64::new(0);
 +static STREAMED_BYTES: AtomicU64 = AtomicU64::new(0);
 +static DISCARDED_OVERSIZED_REPLAYS: AtomicU64 = AtomicU64::new(0);
++static SKIPPED_MEDIA_REPLAYS: AtomicU64 = AtomicU64::new(0);
++static SKIPPED_MEDIA_REPLAY_BYTES: AtomicU64 = AtomicU64::new(0);
 +
 +/// Process-wide volume forwarded without a replay copy, never an estimate
 +/// of resident memory saved. No request identifiers or addresses are retained.
@@ -6987,6 +7231,36 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b
 +/// Completed transfers whose replay buffer was discarded at the compact cache cap.
 +pub fn discarded_oversized_replays() -> u64 {
 +    DISCARDED_OVERSIZED_REPLAYS.load(Ordering::Relaxed)
++}
++
++/// Completed encoded media transfers delivered without keeping a replay copy.
++/// The byte count measures traffic, not the resident RAM saved.
++pub fn skipped_media_replay_counts() -> [u64; 2] {
++    [
++        SKIPPED_MEDIA_REPLAYS.load(Ordering::Relaxed),
++        SKIPPED_MEDIA_REPLAY_BYTES.load(Ordering::Relaxed),
++    ]
++}
++
++fn encoded_media_content_type(headers: &HeaderMap) -> bool {
++    headers
++        .get(CONTENT_TYPE)
++        .and_then(|value| value.to_str().ok())
++        .and_then(|value| value.split(';').next())
++        .is_some_and(|essence| {
++            let essence = essence.trim();
++            [
++                "audio/mp4",
++                "audio/webm",
++                "video/mp4",
++                "video/webm",
++                "video/mp2t",
++                "video/iso.segment",
++                "application/mp4",
++            ]
++            .iter()
++            .any(|media| essence.eq_ignore_ascii_case(media))
++        })
 +}
 +
 +// Ordinary asynchronous fetch/XHR consumes Data::Payload chunks. Preloads,
@@ -7017,11 +7291,12 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b
 +                .is_some_and(|cc| cc.no_store()))
 +}
 +
-+#[derive(Clone, Copy, PartialEq)]
++#[derive(Clone, Copy)]
 +enum ResponseReplay {
 +    Full,
 +    Bounded(usize),
 +    Uncached,
++    Media(u64),
 +    OverBudget,
 +}
 +
@@ -7030,7 +7305,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b
 +        match self {
 +            Self::Full => prealloc_size,
 +            Self::Bounded(limit) => prealloc_size.min(limit),
-+            Self::Uncached | Self::OverBudget => 0,
++            Self::Uncached | Self::Media(_) | Self::OverBudget => 0,
 +        }
 +    }
 +
@@ -7054,6 +7329,9 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b
 +                    }
 +                    body.extend_from_slice(chunk);
 +                }
++            },
++            Self::Media(bytes) => {
++                *self = Self::Media(bytes.saturating_add(chunk.len() as u64));
 +            },
 +            Self::OverBudget => {},
 +        }
@@ -7083,7 +7361,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b
  /// [HTTP network fetch](https://fetch.spec.whatwg.org/#http-network-fetch)
  #[servo_tracing::instrument(skip_all,fields(url=fetch_params.request.url().as_str()))]
  async fn http_network_fetch(
-@@ -2190,6 +2312,9 @@ async fn http_network_fetch(
+@@ -2190,6 +2348,9 @@ async fn http_network_fetch(
      context: &FetchContext,
  ) -> Response {
      let mut response_end_timer = ResponseEndTimer(Some(fetch_params.timing_info.clone()));
@@ -7093,7 +7371,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b
  
      // Step 1: Let request be fetchParams’s request.
      let request = &mut fetch_params.request;
-@@ -2412,50 +2537,105 @@ async fn http_network_fetch(
+@@ -2412,50 +2573,119 @@ async fn http_network_fetch(
      }
      .min(pref!(network_max_content_length) as usize);
      let _ = done_sender.send(Data::ContentLength(prealloc_size));
@@ -7132,7 +7410,13 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b
 +        .compact_response_body_limit()
 +        .filter(|_| cache_admission.is_some() && chunk_delivery_is_enough(request, &response))
 +    {
-+        ResponseReplay::Bounded(limit)
++        if pref!(network_skip_media_replay) && encoded_media_content_type(&response.headers) {
++            // These callers already receive the encoded bytes in chunks.
++            // Keep one copy with the consumer and skip replay allocation.
++            ResponseReplay::Media(0)
++        } else {
++            ResponseReplay::Bounded(limit)
++        }
 +    } else {
 +        ResponseReplay::Full
 +    };
@@ -7198,8 +7482,6 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b
 -                    })
 -                } else {
 -                    None
--                };
--                *body = ResponseBody::Done(completed_body);
 +                let devtools_response_body;
 +                {
 +                    let mut body = complete_response_body.lock();
@@ -7223,10 +7505,19 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b
 +                    }
 +                    *body = ResponseBody::Done(completed_body);
 +                }
-+                let replay_discarded = replay == ResponseReplay::OverBudget;
-+                if replay_discarded {
-+                    DISCARDED_OVERSIZED_REPLAYS.fetch_add(1, Ordering::Relaxed);
-+                }
++                let replay_discarded = match replay {
++                    ResponseReplay::Media(bytes) => {
++                        SKIPPED_MEDIA_REPLAYS.fetch_add(1, Ordering::Relaxed);
++                        SKIPPED_MEDIA_REPLAY_BYTES.fetch_add(bytes, Ordering::Relaxed);
++                        true
++                    },
++                    ResponseReplay::OverBudget => {
++                        DISCARDED_OVERSIZED_REPLAYS.fetch_add(1, Ordering::Relaxed);
++                        true
++                    },
++                    _ => false,
+                 };
+-                *body = ResponseBody::Done(completed_body);
 +                if let Some((state, request, response, generation)) = cache_admission {
 +                    state
 +                        .http_cache
@@ -7236,7 +7527,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b
                  #[cfg(feature = "devtools")]
                  send_response_values_to_devtools(
                      Some(headers),
-@@ -2467,7 +2647,7 @@ async fn http_network_fetch(
+@@ -2467,7 +2697,7 @@ async fn http_network_fetch(
                  );
                  timing_ptr2.set_attribute(ResourceAttribute::ResponseEnd);
                  let _ = done_sender2.send(Data::Done);
@@ -10516,18 +10807,20 @@ index 0000000000000000000000000000000000000000..f48ba995760282e5063f0551f100e660
 +  readonly attribute unsigned long droppedVideoFrames;
 +};
 diff --git a/components/servo/lib.rs b/components/servo/lib.rs
-index 71e2d2f133fb188350127ac907b8c1efda24eead..9a3379ee9659faef2e54a4f5916e544ebe76000e 100644
+index 71e2d2f133fb188350127ac907b8c1efda24eead..bce7e520b7b30cb918e45f2df0090889d4f0e129 100644
 --- a/components/servo/lib.rs
 +++ b/components/servo/lib.rs
-@@ -75,6 +75,7 @@ pub use keyboard_types::{
+@@ -75,6 +75,9 @@ pub use keyboard_types::{
  pub use media::{
      GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
  };
-+pub use net::http_loader::{discarded_oversized_replays, uncached_stream_counts};
++pub use net::http_loader::{
++    discarded_oversized_replays, skipped_media_replay_counts, uncached_stream_counts,
++};
  pub use net::image_cache::should_panic_hook_suppress_termination;
  pub use net_traits::CookieSource;
  // This API should probably not be exposed in this way. Instead there should be a fully
-@@ -91,6 +92,11 @@ pub use profile_traits;
+@@ -91,6 +94,11 @@ pub use profile_traits;
  // This should be replaced with an API on ServoBuilder.
  // See <https://github.com/servo/servo/issues/40950>.
  pub use resources;

@@ -2,7 +2,7 @@
 
 Experimental native Rust window using Servo 0.9.0 plus the source changes in [servo-mse.patch](servo-mse.patch). Use public test content only. This build lacks a security sandbox for the native host. It never launches another browser. The page sees the real URL. Do not enter credentials or open private links.
 
-The patch connects MediaSource object URLs, SourceBuffer updates, and HTMLMediaElement to the GStreamer MSE library on Windows. It keeps D3D11 decoders eligible for compatible streams, alongside software decoders. The Windows CI build runs Servo's GLES compositor over ANGLE and D3D11. Focused playback can keep decoded frames in GPU memory through D3D11 conversion and a reusable pair of GPU textures. The regular Cargo build retains the WGL implementation for comparisons. A canvas pixel request or unsupported configuration can still require CPU access.
+The patch connects MediaSource object URLs, SourceBuffer updates, and HTMLMediaElement to the GStreamer MSE library on Windows. It keeps D3D11 decoders eligible for compatible streams, alongside software decoders. The Windows CI build runs Servo's GLES compositor over ANGLE and D3D11. Focused playback can keep decoded frames in GPU memory through D3D11 conversion and GPU texture sharing. The regular Cargo build retains the WGL implementation for comparisons. A canvas pixel request or unsupported configuration can still require CPU access.
 
 ## Play a public stream
 
@@ -14,6 +14,10 @@ Use the [Windows installation instructions](package/INSTALL.md). Run these comma
 ~~~
 
 YouTube receives the [desktop app identity](https://developers.google.com/youtube/terms/required-minimum-functionality) only on the official initial embed request. Twitch receives its [player iframe](https://dev.twitch.tv/docs/embed/video-and-clips/) inside an ephemeral loopback document. A bounded local listener serves this one document on 127.0.0.1 and closes with the host. Only validated YouTube video and Twitch channel or recording URLs enter lightweight mode. Without that switch, the standalone host opens the public page directly.
+
+### AppContainer launch from Astra
+
+Astra builds that expose `--webrust2-mse-sandboxed` can launch their matching pinned MSE executable and private runtime in a disposable Windows AppContainer. Run `astra.exe --webrust2-mse-sandboxed` with a public HTTPS URL. Direct YouTube video links use the lightweight player. Twitch uses its public page because the lightweight wrapper requires a loopback connection. The command is an Astra option and uses the same GStreamer and D3D11 code as the standalone build. Windows policy, graphics drivers, audio and site behavior determine playback compatibility.
 
 ## Build
 
@@ -68,7 +72,7 @@ Private RAM is resident memory private to the process. Commit includes private a
 
 ## Graphics and memory settings
 
-The focused player requests D3D11 decode and color conversion. With the `angle` feature and D3D11 interop enabled, the producer copies the BGRA frame to a shared texture on the same GPU. ANGLE samples it through an EGL pbuffer while holding a keyed mutex with bounded waits. If direct sampling is unavailable, ANGLE can copy the shared texture into a local texture imported by WebRender through EGLImage. A request for the same slot and frame generation reuses the shared or local texture without submitting a new bridge copy. The process can keep up to three idle presentation textures. WGL builds use WGL interop on compatible drivers. Software paths remain available. For a controlled comparison, set these variables in the standalone host’s environment.
+The focused player requests D3D11 decode and color conversion. With the `angle` feature and D3D11 interop enabled, the converter can write BGRA directly to a shareable pool texture. ANGLE samples that same allocation through an EGL pbuffer while holding a keyed mutex with bounded waits. A frame backed by a regular texture can use the producer's shared-copy bridge. ANGLE can also copy a shared texture into a local EGLImage when direct sampling is unavailable. The owned-copy paths can reuse up to three idle presentation textures and avoid bridge copies for redraws of the same generation. A directly sampled pool buffer returns to the converter after the compositor releases it. WGL builds use WGL interop on compatible drivers. Software paths remain available. For a controlled comparison, set these variables in the standalone host’s environment.
 
 | Setting | Effect |
 | --- | --- |
@@ -77,9 +81,11 @@ The focused player requests D3D11 decode and color conversion. With the `angle` 
 | `WEBRUST2_ALL_PLUGINS=1` | Scan the full private plugin directory. The focused path first tries 38 playback plugins and checks that the necessary decoders and parsers loaded. |
 | `WEBRUST2_COMPACT_JS=0` | Restore optimizing JavaScript, WebAssembly and regular expression compilers and the previous collection thresholds for focused players. The compact default uses the baseline compilers and can increase CPU use. |
 | `WEBRUST2_COMPACT_CACHE=0` | Restore normal cache admission. By default the focused player admits only completed bodies to its memory cache, with a 32 MiB body budget divided among the cache slots. At 64 slots a URL and its variants share 512 KiB. Requests over that limit can use more bandwidth on replay. Active transfers, external readers and cache metadata are outside this limit. |
+| `WEBRUST2_COMPACT_MEDIA_CACHE=0` | Allow eligible encoded audio and video replays to use the ordinary 512 KiB compact cache. By default the focused player streams eligible cacheable MP4, WebM and MPEG-TS fetch/XHR responses without a replay copy, including byte ranges. Repeat requests can use more bandwidth. The probe reports `skippedMediaReplays` and `skippedMediaReplayBytes` as completed transfers and traffic. |
 | `WEBRUST2_MSE_APPEND_MEMORY_MIB=64` | Opt in to a process-wide limit on Rust append capacity held by GStreamer. Values from 1 to 256 MiB are accepted. A full budget rejects an append with `QuotaExceededError` before submitting it to the parser. The player can retry after capacity is released. |
 | `WEBRUST2_STREAM_UNCACHED=0` | Keep a duplicate network response for comparison. By default eligible uncached script requests stream as chunks. With the compact cache enabled, eligible cacheable script requests retain replay bytes up to the per-URL cap. On crossing the cap, they discard the replay buffer and continue delivering chunks. Integrity-checked and preloaded responses keep their full-buffer handling. Probe counts measure transfers and traffic volume. |
-| `WEBRUST2_ANGLE_DIRECT=0` | Force the local texture copy in Windows ANGLE builds. The default attempts direct sampling, which still uses the producer’s shared-texture copy. The diagnostic counters `angleDirectUnlocks`, `angleLocalCopies` and `angleDirectFallbacks` identify the bridge path used. |
+| `WEBRUST2_ANGLE_DIRECT=0` | Force the producer and ANGLE-local copies in Windows ANGLE builds. |
+| `WEBRUST2_ANGLE_CONVERTER_SHARE=0` | Disable shareable converter output and use the owned-copy bridge. With direct ANGLE sampling enabled, this retains the producer copy and skips the local copy where supported. |
 | `WEBRUST2_WGL_DIRECT=1` | Opt in to sampling the converter’s original BGRA texture on a WGL host with D3D11 interop. Exact-size, single-level textures can skip the producer copy. Other frames use the existing copied or software path. |
 | `WEBRUST2_OPTIMIZE_HEAP=1` | Windows focused playback experiment. Requires `WEBRUST2_STARTUP_GC=1`. After eight seconds of playback progress and a quiet period after collection, request resource optimization on the process default Windows heap once. The `heapOptimization` event reports API status, duration and committed heap bytes where available. Other heaps, private working set, GPU allocations and the amount returned to Windows can differ. |
 | `WEBRUST2_STARTUP_GC=1` | Diagnostic only, off by default. Compact focused playback can request one blocking shrinking collection per active window or dedicated worker runtime after video starts. A collection may pause scripts or affect frame delivery. The memory probe reports counts and elapsed microseconds. |
@@ -87,6 +93,8 @@ The focused player requests D3D11 decode and color conversion. With the `angle` 
 | `WEBRUST2_SEGMENT_HEAP=1` | Build-time option used by Windows CI. Embeds the Windows [segment heap manifest](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype). |
 
 Focused players use one layout worker. In compact mode the maximum nursery is 4 MiB per JavaScript runtime, with earlier garbage collection under allocation pressure. With compact mode disabled the maximum nursery is 12 MiB. These settings leave the tenured heap and WebAssembly memory uncapped. Only explicit GPU counters and advancing frames can confirm the path for a given stream. Video-surface readbacks count transfers performed by the native presentation bridge. They do not measure all driver activity. Dedicated VRAM is reported separately from system RAM.
+
+On ANGLE, `angleConverterTextureUnlocks` counts successful releases after direct sampling of a converter allocation. It is a subset of `angleDirectUnlocks`. Verify it alongside advancing video and `producerCopies`, `angleLocalCopies`, `angleDirectFallbacks` and `surfaceReadbacks`. GPU color conversion still runs between decoder output and the sampled BGRA texture. Display composition, driver-internal transfers and overlay use are outside these counters.
 
 On WGL, the copied path reuses the texture for redraws of the same frame. The direct path retains each converter buffer through release of the WGL registration. Run `mse/tests/presentation.py --exe <WGL host> --wgl-direct` for the direct path or use `--wgl-redraw` for the copied path. `producerCopies` counts explicit D3D11 bridge copies, `wglDirectImports` counts direct WGL imports, and `sameFrameHits` counts reuse without a new producer copy. Color conversion and display composition occur outside these bridge counters.
 

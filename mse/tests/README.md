@@ -76,15 +76,18 @@ The CPU control disables the GPU presentation bridge while keeping hardware deco
 
 ### Cached response sizes and D3D11 upload
 
-Run the response test with the defaults, with `--compact-cache 0`, and
-with `--stream-uncached 0`.
-Both modes verify every byte and require one origin hit across two reads of a
+Run the response test with the defaults, `--compact-media-cache 0`,
+`--compact-cache 0`, and `--stream-uncached 0`.
+All modes verify every byte and require one origin hit across two reads of a
 512 KiB body. A body one byte larger must be fetched twice in compact mode and
 once in the control. Reloading a fresh URL whose chunked body grows past the
 limit must supersede the older bytes. The fixture requires three origin requests
 for that URL in compact mode and two in the control. The two large buffered
 fetches and two large chunked fetches must all discard their replay copy with
-both options enabled. The controls must report zero discarded transfers.
+both options enabled. With media replay disabled, each valid MP4 and MPEG-TS
+fetch hits the origin twice and the probe counts four skipped replays. Ordinary
+compact cache admission hits the origin once per media fixture. The MPEG-TS
+fixture checks a 206 response and the audio fixture checks integrity validation.
 The counters measure behavior and traffic volume.
 
 Use presentation.py --staging with the ANGLE host to exercise the direct
@@ -93,13 +96,15 @@ a readback for a muted loopback fixture only. Use the default presentation
 case to verify GPU sharing without staging.
 
 ```powershell
+python mse/tests/presentation.py --exe $exe --angle-converter
 python mse/tests/presentation.py --exe $exe --angle-direct
 python mse/tests/presentation.py --exe $exe --angle-copy
 ```
 
-The direct case clears the override and requires moving, correct pixels, advancing
-direct unlocks, zero local copies and zero direct fallback events. The copied
-control forces `WEBRUST2_ANGLE_DIRECT=0` and requires advancing local copies with
-the same pixel checks and zero direct unlocks or direct fallback events. These
-counters cover the ANGLE bridge. The GStreamer producer still copies into the
-shared texture.
+The converter case requires correct moving pixels and advancing hardware decode,
+conversion and direct sampling of the converter pool texture. Both bridge copies,
+video-surface readbacks and fallbacks must stay at zero. The direct control uses
+the owned producer copy and requires advancing direct ANGLE unlocks with zero local
+copies. The copied control requires advancing ANGLE-local copies with zero direct
+unlocks. The counters cover the bridge and leave color conversion and desktop
+compositing outside the scope.

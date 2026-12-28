@@ -6,6 +6,7 @@ From WebRust2, run:
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --staging
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --angle-direct
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --angle-copy
+  python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --angle-converter
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --wgl-direct
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --wgl-redraw
 """
@@ -35,10 +36,10 @@ CHANNEL_TOLERANCE = 40
 NATIVE_COUNTERS = ("d3d11Avc", "d3d11Convert", "d3d11Interop")
 
 
-def dimensions(wgl_mode):
+def dimensions(wgl_mode, angle_mode=None):
     # A direct import exposes the entire texture and requires a visible extent
     # that matches the converter allocation. Keep the padded control intact.
-    return (160, 96) if wgl_mode == "direct" else (WIDTH, HEIGHT)
+    return (160, 96) if wgl_mode == "direct" or angle_mode == "converter" else (WIDTH, HEIGHT)
 
 
 def frame(center, width=WIDTH, height=HEIGHT):
@@ -170,7 +171,7 @@ def active_native_sample(event, size=(WIDTH, HEIGHT)):
     )
 
 
-def native_progress(samples, cpu):
+def native_progress(samples, cpu, require_bridge_reuse=True):
     keys = ("d3d11Avc", "d3d11Interop") if cpu else NATIVE_COUNTERS
     counters = [sample.get("nativeBuffers") for sample in samples]
     observed = [row for row in counters if isinstance(row, dict) and all(
@@ -187,7 +188,9 @@ def native_progress(samples, cpu):
             "surfaceReadbacks", "interopFallbacks",
         )):
             return "interop-error"
-        if not 1 <= latest.get("createdTextures", 0) <= 3 or latest.get("reusedTextures", 0) < 1:
+        if require_bridge_reuse and (
+            not 1 <= latest.get("createdTextures", 0) <= 3 or latest.get("reusedTextures", 0) < 1
+        ):
             return "no-bounded-reuse"
     increasing = ("d3d11Avc",) if cpu else NATIVE_COUNTERS
     if not all(latest[key] > first[key] for key in increasing):
@@ -239,6 +242,26 @@ def angle_progress(samples, mode):
     return "pass"
 
 
+def converter_progress(samples):
+    moving = ("angleConverterTextureUnlocks", "angleDirectUnlocks", "d3d11Interop")
+    idle = ("angleLocalCopies", "angleDirectFallbacks", "producerCopies",
+            "createdTextures", "reusedTextures", "surfaceReadbacks", "interopFallbacks")
+    observed = [sample.get("nativeBuffers") for sample in samples]
+    if len(observed) < 2 or any(
+        not isinstance(row, dict) or any(type(row.get(key)) is not int or row[key] < 0 for key in (*moving, *idle))
+        for row in observed
+    ):
+        return "missing-converter-texture-counters"
+    if any(row[key] for row in observed for key in idle):
+        return "unexpected-converter-texture-transfer"
+    if any(len({row[key] for key in moving}) != 1 for row in observed):
+        return "inconsistent-converter-texture-counters"
+    counts = [row[moving[0]] for row in observed]
+    if any(second < first for first, second in zip(counts, counts[1:])):
+        return "reset-angle-counters"
+    return "pass" if counts[-1] > counts[0] else "stalled-angle-counters"
+
+
 def wgl_progress(samples, mode):
     path = ("wglDirectImports", "producerCopies", "sameFrameHits")
     errors = ("failedTransfers", "failedUnlocks", "failedRegistrations",
@@ -278,7 +301,8 @@ def wgl_progress(samples, mode):
 
 def verdict(report):
     wgl_mode = report.get("wglMode")
-    size = dimensions(wgl_mode)
+    angle_mode = report.get("angleMode")
+    size = dimensions(wgl_mode, angle_mode)
     if not any(
         event.get("type") == "playing" and (event.get("width"), event.get("height")) == size
         for event in report["pageEvents"]
@@ -301,9 +325,11 @@ def verdict(report):
     samples = report["nativeSamples"]
     if wgl_mode == "direct":
         return wgl_progress(samples, wgl_mode)
-    native = native_progress(samples, report["cpuControl"])
-    if native == "pass" and report["angleMode"]:
-        return angle_progress(samples, report["angleMode"])
+    native = native_progress(samples, report["cpuControl"], require_bridge_reuse=angle_mode != "converter")
+    if native == "pass" and angle_mode == "converter":
+        return converter_progress(samples)
+    if native == "pass" and angle_mode:
+        return angle_progress(samples, angle_mode)
     if native == "pass" and wgl_mode == "redraw":
         return wgl_progress(samples, wgl_mode)
     return native
@@ -313,7 +339,7 @@ def collect(process, queue, probe_path, report, timeout):
     deadline = monotonic() + timeout
     offset = 0
     status = "missing-playback"
-    size = dimensions(report.get("wglMode"))
+    size = dimensions(report.get("wglMode"), report.get("angleMode"))
     while (remaining := deadline - monotonic()) > 0:
         for offset, event in probe_events(probe_path, offset):
             if event.get("event") == "pixels":
@@ -326,6 +352,7 @@ def collect(process, queue, probe_path, report, timeout):
         if status in (
             "pass", "unexpected-interop", "unexpected-angle-path", "reset-angle-counters",
             "unexpected-wgl-path", "reset-wgl-counters", "inconsistent-wgl-counters",
+            "unexpected-converter-texture-transfer", "inconsistent-converter-texture-counters",
         ):
             return status
         code = process.poll()
@@ -351,7 +378,7 @@ def run(args, report):
     with TemporaryDirectory(prefix="webrust2-presentation-") as tmp:
         directory = Path(tmp).resolve()
         probe_path = directory / "probe.jsonl"
-        fixture, media = generate(directory, args.ffmpeg, *dimensions(args.wgl_mode))
+        fixture, media = generate(directory, args.ffmpeg, *dimensions(args.wgl_mode, args.angle_mode))
         queue = Queue(maxsize=32)
         with serve(test_page(fixture, redraw=args.wgl_mode == "redraw"), media, queue) as url:
             command = [str(args.exe.resolve()), "--probe", "--muted", "--report", str(probe_path), url]
@@ -360,13 +387,14 @@ def run(args, report):
                 "WEBRUST2_D3D11_INTEROP": "0" if args.cpu else "1",
                 "WEBRUST2_FIXTURE_UPLOAD": "1" if args.staging else "0",
                 "WEBRUST2_WGL_DIRECT": "1" if args.wgl_mode == "direct" else "0",
+                "WEBRUST2_ANGLE_CONVERTER_SHARE": "1" if args.angle_mode == "converter" else "0",
             }
             with (args.host_log.open("xb") if args.host_log else TemporaryFile()) as log:
                 with patch.dict(os.environ, env):
                     if args.angle_mode == "copy":
                         os.environ["WEBRUST2_ANGLE_DIRECT"] = "0"
-                    elif args.angle_mode == "direct":
-                        os.environ.pop("WEBRUST2_ANGLE_DIRECT", None)
+                    elif args.angle_mode in ("direct", "converter"):
+                        os.environ["WEBRUST2_ANGLE_DIRECT"] = "1"
                     with _launch_windows(command, log, True) as process:
                         return collect(process, queue, probe_path, report, args.timeout)
 
@@ -380,11 +408,15 @@ def main():
     controls.add_argument("--staging", action="store_true", help="Verify ANGLE upload from a mapped D3D11 frame")
     controls.add_argument(
         "--angle-direct", dest="angle_mode", action="store_const", const="direct",
-        help="Require direct ANGLE sampling with the default setting",
+        help="Require direct ANGLE sampling of the legacy shared-copy texture",
     )
     controls.add_argument(
         "--angle-copy", dest="angle_mode", action="store_const", const="copy",
         help="Require the explicitly selected copied ANGLE path",
+    )
+    controls.add_argument(
+        "--angle-converter", dest="angle_mode", action="store_const", const="converter",
+        help="Require direct sampling of the original D3D11 converter texture",
     )
     controls.add_argument(
         "--wgl-direct", dest="wgl_mode", action="store_const", const="direct",

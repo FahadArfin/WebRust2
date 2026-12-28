@@ -243,6 +243,16 @@ fn compact_cache(focused: bool) -> bool {
 }
 
 #[cfg(feature = "mse")]
+fn compact_media_cache(focused: bool) -> bool {
+    let enabled = match std::env::var("WEBRUST2_COMPACT_MEDIA_CACHE").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => focused,
+    };
+    enabled && compact_cache(focused) && stream_uncached(focused)
+}
+
+#[cfg(feature = "mse")]
 fn stream_uncached(focused: bool) -> bool {
     // The diagnostic override allows matched runs on a loopback fixture.
     match std::env::var("WEBRUST2_STREAM_UNCACHED").as_deref() {
@@ -297,6 +307,8 @@ impl Page {
             network_stream_uncached_bodies: stream_uncached(launch.lightweight),
             #[cfg(feature = "mse")]
             network_compact_response_cache: compact_cache(launch.lightweight),
+            #[cfg(feature = "mse")]
+            network_skip_media_replay: compact_media_cache(launch.lightweight),
             // Use the supported SpiderMonkey growth parameters for a
             // single media session. The compact player profile keeps both
             // baseline tiers, including the WebAssembly baseline compiler.

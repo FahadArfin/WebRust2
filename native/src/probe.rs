@@ -100,6 +100,7 @@ impl Probe {
                 "angleBuild": cfg!(feature = "angle"),
                 "streamUncached": crate::stream_uncached(!direct),
                 "compactCache": crate::compact_cache(!direct),
+                "compactMediaCache": crate::compact_media_cache(!direct),
                 "startupGc": crate::startup_gc(!direct),
             })
         )?;
@@ -226,10 +227,13 @@ impl Probe {
                     let [avc, vp9, av1, other, converted] =
                         servo_media_gstreamer::mse_probe::counts();
                     let [responses, bytes] = servo::uncached_stream_counts();
+                    let [media_replays, media_bytes] = servo::skipped_media_replay_counts();
                     line["networkBuffers"] = json!({
                         "streamedResponses": responses,
                         "streamedBytes": bytes,
-                        "discardedOversizedReplays": servo::discarded_oversized_replays()
+                        "discardedOversizedReplays": servo::discarded_oversized_replays(),
+                        "skippedMediaReplays": media_replays,
+                        "skippedMediaReplayBytes": media_bytes,
                     });
                     let append = servo_media_gstreamer::append_memory_snapshot();
                     line["appendMemory"] = json!({
@@ -267,6 +271,9 @@ impl Probe {
                             line["nativeBuffers"]["angleDirectUnlocks"] = json!(direct);
                             line["nativeBuffers"]["angleLocalCopies"] = json!(local);
                             line["nativeBuffers"]["angleDirectFallbacks"] = json!(fallbacks);
+                            line["nativeBuffers"]["angleConverterTextureUnlocks"] = json!(
+                                servo_media_gstreamer::mse_probe::angle_converter_texture_unlocks()
+                            );
                         }
                         #[cfg(not(feature = "angle"))]
                         {
