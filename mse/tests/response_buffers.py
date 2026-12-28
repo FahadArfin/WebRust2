@@ -45,10 +45,11 @@ XHR_ROUTES = {
 }
 EXPECTED_REQUESTS = dict.fromkeys((*XHR_ROUTES.values(), *PAYLOADS), 1)
 EXPECTED_REQUESTS["integrity"] = 2
+EXPECTED_REQUESTS["growing"] = 2
 LAST_STAGE = "fetch-integrity-rejection"
 STAGES = {
     "xhr-first", "xhr-second", "xhr-head", "fetch-stream", "fetch-cache-fill",
-    "fetch-oversize", "fetch-cache-replay", "fetch-integrity", LAST_STAGE,
+    "fetch-growth", "fetch-oversize", "fetch-cache-replay", "fetch-integrity", LAST_STAGE,
 }
 PROBE_ERRORS = {"invalid_sample", "evaluation_failed", "evaluation_timeout", "document_timeout"}
 
@@ -92,7 +93,14 @@ def serve_fixture(events, hits):
             if asset == "index.html" and self.command == "GET" and "result" in query:
                 self.accept_result(query)
                 return
-            if asset in PAYLOADS and self.command == "GET" and not query:
+            if asset == "growing" and self.command == "GET" and not query:
+                name = "growing"
+                # A reload replaces a previously fresh cacheable representation.
+                key = "oversize" if hits[name] else "cache"
+                body = bodies[key]
+                cache = PAYLOADS[key][2]
+                content_type = "application/octet-stream"
+            elif asset in PAYLOADS and self.command == "GET" and not query:
                 name, body = asset, bodies[asset]
                 cache = PAYLOADS[asset][2]
                 content_type = "application/octet-stream"
@@ -232,7 +240,8 @@ def main():
     report = {"expectedNetworkBuffers": {
         "streamedResponses": int(args.stream_uncached),
         "streamedBytes": STREAM_SIZE if args.stream_uncached == "1" else 0,
-    }, "expectedRequests": {**EXPECTED_REQUESTS, "oversize": 1 + int(args.compact_cache)},
+    }, "expectedRequests": {**EXPECTED_REQUESTS, "oversize": 1 + int(args.compact_cache),
+                             "growing": 2 + int(args.compact_cache)},
         "expectedCompactCache": args.compact_cache == "1"}
     start = monotonic()
     try:

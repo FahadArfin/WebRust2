@@ -79,7 +79,10 @@ The CPU control disables the GPU presentation bridge while keeping hardware deco
 Run the response test with the default cache and again with --compact-cache 0.
 Both modes verify every byte and require one origin hit across two reads of a
 512 KiB body. A body one byte larger must be fetched twice in compact mode and
-once in the control. This measures cache behavior independently of uncached
+once in the control. Reloading a fresh URL whose body grows past the limit
+must never replay the older bytes. The fixture requires three origin requests
+for that URL in compact mode and two in the control.
+This measures cache behavior independently of uncached
 streaming. It does not estimate process RAM from network traffic.
 
 Use presentation.py --staging with the ANGLE host to exercise the direct

@@ -129,6 +129,10 @@ async function run() {
   stage = 'fetch-oversize';
   await checkFetch('oversize', fixtures.oversize, 'default');
   await checkFetch('oversize', fixtures.oversize, 'default');
+  stage = 'fetch-growth';
+  await checkFetch('growing', fixtures.cache, 'default');
+  await checkFetch('growing', fixtures.oversize, 'reload');
+  await checkFetch('growing', fixtures.oversize, 'default');
   stage = 'fetch-integrity';
   await checkFetch('integrity', fixtures.integrity, 'no-store');
   stage = 'fetch-integrity-rejection';
