@@ -93,6 +93,7 @@ def serve_fixture(events, hits):
             if asset == "index.html" and self.command == "GET" and "result" in query:
                 self.accept_result(query)
                 return
+            chunked = False
             if asset == "growing" and self.command == "GET" and not query:
                 name = "growing"
                 # A reload replaces a previously fresh cacheable representation.
@@ -100,6 +101,7 @@ def serve_fixture(events, hits):
                 body = bodies[key]
                 cache = PAYLOADS[key][2]
                 content_type = "application/octet-stream"
+                chunked = key == "oversize"
             elif asset in PAYLOADS and self.command == "GET" and not query:
                 name, body = asset, bodies[asset]
                 cache = PAYLOADS[asset][2]
@@ -113,7 +115,10 @@ def serve_fixture(events, hits):
             hits[name] += 1
             self.send_response(200)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            else:
+                self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", cache)
             self.end_headers()
             if self.command == "HEAD":
@@ -121,7 +126,13 @@ def serve_fixture(events, hits):
             for offset in range(0, len(body), CHUNK):
                 if offset:
                     sleep(0.01)
-                self.wfile.write(body[offset:offset + CHUNK])
+                chunk = body[offset:offset + CHUNK]
+                if chunked:
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
+                else:
+                    self.wfile.write(chunk)
+            if chunked:
+                self.wfile.write(b"0\r\n\r\n")
 
         def accept_result(self, query):
             status = query["result"][0]
@@ -240,6 +251,7 @@ def main():
     report = {"expectedNetworkBuffers": {
         "streamedResponses": int(args.stream_uncached),
         "streamedBytes": STREAM_SIZE if args.stream_uncached == "1" else 0,
+        "discardedOversizedReplays": 4 if args.compact_cache == args.stream_uncached == "1" else 0,
     }, "expectedRequests": {**EXPECTED_REQUESTS, "oversize": 1 + int(args.compact_cache),
                              "growing": 2 + int(args.compact_cache)},
         "expectedCompactCache": args.compact_cache == "1"}

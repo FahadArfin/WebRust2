@@ -227,7 +227,9 @@ impl Probe {
                         servo_media_gstreamer::mse_probe::counts();
                     let [responses, bytes] = servo::uncached_stream_counts();
                     line["networkBuffers"] = json!({
-                        "streamedResponses": responses, "streamedBytes": bytes
+                        "streamedResponses": responses,
+                        "streamedBytes": bytes,
+                        "discardedOversizedReplays": servo::discarded_oversized_replays()
                     });
                     line["nativeBuffers"] = json!({
                         "d3d11Avc": avc, "d3d11Vp9": vp9, "d3d11Av1": av1,

@@ -69,7 +69,7 @@ function request(xhr, method, sequence, onDone) {
   });
 }
 
-async function checkFetch(name, fixture, cache) {
+async function checkFetch(name, fixture, cache, lengthHeader = String(fixture.length)) {
   let response;
   try {
     response = await fetch(name, {
@@ -82,7 +82,7 @@ async function checkFetch(name, fixture, cache) {
   check(response.headers.get('Content-Type') === 'application/octet-stream',
     'Unexpected Content-Type');
   check(response.headers.get('Cache-Control') === fixture.cacheControl, 'Unexpected Cache-Control');
-  check(response.headers.get('Content-Length') === String(fixture.length),
+  check(response.headers.get('Content-Length') === lengthHeader,
     'Unexpected Content-Length');
   const bytes = new Uint8Array(await response.arrayBuffer());
   check(bytes.length === fixture.length, 'Unexpected fetch body length ' + bytes.length);
@@ -131,8 +131,8 @@ async function run() {
   await checkFetch('oversize', fixtures.oversize, 'default');
   stage = 'fetch-growth';
   await checkFetch('growing', fixtures.cache, 'default');
-  await checkFetch('growing', fixtures.oversize, 'reload');
-  await checkFetch('growing', fixtures.oversize, 'default');
+  await checkFetch('growing', fixtures.oversize, 'reload', null);
+  await checkFetch('growing', fixtures.oversize, 'default', null);
   stage = 'fetch-integrity';
   await checkFetch('integrity', fixtures.integrity, 'no-store');
   stage = 'fetch-integrity-rejection';

@@ -4,6 +4,8 @@ From WebRust2, run:
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --cpu
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --staging
+  python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --angle-direct
+  python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --angle-copy
 """
 
 import argparse
@@ -201,6 +203,29 @@ def staging_progress(samples):
     return "pass"
 
 
+def angle_progress(samples, mode):
+    modes = {
+        "direct": ("angleDirectUnlocks", "angleLocalCopies"),
+        "copy": ("angleLocalCopies", "angleDirectUnlocks"),
+    }
+    expected, unexpected = modes[mode]
+    checked = (expected, unexpected, "angleDirectFallbacks")
+    observed = [sample.get("nativeBuffers") for sample in samples]
+    if len(observed) < 2 or any(
+        not isinstance(row, dict) or any(type(row.get(key)) is not int or row[key] < 0 for key in checked)
+        for row in observed
+    ):
+        return "missing-angle-counters"
+    if any(row[unexpected] or row["angleDirectFallbacks"] for row in observed):
+        return "unexpected-angle-path"
+    progress = [row[expected] for row in observed]
+    if any(second < first for first, second in zip(progress, progress[1:])):
+        return "reset-angle-counters"
+    if progress[-1] <= progress[0]:
+        return "stalled-angle-counters"
+    return "pass"
+
+
 def verdict(report):
     if not any(
         event.get("type") == "playing" and (event.get("width"), event.get("height")) == (WIDTH, HEIGHT)
@@ -221,7 +246,11 @@ def verdict(report):
         return "missing-motion"
     if report["stagingControl"]:
         return staging_progress(report["nativeSamples"])
-    return native_progress(report["nativeSamples"], report["cpuControl"])
+    samples = report["nativeSamples"]
+    native = native_progress(samples, report["cpuControl"])
+    if native == "pass" and report["angleMode"]:
+        return angle_progress(samples, report["angleMode"])
+    return native
 
 
 def collect(process, queue, probe_path, report, timeout):
@@ -237,7 +266,7 @@ def collect(process, queue, probe_path, report, timeout):
             elif event.get("event") == "error":
                 report["probeErrors"].append(event)
         status = verdict(report)
-        if status in ("pass", "unexpected-interop"):
+        if status in ("pass", "unexpected-interop", "unexpected-angle-path", "reset-angle-counters"):
             return status
         code = process.poll()
         if code is not None:
@@ -272,8 +301,13 @@ def run(args, report):
                 "WEBRUST2_FIXTURE_UPLOAD": "1" if args.staging else "0",
             }
             with (args.host_log.open("xb") if args.host_log else TemporaryFile()) as log:
-                with patch.dict(os.environ, env), _launch_windows(command, log, True) as process:
-                    return collect(process, queue, probe_path, report, args.timeout)
+                with patch.dict(os.environ, env):
+                    if args.angle_mode == "copy":
+                        os.environ["WEBRUST2_ANGLE_DIRECT"] = "0"
+                    elif args.angle_mode == "direct":
+                        os.environ.pop("WEBRUST2_ANGLE_DIRECT", None)
+                    with _launch_windows(command, log, True) as process:
+                        return collect(process, queue, probe_path, report, args.timeout)
 
 
 def main():
@@ -283,6 +317,14 @@ def main():
     controls = parser.add_mutually_exclusive_group()
     controls.add_argument("--cpu", action="store_true", help="Verify playback with interop disabled")
     controls.add_argument("--staging", action="store_true", help="Verify ANGLE upload from a mapped D3D11 frame")
+    controls.add_argument(
+        "--angle-direct", dest="angle_mode", action="store_const", const="direct",
+        help="Require direct ANGLE sampling with the default setting",
+    )
+    controls.add_argument(
+        "--angle-copy", dest="angle_mode", action="store_const", const="copy",
+        help="Require the explicitly selected copied ANGLE path",
+    )
     parser.add_argument("--timeout", type=float, default=8, help="Host timeout in seconds")
     parser.add_argument("--json", type=Path, help="Also save the result to this file")
     parser.add_argument("--host-log", type=Path, help="New local file for host stdout/stderr")
@@ -292,7 +334,7 @@ def main():
 
     start = monotonic()
     report = {
-        "cpuControl": args.cpu, "stagingControl": args.staging,
+        "cpuControl": args.cpu, "stagingControl": args.staging, "angleMode": args.angle_mode,
         "pageEvents": [], "pixelSamples": [], "nativeSamples": [], "probeErrors": [],
     }
     try:

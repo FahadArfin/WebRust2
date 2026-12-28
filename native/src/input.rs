@@ -43,15 +43,19 @@ impl Input {
                 InputEvent::MouseButton(MouseButtonEvent::new(action, button, self.point.into()))
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (x, y, mode) = match delta {
-                    // Servo expects physical scroll distances even in line mode.
-                    MouseScrollDelta::LineDelta(x, y) => {
-                        (f64::from(x) * 76., f64::from(y) * 76., WheelMode::DeltaLine)
-                    }
-                    MouseScrollDelta::PixelDelta(p) => (p.x, p.y, WheelMode::DeltaPixel),
+                let (x, y) = match delta {
+                    // Servo's compositor consumes pixel distances. Report the same
+                    // units to DOM listeners, including for fractional detents.
+                    MouseScrollDelta::LineDelta(x, y) => (f64::from(x) * 76., f64::from(y) * 76.),
+                    MouseScrollDelta::PixelDelta(p) => (p.x, p.y),
                 };
                 InputEvent::Wheel(WheelEvent::new(
-                    WheelDelta { x, y, z: 0., mode },
+                    WheelDelta {
+                        x,
+                        y,
+                        z: 0.,
+                        mode: WheelMode::DeltaPixel,
+                    },
                     self.point.into(),
                     self.modifiers,
                 ))
@@ -110,5 +114,42 @@ impl Input {
             event.repeat,
             false,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, TouchPhase};
+
+    #[test]
+    fn wheel_distances_are_reported_in_pixels() {
+        let mut input = Input::default();
+        for (delta, x, y) in [
+            (MouseScrollDelta::LineDelta(0.125, -0.25), 9.5, -19.),
+            (
+                MouseScrollDelta::PixelDelta(PhysicalPosition::new(-1.25, 3.5)),
+                -1.25,
+                3.5,
+            ),
+        ] {
+            let Some(InputEvent::Wheel(event)) = input.translate(WindowEvent::MouseWheel {
+                device_id: DeviceId::dummy(),
+                delta,
+                phase: TouchPhase::Moved,
+            }) else {
+                panic!("scroll packet did not produce a Servo wheel event");
+            };
+            assert_eq!(
+                event.delta,
+                WheelDelta {
+                    x,
+                    y,
+                    z: 0.,
+                    mode: WheelMode::DeltaPixel,
+                }
+            );
+        }
     }
 }

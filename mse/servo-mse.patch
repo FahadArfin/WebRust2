@@ -3730,17 +3730,17 @@ index 0000000000000000000000000000000000000000..058a954839d72effd86bf024438b2a3d
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/mod.rs b/components/media/backends/gstreamer/render/interop/angle/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cd50c476134d411ece958a9ddd374d4e1e005680
+index 0000000000000000000000000000000000000000..01ecdb09c49999e5fd7b6cc7f08201cea2f51d2a
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/angle/mod.rs
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,208 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 +
-+//! Share a keyed, GPU-only producer copy with the compositor. The default
-+//! path copies into a private EGLImage. The opt-in pbuffer path samples the
-+//! opened texture while keyed and detaches it before returning the key.
++//! Share a keyed, GPU-only producer copy with the compositor. Sample the
++//! opened texture through an EGL pbuffer while keyed, and detach it before
++//! returning the key. Fall back to copying into a private EGLImage.
 +mod bridge;
 +mod image;
 +
@@ -3754,7 +3754,7 @@ index 0000000000000000000000000000000000000000..cd50c476134d411ece958a9ddd374d4e
 +use image::pbuffer::Pbuffer;
 +use image::{Context, Image};
 +
-+static DIRECT_REQUESTED: OnceLock<bool> = OnceLock::new();
++static PREFER_DIRECT: OnceLock<bool> = OnceLock::new();
 +static DIRECT_DISABLED: AtomicBool = AtomicBool::new(false);
 +use crate::mse_probe::{DIRECT_FALLBACKS, DIRECT_UNLOCKS, LOCAL_COPIES};
 +
@@ -3779,16 +3779,18 @@ index 0000000000000000000000000000000000000000..cd50c476134d411ece958a9ddd374d4e
 +    None
 +}
 +
-+fn direct_requested() -> bool {
-+    *DIRECT_REQUESTED.get_or_init(|| {
-+        std::env::var_os("WEBRUST2_ANGLE_DIRECT").as_deref() == Some(OsStr::new("1"))
++fn prefer_direct() -> bool {
++    *PREFER_DIRECT.get_or_init(|| {
++        std::env::var_os("WEBRUST2_ANGLE_DIRECT")
++            .as_deref()
++            .is_none_or(|value| value == OsStr::new("1"))
 +    })
 +}
 +
 +fn record_count(counter: &AtomicU64, name: &str) {
 +    if mse_probe::angle_observation_enabled() {
 +        let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
-+        if direct_requested() && (count == 1 || count % 120 == 0) {
++        if prefer_direct() && (count == 1 || count % 120 == 0) {
 +            log::info!("WebRust2 ANGLE {name}={count}");
 +        }
 +    }
@@ -3822,7 +3824,7 @@ index 0000000000000000000000000000000000000000..cd50c476134d411ece958a9ddd374d4e
 +    // context stay live throughout bridge creation and EGL image import.
 +    let mut bridge = unsafe { Bridge::new(&surface, context.device()) }
 +        .or_else(|| failed("angle-bridge"))?;
-+    let texture = if direct_requested() && !DIRECT_DISABLED.load(Ordering::Relaxed) {
++    let texture = if prefer_direct() && !DIRECT_DISABLED.load(Ordering::Relaxed) {
 +        if !bridge.acquire(Frame::Updated) {
 +            disable_direct("key acquisition");
 +            return failed("angle-direct-acquire");
@@ -6011,7 +6013,7 @@ index 3ebfbd422a8f1696b0f5890641888429e0e9baa9..638615b50302bb8bd639efa85590d186
              )
          } else {
 diff --git a/components/net/http_cache.rs b/components/net/http_cache.rs
-index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719451d2fe8 100644
+index 75d8758bdddb90589aba576292e3eebeb630fd4d..55ba1eb7dbdcb3d529c2592c90e981ec7647e838 100644
 --- a/components/net/http_cache.rs
 +++ b/components/net/http_cache.rs
 @@ -9,7 +9,7 @@
@@ -6076,7 +6078,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
          let memory_cache = Cache::with(
              size,
              size as u64,
-@@ -328,12 +349,21 @@ impl HttpCache {
+@@ -328,12 +349,25 @@ impl HttpCache {
              lifecycle,
          );
  
@@ -6095,10 +6097,14 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
 +            .map(|_| self.generation.load(Ordering::Acquire))
 +    }
 +
++    pub(crate) fn compact_response_body_limit(&self) -> Option<usize> {
++        self.body_bytes_per_url
++    }
++
      #[expect(clippy::len_without_is_empty)]
      /// The number of entries in the memory cache. This does not say anything about the disk cache.
      pub fn len(&self) -> usize {
-@@ -357,11 +387,15 @@ impl HttpCache {
+@@ -357,11 +391,15 @@ impl HttpCache {
  /// Responsible for moving data to the disk.
  pub struct MemoryCacheLifecycle {
      pub(crate) disk_cache: Option<StdArc<DiskCache>>,
@@ -6115,7 +6121,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
      }
  }
  
-@@ -371,6 +405,11 @@ impl Lifecycle<CacheKey, CacheEntry> for MemoryCacheLifecycle {
+@@ -371,6 +409,11 @@ impl Lifecycle<CacheKey, CacheEntry> for MemoryCacheLifecycle {
      // Cached Resources that are not complete could get evicted which means they cannot fill their body.
      // We allow unfinished resources to stay in the cache.
      fn is_pinned(&self, key: &CacheKey, val: &CacheEntry) -> bool {
@@ -6127,7 +6133,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
          let pinned = val
              .try_read()
              .map(|cached_resources| cached_resources.iter().any(|resource| !resource.is_done()))
-@@ -1083,6 +1122,7 @@ impl HttpCache {
+@@ -1083,6 +1126,7 @@ impl HttpCache {
  
      /// Clear the contents of this cache.
      pub(crate) fn clear(&self) {
@@ -6135,7 +6141,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
          self.entries.clear();
          if let Some(disk_cache) = &self.disk_cache {
              disk_cache.clear();
-@@ -1095,6 +1135,25 @@ impl HttpCache {
+@@ -1095,6 +1139,26 @@ impl HttpCache {
          guard.insert(request, response);
      }
  
@@ -6144,9 +6150,10 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
 +        request: &Request,
 +        response: &Response,
 +        generation: u64,
++        replay_discarded: bool,
 +    ) {
-+        if pref!(network_http_cache_disabled) ||
-+            self.deferred_admission_generation() != Some(generation)
++        if pref!(network_http_cache_disabled)
++            || self.deferred_admission_generation() != Some(generation)
 +        {
 +            return;
 +        }
@@ -6154,14 +6161,14 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
 +        // The body may have completed after Clear Cache, including while
 +        // waiting for another request to release the entry's guard.
 +        if self.deferred_admission_generation() == Some(generation) {
-+            guard.insert(request, response);
++            guard.insert_response(request, response, replay_discarded);
 +        }
 +    }
 +
      /// Try to construct a cached response for `request`.
      pub async fn construct_response(
          &self,
-@@ -1152,7 +1211,10 @@ impl HttpCache {
+@@ -1152,7 +1216,10 @@ impl HttpCache {
      pub async fn get_or_guard(&self, entry_key: CacheKey) -> CachedResourcesOrGuard<'_> {
          let guard_or_value = self.entries.get_value_or_guard_async(&entry_key).await;
          if let Ok(value) = guard_or_value {
@@ -6173,7 +6180,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
          }
          let guard = guard_or_value.unwrap_err();
  
-@@ -1164,13 +1226,10 @@ impl HttpCache {
+@@ -1164,13 +1231,10 @@ impl HttpCache {
                      );
                  }
                  let response = response.write_owned().await;
@@ -6189,7 +6196,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
      }
  }
  
-@@ -1178,17 +1237,31 @@ impl HttpCache {
+@@ -1178,17 +1242,35 @@ impl HttpCache {
  /// The guard will block other queries to the cache entry in both cases.
  pub enum CachedResourcesOrGuard<'a> {
      /// The value of the resource in the cache.
@@ -6203,6 +6210,10 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
  impl<'a> CachedResourcesOrGuard<'a> {
      /// Insert into the cache according to http spec
      pub fn insert(self, request: &Request, response: &Response) {
++        self.insert_response(request, response, false);
++    }
++
++    fn insert_response(self, request: &Request, response: &Response, replay_discarded: bool) {
 +        let body_bytes_per_url = match &self {
 +            Self::Value(_, limit) | Self::Guard(_, limit) => *limit,
 +        };
@@ -6223,7 +6234,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
  
          if request.method != Method::GET {
              // Only Get requests are cached.
-@@ -1234,21 +1307,49 @@ impl<'a> CachedResourcesOrGuard<'a> {
+@@ -1234,21 +1316,57 @@ impl<'a> CachedResourcesOrGuard<'a> {
          };
  
          match self {
@@ -6243,14 +6254,21 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
 +                    // A matching completed representation supersedes the old one even
 +                    // when the new body is too large to retain. Keep distinct byte ranges.
 +                    cached_resources.retain(|resource| {
-+                        let same_range = status != Some(StatusCode::PARTIAL_CONTENT) ||
-+                            content_range.is_some_and(|range| {
-+                                resource.metadata.headers.read().get(header::CONTENT_RANGE) ==
-+                                    Some(range)
++                        let same_range = status != Some(StatusCode::PARTIAL_CONTENT)
++                            || content_range.is_some_and(|range| {
++                                resource.metadata.headers.read().get(header::CONTENT_RANGE)
++                                    == Some(range)
 +                            });
-+                        resource.status.try_code() != status || !same_range ||
-+                            !resource.vary_header_matches(&request.headers)
++                        resource.status.try_code() != status
++                            || !same_range
++                            || !resource.vary_header_matches(&request.headers)
 +                    });
++                    // The network delivered the complete response in chunks,
++                    // but discarded the replay bytes as it crossed the limit.
++                    // Remove a matching older response without storing an empty body.
++                    if replay_discarded {
++                        return;
++                    }
 +                    let total = cached_resources.iter().fold(capacity, |total, resource| {
 +                        let capacity = match *resource.body.lock() {
 +                            ResponseBody::Done(ref body) => body.capacity(),
@@ -6275,16 +6293,17 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
              },
 -            CachedResourcesOrGuard::Guard(placeholder_guard) => {
 +            CachedResourcesOrGuard::Guard(placeholder_guard, _) => {
-+                if body_bytes_per_url
-+                    .zip(compact_body_capacity)
-+                    .is_some_and(|(limit, capacity)| capacity > limit)
++                if replay_discarded
++                    || body_bytes_per_url
++                        .zip(compact_body_capacity)
++                        .is_some_and(|(limit, capacity)| capacity > limit)
 +                {
 +                    return;
 +                }
                  if placeholder_guard
                      .insert(std::sync::Arc::new(TokioRwLock::new(vec![entry_resource])))
                      .is_err()
-@@ -1262,10 +1363,154 @@ impl<'a> CachedResourcesOrGuard<'a> {
+@@ -1262,10 +1380,232 @@ impl<'a> CachedResourcesOrGuard<'a> {
      /// If the guard is a value, return it as a mut reference. If the guard is a guard, return None
      pub fn try_as_mut(&mut self) -> Option<&mut Vec<CachedResource>> {
          match self {
@@ -6338,34 +6357,50 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
 +        let generation = cache.deferred_admission_generation().unwrap();
 +
 +        let (request, response) = resource("pending", ResponseBody::Receiving(vec![1]));
-+        cache.store_completed(&request, &response, generation).await;
-+        assert!(cache
-+            .construct_response(&request, &mut None)
-+            .await
-+            .is_none());
++        cache
++            .store_completed(&request, &response, generation, false)
++            .await;
++        assert!(
++            cache
++                .construct_response(&request, &mut None)
++                .await
++                .is_none()
++        );
 +
 +        // Capacity is the retained allocation, even if the body has one byte.
 +        let mut bytes = Vec::with_capacity(limit + 1);
 +        bytes.push(7);
 +        let (request, response) = resource("oversized", ResponseBody::Done(bytes));
-+        cache.store_completed(&request, &response, generation).await;
-+        assert!(cache
-+            .construct_response(&request, &mut None)
-+            .await
-+            .is_none());
-+        assert!(matches!(*response.body.lock(), ResponseBody::Done(ref bytes) if bytes.as_slice() == [7]));
++        cache
++            .store_completed(&request, &response, generation, false)
++            .await;
++        assert!(
++            cache
++                .construct_response(&request, &mut None)
++                .await
++                .is_none()
++        );
++        assert!(
++            matches!(*response.body.lock(), ResponseBody::Done(ref bytes) if bytes.as_slice() == [7])
++        );
 +
 +        let (request, response) = resource("small", ResponseBody::Done(vec![9]));
-+        cache.store_completed(&request, &response, generation).await;
++        cache
++            .store_completed(&request, &response, generation, false)
++            .await;
 +        let cached = cache.construct_response(&request, &mut None).await.unwrap();
 +        assert_eq!(*cached.body.lock(), ResponseBody::Done(vec![9]));
 +
 +        cache.clear();
-+        cache.store_completed(&request, &response, generation).await;
-+        assert!(cache
-+            .construct_response(&request, &mut None)
-+            .await
-+            .is_none());
++        cache
++            .store_completed(&request, &response, generation, false)
++            .await;
++        assert!(
++            cache
++                .construct_response(&request, &mut None)
++                .await
++                .is_none()
++        );
 +    }
 +
 +    #[tokio::test]
@@ -6382,7 +6417,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
 +            .headers
 +            .insert(header::VARY, "accept-language".parse().unwrap());
 +        cache
-+            .store_completed(&english, &english_response, generation)
++            .store_completed(&english, &english_response, generation, false)
 +            .await;
 +
 +        let (mut spanish, mut spanish_response) =
@@ -6394,13 +6429,15 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
 +            .headers
 +            .insert(header::VARY, "accept-language".parse().unwrap());
 +        cache
-+            .store_completed(&spanish, &spanish_response, generation)
++            .store_completed(&spanish, &spanish_response, generation, false)
 +            .await;
 +
-+        assert!(cache
-+            .construct_response(&spanish, &mut None)
-+            .await
-+            .is_none());
++        assert!(
++            cache
++                .construct_response(&spanish, &mut None)
++                .await
++                .is_none()
++        );
 +        let cached = cache.construct_response(&english, &mut None).await.unwrap();
 +        assert_eq!(*cached.body.lock(), ResponseBody::Done(vec![1; limit / 2]));
 +    }
@@ -6414,17 +6451,26 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
 +        response.status = StatusCode::PARTIAL_CONTENT.into();
 +        response.headers.insert(
 +            header::CONTENT_RANGE,
-+            format!("bytes 0-{}/{}", limit - 1, limit + 1).parse().unwrap(),
++            format!("bytes 0-{}/{}", limit - 1, limit + 1)
++                .parse()
++                .unwrap(),
 +        );
-+        cache.store_completed(&request, &response, generation).await;
++        cache
++            .store_completed(&request, &response, generation, false)
++            .await;
 +
 +        // A separate response body models another completed network request.
 +        response.body = Arc::new(ParkingLotMutex::new(ResponseBody::Done(vec![2; limit])));
-+        cache.store_completed(&request, &response, generation).await;
++        cache
++            .store_completed(&request, &response, generation, false)
++            .await;
 +        let entry = cache.entries.get(&CacheKey::new(&request)).unwrap();
 +        let resources = entry.read().await;
 +        assert_eq!(resources.len(), 1);
-+        assert_eq!(*resources[0].body.lock(), ResponseBody::Done(vec![2; limit]));
++        assert_eq!(
++            *resources[0].body.lock(),
++            ResponseBody::Done(vec![2; limit])
++        );
 +    }
 +
 +    #[tokio::test]
@@ -6433,16 +6479,67 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..611ba7aa1b8c81df131d22d3926dc719
 +        let limit = cache.body_bytes_per_url.unwrap();
 +        let generation = cache.deferred_admission_generation().unwrap();
 +        let (request, response) = resource("reload", ResponseBody::Done(vec![1]));
-+        cache.store_completed(&request, &response, generation).await;
-+        assert!(cache.construct_response(&request, &mut None).await.is_some());
++        cache
++            .store_completed(&request, &response, generation, false)
++            .await;
++        assert!(
++            cache
++                .construct_response(&request, &mut None)
++                .await
++                .is_some()
++        );
 +
 +        let (_, oversized) = resource("reload", ResponseBody::Done(vec![2; limit + 1]));
-+        cache.store_completed(&request, &oversized, generation).await;
-+        assert!(cache.construct_response(&request, &mut None).await.is_none());
++        cache
++            .store_completed(&request, &oversized, generation, false)
++            .await;
++        assert!(
++            cache
++                .construct_response(&request, &mut None)
++                .await
++                .is_none()
++        );
++    }
++
++    #[tokio::test]
++    async fn compact_cache_does_not_replay_discarded_bytes_as_an_empty_body() {
++        let cache = cache();
++        let generation = cache.deferred_admission_generation().unwrap();
++        let (request, streamed) = resource("streamed", ResponseBody::Done(vec![]));
++        cache
++            .store_completed(&request, &streamed, generation, true)
++            .await;
++        assert!(
++            cache
++                .construct_response(&request, &mut None)
++                .await
++                .is_none()
++        );
++
++        let (_, original) = resource("streamed", ResponseBody::Done(vec![1, 2, 3]));
++        cache
++            .store_completed(&request, &original, generation, false)
++            .await;
++        assert!(
++            cache
++                .construct_response(&request, &mut None)
++                .await
++                .is_some()
++        );
++
++        cache
++            .store_completed(&request, &streamed, generation, true)
++            .await;
++        assert!(
++            cache
++                .construct_response(&request, &mut None)
++                .await
++                .is_none()
++        );
 +    }
 +}
 diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
-index cd37583373b575aae5ad2566cdc9c6743a427388..95ca173d68a956edcd4c56e215423750fc08c442 100644
+index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b617c17f5 100644
 --- a/components/net/http_loader.rs
 +++ b/components/net/http_loader.rs
 @@ -5,7 +5,7 @@
@@ -6496,12 +6593,13 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..95ca173d68a956edcd4c56e215423750
              // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
              // HTTP cache partition, given httpRequest.
              // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
-@@ -2181,6 +2194,37 @@ impl Drop for ResponseEndTimer {
+@@ -2181,6 +2194,115 @@ impl Drop for ResponseEndTimer {
      }
  }
  
 +static STREAMED_RESPONSES: AtomicU64 = AtomicU64::new(0);
 +static STREAMED_BYTES: AtomicU64 = AtomicU64::new(0);
++static DISCARDED_OVERSIZED_REPLAYS: AtomicU64 = AtomicU64::new(0);
 +
 +/// Process-wide volume forwarded without a replay copy, never an estimate
 +/// of resident memory saved. No request identifiers or addresses are retained.
@@ -6512,29 +6610,106 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..95ca173d68a956edcd4c56e215423750
 +    ]
 +}
 +
-+// Ordinary asynchronous fetch/XHR consumes Data::Payload chunks. Limit
-+// streaming to successes that cannot enter HttpCache. Preloads, SRI,
-+// devtools and other consumers may need a complete copy after EOF.
++/// Completed transfers whose replay buffer was discarded at the compact cache cap.
++pub fn discarded_oversized_replays() -> u64 {
++    DISCARDED_OVERSIZED_REPLAYS.load(Ordering::Relaxed)
++}
++
++// Ordinary asynchronous fetch/XHR consumes Data::Payload chunks. Preloads,
++// SRI, devtools and other consumers may need a complete copy after EOF.
++fn chunk_delivery_is_enough(request: &Request, response: &Response) -> bool {
++    !cfg!(feature = "devtools")
++        && pref!(network_stream_uncached_bodies)
++        && !request.synchronous
++        && request.destination == Destination::None
++        && request.initiator == Initiator::None
++        && request.preload_id.is_none()
++        && request.integrity_metadata.is_empty()
++        && matches!(
++            request.mode,
++            RequestMode::CorsMode | RequestMode::SameOrigin
++        )
++        && (response.status == StatusCode::OK || response.status == StatusCode::PARTIAL_CONTENT)
++}
++
 +fn stream_without_replay(request: &Request, response: &Response) -> bool {
-+    !cfg!(feature = "devtools") &&
-+        pref!(network_stream_uncached_bodies) &&
-+        !request.synchronous &&
-+        request.destination == Destination::None &&
-+        request.initiator == Initiator::None &&
-+        request.preload_id.is_none() &&
-+        request.integrity_metadata.is_empty() &&
-+        matches!(request.mode, RequestMode::CorsMode | RequestMode::SameOrigin) &&
-+        (response.status == StatusCode::OK || response.status == StatusCode::PARTIAL_CONTENT) &&
-+        (request.cache_mode == CacheMode::NoStore ||
-+            request.method == Method::POST ||
-+            request.headers.contains_key(AUTHORIZATION) ||
-+            response.headers.typed_get::<CacheControl>().is_some_and(|cc| cc.no_store()))
++    chunk_delivery_is_enough(request, response)
++        && (request.cache_mode == CacheMode::NoStore
++            || request.method == Method::POST
++            || request.headers.contains_key(AUTHORIZATION)
++            || response
++                .headers
++                .typed_get::<CacheControl>()
++                .is_some_and(|cc| cc.no_store()))
++}
++
++#[derive(Clone, Copy, PartialEq)]
++enum ResponseReplay {
++    Full,
++    Bounded(usize),
++    Uncached,
++    OverBudget,
++}
++
++impl ResponseReplay {
++    fn capacity(self, prealloc_size: usize) -> usize {
++        match self {
++            Self::Full => prealloc_size,
++            Self::Bounded(limit) => prealloc_size.min(limit),
++            Self::Uncached | Self::OverBudget => 0,
++        }
++    }
++
++    fn append(&mut self, body: &mut Vec<u8>, chunk: &[u8]) {
++        match *self {
++            Self::Full => body.extend_from_slice(chunk),
++            Self::Uncached => {
++                STREAMED_BYTES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
++            },
++            Self::Bounded(limit) => {
++                let next_len = body.len().saturating_add(chunk.len());
++                if next_len > limit {
++                    *body = Vec::new();
++                    *self = Self::OverBudget;
++                } else {
++                    if next_len > body.capacity() {
++                        // Use geometric growth without letting Vec reserve
++                        // beyond the cache limit on the last admitted chunk.
++                        let capacity = body.capacity().saturating_mul(2).max(next_len).min(limit);
++                        body.reserve_exact(capacity - body.len());
++                    }
++                    body.extend_from_slice(chunk);
++                }
++            },
++            Self::OverBudget => {},
++        }
++    }
++}
++
++#[cfg(test)]
++mod replay_tests {
++    use super::ResponseReplay;
++
++    #[test]
++    fn bounded_replay_frees_the_prefix_on_the_first_excess_byte() {
++        let mut replay = ResponseReplay::Bounded(7);
++        let mut body = Vec::with_capacity(replay.capacity(3));
++        replay.append(&mut body, &[1, 2, 3, 4]);
++        replay.append(&mut body, &[5, 6, 7]);
++        assert_eq!(body, [1, 2, 3, 4, 5, 6, 7]);
++        assert_eq!(body.capacity(), 7);
++        replay.append(&mut body, &[8]);
++        assert!(body.is_empty());
++        assert_eq!(body.capacity(), 0);
++        replay.append(&mut body, &[9, 10]);
++        assert_eq!(body.capacity(), 0);
++    }
 +}
 +
  /// [HTTP network fetch](https://fetch.spec.whatwg.org/#http-network-fetch)
  #[servo_tracing::instrument(skip_all,fields(url=fetch_params.request.url().as_str()))]
  async fn http_network_fetch(
-@@ -2190,6 +2234,9 @@ async fn http_network_fetch(
+@@ -2190,6 +2312,9 @@ async fn http_network_fetch(
      context: &FetchContext,
  ) -> Response {
      let mut response_end_timer = ResponseEndTimer(Some(fetch_params.timing_info.clone()));
@@ -6544,19 +6719,12 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..95ca173d68a956edcd4c56e215423750
  
      // Step 1: Let request be fetchParams’s request.
      let request = &mut fetch_params.request;
-@@ -2412,8 +2459,38 @@ async fn http_network_fetch(
+@@ -2412,50 +2537,105 @@ async fn http_network_fetch(
      }
      .min(pref!(network_max_content_length) as usize);
      let _ = done_sender.send(Data::ContentLength(prealloc_size));
 -    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
 +    let stream_only = stream_without_replay(request, &response);
-+    let capacity = if stream_only {
-+        STREAMED_RESPONSES.fetch_add(1, Ordering::Relaxed);
-+        0
-+    } else {
-+        prealloc_size
-+    };
-+    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(capacity));
      let response_body2 = response_body.clone();
 +    // The compact cache takes no ownership of growing response bodies.
 +    // Admit successful responses before EOF so the next request can replay them.
@@ -6581,25 +6749,61 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..95ca173d68a956edcd4c56e215423750
 +                generation,
 +            )
 +        });
++    let replay = if stream_only {
++        STREAMED_RESPONSES.fetch_add(1, Ordering::Relaxed);
++        ResponseReplay::Uncached
++    } else if let Some(limit) = context
++        .state
++        .http_cache
++        .compact_response_body_limit()
++        .filter(|_| cache_admission.is_some() && chunk_delivery_is_enough(request, &response))
++    {
++        ResponseReplay::Bounded(limit)
++    } else {
++        ResponseReplay::Full
++    };
++    *response_body.lock() =
++        ResponseBody::Receiving(Vec::with_capacity(replay.capacity(prealloc_size)));
  
      spawn_task(
          response_stream
-@@ -2428,34 +2505,47 @@ async fn http_network_fetch(
-                     )));
-                 }
-                 if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
+             .into_body()
+-            .try_fold(response_body, move |response_body_accumulator, chunk| {
+-                if cancellation_listener.cancelled() {
+-                    *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
+-                    let _ = done_sender.send(Data::Cancelled);
+-                    return future::ready(Err(std::io::Error::new(
+-                        std::io::ErrorKind::Interrupted,
+-                        "Fetch aborted",
+-                    )));
+-                }
+-                if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
 -                    body.extend_from_slice(&chunk);
-+                    if stream_only {
-+                        STREAMED_BYTES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-+                    } else {
-+                        body.extend_from_slice(&chunk);
-+                    }
-                     let _ = done_sender.send(Data::Payload(chunk));
-                 }
-                 future::ready(Ok(response_body_accumulator))
-             })
+-                    let _ = done_sender.send(Data::Payload(chunk));
+-                }
+-                future::ready(Ok(response_body_accumulator))
+-            })
 -            .and_then(move |complete_response_body| {
-+            .and_then(move |complete_response_body| async move {
++            .try_fold(
++                (response_body, replay),
++                move |(response_body_accumulator, mut replay), chunk| {
++                    if cancellation_listener.cancelled() {
++                        *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
++                        let _ = done_sender.send(Data::Cancelled);
++                        return future::ready(Err(std::io::Error::new(
++                            std::io::ErrorKind::Interrupted,
++                            "Fetch aborted",
++                        )));
++                    }
++                    if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock()
++                    {
++                        replay.append(body, &chunk);
++                        let _ = done_sender.send(Data::Payload(chunk));
++                    }
++                    future::ready(Ok((response_body_accumulator, replay)))
++                },
++            )
++            .and_then(move |(complete_response_body, replay)| async move {
                  debug!("successfully finished response for {:?}", url1);
 -                let mut body = complete_response_body.lock();
 -                let mut completed_body = match *body {
@@ -6645,16 +6849,20 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..95ca173d68a956edcd4c56e215423750
 +                    }
 +                    *body = ResponseBody::Done(completed_body);
 +                }
++                let replay_discarded = replay == ResponseReplay::OverBudget;
++                if replay_discarded {
++                    DISCARDED_OVERSIZED_REPLAYS.fetch_add(1, Ordering::Relaxed);
++                }
 +                if let Some((state, request, response, generation)) = cache_admission {
 +                    state
 +                        .http_cache
-+                        .store_completed(&request, &response, generation)
++                        .store_completed(&request, &response, generation, replay_discarded)
 +                        .await;
 +                }
                  #[cfg(feature = "devtools")]
                  send_response_values_to_devtools(
                      Some(headers),
-@@ -2467,7 +2557,7 @@ async fn http_network_fetch(
+@@ -2467,7 +2647,7 @@ async fn http_network_fetch(
                  );
                  timing_ptr2.set_attribute(ResourceAttribute::ResponseEnd);
                  let _ = done_sender2.send(Data::Done);
@@ -9809,14 +10017,14 @@ index 0000000000000000000000000000000000000000..f48ba995760282e5063f0551f100e660
 +  readonly attribute unsigned long droppedVideoFrames;
 +};
 diff --git a/components/servo/lib.rs b/components/servo/lib.rs
-index 71e2d2f133fb188350127ac907b8c1efda24eead..5251b3c2838466cfd02fcf2fd1bd83e7b4ca0d67 100644
+index 71e2d2f133fb188350127ac907b8c1efda24eead..9a3379ee9659faef2e54a4f5916e544ebe76000e 100644
 --- a/components/servo/lib.rs
 +++ b/components/servo/lib.rs
 @@ -75,6 +75,7 @@ pub use keyboard_types::{
  pub use media::{
      GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
  };
-+pub use net::http_loader::uncached_stream_counts;
++pub use net::http_loader::{discarded_oversized_replays, uncached_stream_counts};
  pub use net::image_cache::should_panic_hook_suppress_termination;
  pub use net_traits::CookieSource;
  // This API should probably not be exposed in this way. Instead there should be a fully

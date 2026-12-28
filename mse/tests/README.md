@@ -76,16 +76,30 @@ The CPU control disables the GPU presentation bridge while keeping hardware deco
 
 ### Cached response sizes and D3D11 upload
 
-Run the response test with the default cache and again with --compact-cache 0.
+Run the response test with the defaults, with `--compact-cache 0`, and
+with `--stream-uncached 0`.
 Both modes verify every byte and require one origin hit across two reads of a
 512 KiB body. A body one byte larger must be fetched twice in compact mode and
-once in the control. Reloading a fresh URL whose body grows past the limit
-must never replay the older bytes. The fixture requires three origin requests
-for that URL in compact mode and two in the control.
-This measures cache behavior independently of uncached
-streaming. It does not estimate process RAM from network traffic.
+once in the control. Reloading a fresh URL whose chunked body grows past the
+limit must supersede the older bytes. The fixture requires three origin requests
+for that URL in compact mode and two in the control. The two large buffered
+fetches and two large chunked fetches must all discard their replay copy with
+both options enabled. The controls must report zero discarded transfers.
+The counters measure behavior and traffic volume.
 
 Use presentation.py --staging with the ANGLE host to exercise the direct
 padded-row upload from the mapped D3D11 staging surface. That control forces
 a readback for a muted loopback fixture only. Use the default presentation
 case to verify GPU sharing without staging.
+
+```powershell
+python mse/tests/presentation.py --exe $exe --angle-direct
+python mse/tests/presentation.py --exe $exe --angle-copy
+```
+
+The direct case clears the override and requires moving, correct pixels, advancing
+direct unlocks, zero local copies and zero direct fallback events. The copied
+control forces `WEBRUST2_ANGLE_DIRECT=0` and requires advancing local copies with
+the same pixel checks and zero direct unlocks or direct fallback events. These
+counters cover the ANGLE bridge. The GStreamer producer still copies into the
+shared texture.
