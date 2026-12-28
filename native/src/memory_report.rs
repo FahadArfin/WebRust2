@@ -161,13 +161,29 @@ struct RuntimeBreakdown {
     nursery_capacity_bytes: u64,
     major_gc_count: u32,
     minor_gc_count: u32,
+    startup_gc_count: u32,
+    startup_gc_micros: u64,
     bytes: BTreeMap<&'static str, u64>,
 }
 
 impl RuntimeBreakdown {
     fn from_header(path: &[String], nursery_capacity_bytes: u64) -> Option<Self> {
-        let [_, section, item, kind, major_gc_count, minor_gc_count] = path else {
+        let [
+            _,
+            section,
+            item,
+            kind,
+            major_gc_count,
+            minor_gc_count,
+            rest @ ..,
+        ] = path
+        else {
             return None;
+        };
+        let (startup_gc_count, startup_gc_micros) = match rest {
+            [] => (0, 0),
+            [count, micros] => (count.parse().ok()?, micros.parse().ok()?),
+            _ => return None,
         };
         if section != "js" || item != "runtime" {
             return None;
@@ -184,6 +200,8 @@ impl RuntimeBreakdown {
             nursery_capacity_bytes,
             major_gc_count: major_gc_count.parse().ok()?,
             minor_gc_count: minor_gc_count.parse().ok()?,
+            startup_gc_count,
+            startup_gc_micros,
             bytes: BTreeMap::new(),
         })
     }

@@ -222,6 +222,12 @@ fn compact_playback(focused: bool) -> bool {
 }
 
 #[cfg(feature = "mse")]
+fn startup_gc(focused: bool) -> bool {
+    compact_playback(focused)
+        && std::env::var_os("WEBRUST2_STARTUP_GC").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(feature = "mse")]
 fn stream_uncached(focused: bool) -> bool {
     // The diagnostic override allows matched runs on a loopback fixture.
     match std::env::var("WEBRUST2_STREAM_UNCACHED").as_deref() {
@@ -296,6 +302,8 @@ impl Page {
             js_mem_gc_high_frequency_high_limit_mb: 160,
             #[cfg(feature = "mse")]
             js_mem_gc_empty_chunk_count_min: 0,
+            #[cfg(feature = "mse")]
+            js_mem_gc_shrink_after_playback: startup_gc(launch.lightweight),
             #[cfg(feature = "mse")]
             js_mem_gc_malloc_threshold_base_mb: if compact_js { 12 } else { 24 },
             network_local_directory_listing_enabled: false,

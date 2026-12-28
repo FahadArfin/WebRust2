@@ -99,6 +99,7 @@ impl Probe {
                 "compactJs": crate::compact_playback(!direct),
                 "angleBuild": cfg!(feature = "angle"),
                 "streamUncached": crate::stream_uncached(!direct),
+                "startupGc": crate::startup_gc(!direct),
             })
         )?;
         servo_media_gstreamer::mse_probe::enable();
@@ -179,7 +180,11 @@ impl Probe {
         let elapsed = (now - self.start).as_millis() as u64;
         // The opt-in reporter walks heaps and can perturb timings. Request once,
         // well into the run, without stalling the UI while workers respond.
-        if self.request_memory && (7_000..9_800).contains(&elapsed) {
+        // The live stream can take several seconds to start. Leave time
+        // for optional post-start collections while keeping both modes
+        // on the same schedule and five seconds for a reply.
+        let report_at = (self.limit.as_millis() as u64).saturating_sub(5_750);
+        if self.request_memory && (report_at..report_at + 700).contains(&elapsed) {
             self.request_memory = false;
             self.memory = Some(MemoryReport::request(servo, now));
         }

@@ -1162,7 +1162,7 @@ index 3047c2d46966e511b36d86e43661f498c6df4d40..e88e8da00a4f60e20733a8e30b3a3620
  
  guint
 diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrack.c b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrack.c
-index e0dcfe44fdabbbacd4aab5d51ecbb5c8a149851f..f6e53c5a7dfd6313778eaf5c9acc052834b6955e 100644
+index e0dcfe44fdabbbacd4aab5d51ecbb5c8a149851f..df9bffbd5f8dc5013c62497f5f4474b116ccd05a 100644
 --- a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrack.c
 +++ b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrack.c
 @@ -27,6 +27,7 @@
@@ -1173,6 +1173,15 @@ index e0dcfe44fdabbbacd4aab5d51ecbb5c8a149851f..f6e53c5a7dfd6313778eaf5c9acc0528
  
  #include "gstmselogging-private.h"
  
+@@ -141,7 +142,7 @@ gst_media_source_track_get_property (GObject * object, guint prop_id,
+       g_value_set_boolean (value, gst_media_source_track_get_active (self));
+       break;
+     case PROP_INITIAL_CAPS:
+-      g_value_take_boxed (value,
++      g_value_set_boxed (value,
+           gst_media_source_track_get_initial_caps (self));
+       break;
+     default:
 @@ -295,13 +296,18 @@ gst_media_source_track_pop (GstMediaSourceTrack * self)
  {
    g_return_val_if_fail (GST_IS_MEDIA_SOURCE_TRACK (self), NULL);
@@ -1615,7 +1624,7 @@ index b0d5099fbd7ab7ba8267711d114ed9ecfa8d1fec..bfbc3161caf60f477adae88e84ea6d92
  void gst_mse_src_set_duration (GstMseSrc * self, GstClockTime duration);
  
 diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmsesrc.c b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmsesrc.c
-index 6939514a252f27d00cd7bcf7e9218909ec8a96ee..6601f1799f58455a5e3c048a98268833afb43184 100644
+index 6939514a252f27d00cd7bcf7e9218909ec8a96ee..f2774418fb71504426b41be0424951cfa9b9e948 100644
 --- a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmsesrc.c
 +++ b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmsesrc.c
 @@ -251,6 +251,8 @@ struct _GstMseSrc
@@ -1708,7 +1717,50 @@ index 6939514a252f27d00cd7bcf7e9218909ec8a96ee..6601f1799f58455a5e3c048a98268833
  }
  
  static gboolean
-@@ -1359,8 +1403,9 @@ update_ready_state_for_init_segment (GstMseSrc * self)
+@@ -967,6 +1011,7 @@ static void
+ pad_task (GstMseSrcPad * pad)
+ {
+   GstMseSrc *self = NULL;
++  GstMiniObject *object = NULL;
+   gboolean flushing = await_pad_linked_or_flushing (pad);
+   if (flushing) {
+     GST_TRACE_OBJECT (pad, "pad is flushing");
+@@ -977,7 +1022,7 @@ pad_task (GstMseSrcPad * pad)
+ 
+   GstMediaSourceTrack *track = pad->track;
+ 
+-  GstMiniObject *object = gst_media_source_track_pop (track);
++  object = gst_media_source_track_pop (track);
+ 
+   if (object == NULL) {
+     GST_DEBUG_OBJECT (pad, "nothing was popped from track, must be flushing");
+@@ -1039,7 +1084,7 @@ pad_task (GstMseSrcPad * pad)
+ 
+     if (!gst_caps_is_equal (pad->most_recent_caps, sample_caps)) {
+       gst_caps_replace (&pad->most_recent_caps, sample_caps);
+-      GstEvent *event = gst_event_new_caps (gst_caps_ref (sample_caps));
++      GstEvent *event = gst_event_new_caps (sample_caps);
+       if (!gst_pad_push_event (GST_PAD (pad), event)) {
+         GST_ERROR_OBJECT (pad, "failed to push new caps");
+         goto pause;
+@@ -1091,13 +1136,14 @@ pad_task (GstMseSrcPad * pad)
+     g_assert_not_reached ();
+   }
+ 
+-  gst_clear_object (&self);
+-  return;
++  goto done;
+ 
+ pause:
+   if (!g_atomic_int_get (&pad->flushing)) {
+     gst_pad_pause_task (GST_PAD (pad));
+   }
++done:
++  gst_clear_mini_object (&object);
+   gst_clear_object (&self);
+ }
+ 
+@@ -1359,8 +1405,9 @@ update_ready_state_for_init_segment (GstMseSrc * self)
      all_received_init_segment &= gst_source_buffer_has_init_segment (buf);
      gst_object_unref (buf);
    }

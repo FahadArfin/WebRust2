@@ -27,6 +27,16 @@ The JSON report records event checks, buffered intervals, dimensions and media c
 
 Exit codes are 0 for successful requested checks, 1 for a failed or incomplete host run and 2 for setup errors. Use `--json PATH` to save the report. `--host-log PATH` preserves stdout and stderr in a new file. Keep logs local.
 
+## MediaSource sample ownership
+
+On Windows open an x64 Visual Studio Developer PowerShell with LLVM and FFmpeg on PATH. Point the following command to the staged GStreamer SDK and a matching rebuilt DLL. Choose a fresh absolute output directory.
+
+~~~powershell
+./mse/tests/check-mse-sample-ownership.ps1 -Sdk $sdk -MseDll $dll -Output $output
+~~~
+
+This check generates synthetic fragmented MP4, runs it through msesrc, counts samples delivered to a sink, requires end of stream and checks the GStreamer leaks tracer after teardown. Use -ExpectLeaks only on a known affected comparison build. The synthetic check measures retained sample objects. Live private working set needs separate measurement.
+
 ## Response memory and correctness
 
 Run both modes against the same installed Windows host. Each check uses an isolated desktop and an ephemeral HTTP server bound to loopback. It checks repeated XHR ArrayBuffer access, detachment, reuse and an empty HEAD response. It compares every byte of a 393,239-byte uncached response, verifies cache replay without a second origin fetch and checks acceptance and rejection of integrity metadata. Only the uncached response should count toward the streaming counter when enabled.

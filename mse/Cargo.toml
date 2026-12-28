@@ -1,6 +1,6 @@
 [package]
 name = "webrust2-mse"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.101"
 publish = false

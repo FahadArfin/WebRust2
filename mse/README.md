@@ -75,6 +75,7 @@ The focused player requests D3D11 decode and color conversion. With the `angle` 
 | `WEBRUST2_ALL_PLUGINS=1` | Scan the full private plugin directory. The focused path first tries 38 playback plugins and checks that the necessary decoders and parsers loaded. |
 | `WEBRUST2_COMPACT_JS=0` | Restore optimizing JavaScript, WebAssembly and regular expression compilers and the previous collection thresholds for focused players. The compact default uses the baseline compilers and can increase CPU use. |
 | `WEBRUST2_STREAM_UNCACHED=0` | Keep a duplicate network response for comparison. Focused mode normally streams eligible uncached script requests as chunks. Cached, integrity-checked and preloaded responses retain their normal handling. Probe byte counts are cumulative traffic, not live RAM. |
+| `WEBRUST2_STARTUP_GC=1` | Diagnostic only, off by default. Compact focused playback can request one blocking shrinking collection per active window or dedicated worker runtime after video starts. A collection may pause scripts or affect frame delivery. The memory probe reports counts and elapsed microseconds. |
 | `WEBRUST2_MSE_BACK_SECONDS=6` | Focused default. Trim played groups on new appends during steady playback. A seek to older material may require the site to fetch it again. Set 0 for quota-only eviction. |
 | `WEBRUST2_SEGMENT_HEAP=1` | Build-time option used by Windows CI. Embeds the Windows [segment heap manifest](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype). |
 

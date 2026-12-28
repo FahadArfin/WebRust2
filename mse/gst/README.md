@@ -18,6 +18,8 @@ $dll = 'D:\wr-gst-mse'
 
 `prepare.ps1` applies [gstreamer-mse.patch](gstreamer-mse.patch) to the pinned upstream source. `build.ps1` reads the patched source and SDK, generates the enum registration code with the SDK's `glib-mkenums`, and links the MSE library with the SDK import libraries. It compares the x64 DLL's export names and ordinals with the upstream DLL and requires the additional `gst_webrust2_mse_revision` export and two signed timestamp-offset accessors. Revision 2 supports negative offsets in segments mode and retains the original unsigned SDK API. The output directory contains only `gstmse-1.0-0.dll`. The script prints its SHA-256.
 
+The playback task drops its reference to each dequeued sample when the downstream push completes or stops. Events transfer ownership to the pad. Caps-change events and the initial-caps property use the borrowing and copying conventions of their respective APIs. The [sample ownership check](../tests/README.md#mediasource-sample-ownership) exercises the library after installation or a local build.
+
 Stage the DLL in the private local runtime using `runtime.ps1`. The prerelease package ships each rebuilt DLL with its corresponding source and rebuild instructions. Keep the staged SDK and the private runtime out of distribution archives. For source provenance and license terms, see [THIRD_PARTY.md](../THIRD_PARTY.md).
 
 ## Create the corresponding source archive

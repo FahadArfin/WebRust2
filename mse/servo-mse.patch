@@ -1,17 +1,20 @@
 diff --git a/components/config/prefs.rs b/components/config/prefs.rs
-index 290d7348de7dda3372efbbea0311cf065e0d3d38..afcb49e6aee24cbd032b0ae958aea1a3af829611 100644
+index 290d7348de7dda3372efbbea0311cf065e0d3d38..822245012426b4406d8cb2abb5c779a5fb78f8e3 100644
 --- a/components/config/prefs.rs
 +++ b/components/config/prefs.rs
-@@ -309,6 +309,8 @@ pub struct Preferences {
+@@ -309,7 +309,11 @@ pub struct Preferences {
      pub js_mem_gc_incremental_slice_ms: u64,
      pub js_mem_gc_low_frequency_heap_growth: u64,
      pub js_mem_gc_malloc_threshold_base_mb: u64,
 +    /// Maximum generational nursery size per runtime in MiB. Zero uses SpiderMonkey's default.
 +    pub js_mem_gc_max_nursery_mb: u64,
      pub js_mem_gc_per_zone_enabled: bool,
++    /// Opt in to one measured collection after a focused player starts.
++    pub js_mem_gc_shrink_after_playback: bool,
      pub js_mem_gc_urgent_threshold_mb: u64,
      pub js_mem_gc_zeal_frequency: u64,
-@@ -377,6 +379,8 @@ pub struct Preferences {
+     pub js_mem_gc_zeal_level: u64,
+@@ -377,6 +381,8 @@ pub struct Preferences {
      pub network_enforce_tls_localhost: bool,
      pub network_enforce_tls_onion: bool,
      pub network_http_cache_disabled: bool,
@@ -20,15 +23,17 @@ index 290d7348de7dda3372efbbea0311cf065e0d3d38..afcb49e6aee24cbd032b0ae958aea1a3
      /// The path to a disk cache file. Empty string disables the disk cache.
      pub network_http_disk_cache: String,
      /// Maximum size of the disk cache file in bytes.
-@@ -574,6 +578,7 @@ impl Preferences {
+@@ -574,7 +580,9 @@ impl Preferences {
              js_mem_gc_incremental_slice_ms: 10,
              js_mem_gc_low_frequency_heap_growth: 150,
              js_mem_gc_malloc_threshold_base_mb: 38,
 +            js_mem_gc_max_nursery_mb: 0,
              js_mem_gc_per_zone_enabled: false,
++            js_mem_gc_shrink_after_playback: false,
              js_mem_gc_urgent_threshold_mb: 16,
              js_mem_gc_zeal_frequency: 100,
-@@ -609,6 +614,7 @@ impl Preferences {
+             js_mem_gc_zeal_level: 0,
+@@ -609,6 +617,7 @@ impl Preferences {
              network_enforce_tls_localhost: false,
              network_enforce_tls_onion: false,
              network_http_cache_disabled: false,
@@ -5432,7 +5437,7 @@ index c0678eb9877bc8bb9d7ddc49cbe610dc1a6453d2..2bdb24ccc36ce3c575c1e9a33804628a
                      return true;
                  }
 diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
-index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe76e5b9eb 100644
+index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e569bde7e8 100644
 --- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
 +++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
 @@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
@@ -5451,7 +5456,15 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
  use crate::dom::mediastream::MediaStream;
  use crate::dom::node::virtualmethods::VirtualMethods;
  use crate::dom::node::{Node, NodeDamage, NodeTraits, UnbindContext};
-@@ -188,6 +190,8 @@ pub(crate) struct HTMLMediaElement {
+@@ -111,6 +113,7 @@ use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_reques
+ use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+ use crate::realms::enter_auto_realm;
+ use crate::runtime::job_queue::MicrotaskRunnable;
++use crate::runtime::script_runtime::note_video_playback_for_startup_gc;
+ use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
+ 
+ /// A CSS file to style the media controls.
+@@ -188,6 +191,8 @@ pub(crate) struct HTMLMediaElement {
      ready_state: Cell<ReadyState>,
      /// <https://html.spec.whatwg.org/multipage/#dom-media-srcobject>
      src_object: DomRefCell<Option<SrcObject>>,
@@ -5460,7 +5473,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
      /// <https://html.spec.whatwg.org/multipage/#dom-media-currentsrc>
      #[no_trace]
      current_src: AtomicRefCell<String>,
-@@ -216,6 +220,7 @@ pub(crate) struct HTMLMediaElement {
+@@ -216,6 +221,7 @@ pub(crate) struct HTMLMediaElement {
      #[ignore_malloc_size_of = "servo_media"]
      #[no_trace]
      player: DomRefCell<Option<Arc<Mutex<dyn Player>>>>,
@@ -5468,7 +5481,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
      #[conditional_malloc_size_of]
      #[no_trace]
      video_renderer: Arc<Mutex<MediaFrameRenderer>>,
-@@ -411,6 +416,7 @@ impl HTMLMediaElement {
+@@ -411,6 +417,7 @@ impl HTMLMediaElement {
              network_state: Cell::new(NetworkState::Empty),
              ready_state: Cell::new(ReadyState::HaveNothing),
              src_object: Default::default(),
@@ -5476,7 +5489,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              current_src: Default::default(),
              generation_id: Cell::new(0),
              fired_loadeddata_event: Cell::new(false),
-@@ -428,6 +434,7 @@ impl HTMLMediaElement {
+@@ -428,6 +435,7 @@ impl HTMLMediaElement {
              pending_play_promises: Default::default(),
              in_flight_play_promises_queue: Default::default(),
              player: Default::default(),
@@ -5484,7 +5497,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              video_renderer: Arc::new(Mutex::new(MediaFrameRenderer::new(
                  document.webview_id(),
                  document.window().paint_api().clone(),
-@@ -497,9 +504,9 @@ impl HTMLMediaElement {
+@@ -497,9 +505,9 @@ impl HTMLMediaElement {
                      error!("Could not play media: {error:?}");
                  }
              }
@@ -5497,7 +5510,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              error!("Could not pause player: {error:?}");
          }
-@@ -517,6 +524,12 @@ impl HTMLMediaElement {
+@@ -517,6 +525,12 @@ impl HTMLMediaElement {
              return false;
          }
  
@@ -5510,7 +5523,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          if self.in_error_state() {
              return false;
          }
-@@ -602,8 +615,8 @@ impl HTMLMediaElement {
+@@ -602,8 +616,8 @@ impl HTMLMediaElement {
              .filter(|text_track| text_track.Mode() != TextTrackMode::Disabled)
              .flat_map(|text_track| text_track.cues(no_gc))
              .partition(|cue| {
@@ -5521,7 +5534,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              })
      }
  
-@@ -647,9 +660,9 @@ impl HTMLMediaElement {
+@@ -647,9 +661,9 @@ impl HTMLMediaElement {
                  other_cues
                      .iter()
                      .filter(|cue| {
@@ -5534,7 +5547,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
                                  .iter()
                                  .any(|newly_cue| **newly_cue == ****cue)
                      })
-@@ -667,8 +680,8 @@ impl HTMLMediaElement {
+@@ -667,8 +681,8 @@ impl HTMLMediaElement {
          // timeupdate event at the element in the past 15 to 250ms and is not still running event
          // handlers for such an event, then the user agent must queue a media element task given the
          // media element to fire an event named timeupdate at the element.
@@ -5545,7 +5558,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              self.queue_media_element_task_to_fire_event(atom!("timeupdate"));
              self.next_timeupdate_event
-@@ -678,9 +691,9 @@ impl HTMLMediaElement {
+@@ -678,9 +692,9 @@ impl HTMLMediaElement {
          // Step 7. If all of the cues in current cues have their text track cue active flag set,
          // none of the cues in other cues have their text track cue active flag set, and missed cues
          // is empty, then return.
@@ -5558,7 +5571,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              return;
          }
-@@ -694,10 +707,10 @@ impl HTMLMediaElement {
+@@ -694,10 +708,10 @@ impl HTMLMediaElement {
          // playback position during normal playback, and there are cues in other cues that have
          // their text track cue pause-on-exit flag set and that either have their text track cue
          // active flag set or are also in missed cues, then immediately pause the media element.
@@ -5573,7 +5586,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              })
          {
              self.Pause(cx);
-@@ -847,8 +860,8 @@ impl HTMLMediaElement {
+@@ -847,8 +861,8 @@ impl HTMLMediaElement {
          // Generally "ended" and "looping" are exclusive. Here, the loop attribute is ignored to
          // seek back to start in case loop was set after playback ended.
          // <https://github.com/whatwg/html/issues/4487>
@@ -5584,7 +5597,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              self.seek(
                  self.earliest_possible_position(),
-@@ -880,9 +893,9 @@ impl HTMLMediaElement {
+@@ -880,9 +894,9 @@ impl HTMLMediaElement {
              // readyState attribute has the value HAVE_FUTURE_DATA or HAVE_ENOUGH_DATA: notify about
              // playing for the element.
              match state {
@@ -5597,7 +5610,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
                      self.queue_media_element_task_to_fire_event(atom!("waiting"));
                  },
                  ReadyState::HaveFutureData | ReadyState::HaveEnoughData => {
-@@ -1078,11 +1091,11 @@ impl HTMLMediaElement {
+@@ -1078,11 +1092,11 @@ impl HTMLMediaElement {
                  // > to fire an event named timeupdate at the element,
                  // > and queue a media element task given the media element
                  // > to fire an event named waiting at the element.
@@ -5614,7 +5627,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
                  {
                      self.queue_media_element_task_to_fire_event(atom!("timeupdate"));
                      self.queue_media_element_task_to_fire_event(atom!("waiting"));
-@@ -1269,7 +1282,7 @@ impl HTMLMediaElement {
+@@ -1269,7 +1283,7 @@ impl HTMLMediaElement {
      }
  
      /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
@@ -5623,7 +5636,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          self.load_state.set(LoadState::LoadingFromSrcObject);
  
          // Step 9.object.1. Set the currentSrc attribute to the empty string.
-@@ -1284,7 +1297,7 @@ impl HTMLMediaElement {
+@@ -1284,7 +1298,7 @@ impl HTMLMediaElement {
      }
  
      /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
@@ -5632,7 +5645,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          self.load_state.set(LoadState::LoadingFromSrcAttribute);
  
          // Step 9.attribute.1. If the src attribute's value is the empty string, then end
-@@ -1318,7 +1331,7 @@ impl HTMLMediaElement {
+@@ -1318,7 +1332,7 @@ impl HTMLMediaElement {
      }
  
      /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
@@ -5641,7 +5654,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          self.load_state.set(LoadState::LoadingFromSourceChild);
  
          // Step 9.children.1. Let pointer be a position defined by two adjacent nodes in the media
-@@ -1346,8 +1359,8 @@ impl HTMLMediaElement {
+@@ -1346,8 +1360,8 @@ impl HTMLMediaElement {
          // Step 9.children.3. If candidate has a media attribute whose value does not match the
          // environment, then end the synchronous section, and jump down to the failed with elements
          // step below.
@@ -5652,7 +5665,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              self.load_from_source_child_failure_steps(cx, source);
              return;
-@@ -1367,8 +1380,8 @@ impl HTMLMediaElement {
+@@ -1367,8 +1381,8 @@ impl HTMLMediaElement {
          // type (including any codecs described by the codecs parameter, for types that define that
          // parameter), represents a type that the user agent knows it cannot render, then end the
          // synchronous section, and jump down to the failed with elements step below.
@@ -5663,7 +5676,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              self.load_from_source_child_failure_steps(cx, source);
              return;
-@@ -1508,6 +1521,10 @@ impl HTMLMediaElement {
+@@ -1508,6 +1522,10 @@ impl HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
      fn resource_selection_algorithm_failure_steps(&self, cx: &JSContext) {
@@ -5674,7 +5687,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          match self.load_state.get() {
              LoadState::LoadingFromSrcObject => {
                  // Step 9.object.4. Failed with media provider: Reaching this step indicates that
-@@ -1534,7 +1551,50 @@ impl HTMLMediaElement {
+@@ -1534,7 +1552,50 @@ impl HTMLMediaElement {
          }
      }
  
@@ -5725,7 +5738,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          if self.resource_url.borrow().is_none() && self.blob_url.borrow().is_none() {
              error!("Missing request url");
              if let Some(seek_lock) = seek_lock {
-@@ -1545,10 +1605,7 @@ impl HTMLMediaElement {
+@@ -1545,10 +1606,7 @@ impl HTMLMediaElement {
          }
  
          let document = self.owner_document();
@@ -5737,7 +5750,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          let mut headers = HeaderMap::new();
          if let Ok(range_header_value) = RangeHeader::bytes(offset.unwrap_or(0)..) {
              headers.typed_insert(range_header_value);
-@@ -1622,13 +1679,46 @@ impl HTMLMediaElement {
+@@ -1622,13 +1680,46 @@ impl HTMLMediaElement {
      }
  
      /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
@@ -5785,7 +5798,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          // Steps 1-2.
          // Unapplicable, the `resource` variable already conveys which mode
          // is in use.
-@@ -1785,17 +1875,17 @@ impl HTMLMediaElement {
+@@ -1785,17 +1876,17 @@ impl HTMLMediaElement {
          // > its paused attribute is false, the element has not ended playback,
          // > playback has not stopped due to errors,
          // > and the element is not a blocked media element.
@@ -5810,7 +5823,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
      }
  
      /// <https://html.spec.whatwg.org/multipage/#paused-for-user-interaction>
-@@ -1814,6 +1904,7 @@ impl HTMLMediaElement {
+@@ -1814,6 +1905,7 @@ impl HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#media-element-load-algorithm>
      fn media_element_load_algorithm(&self, cx: &mut JSContext) {
@@ -5818,7 +5831,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          // Reset the flag that signals whether loadeddata was ever fired for
          // this invokation of the load algorithm.
          self.fired_loadeddata_event.set(false);
-@@ -1866,8 +1957,7 @@ impl HTMLMediaElement {
+@@ -1866,8 +1958,7 @@ impl HTMLMediaElement {
                  current_fetch_context.cancel(CancelReason::Abort);
              }
  
@@ -5828,7 +5841,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
  
              // Step 7.4. Forget the media element's media-resource-specific tracks.
              self.AudioTracks(cx).clear();
-@@ -2071,6 +2161,10 @@ impl HTMLMediaElement {
+@@ -2071,6 +2162,10 @@ impl HTMLMediaElement {
          *self.source_children_pointer.borrow_mut() = None;
          self.current_source_child.set(None);
  
@@ -5839,7 +5852,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          // Step 1. The user agent should cancel the fetching process.
          if let Some(ref mut current_fetch_context) = *self.current_fetch_context.borrow_mut() {
              current_fetch_context.cancel(CancelReason::Error);
-@@ -2179,12 +2273,20 @@ impl HTMLMediaElement {
+@@ -2179,12 +2274,20 @@ impl HTMLMediaElement {
          self.queue_media_element_task_to_fire_event(atom!("seeking"));
  
          // Step 11. Set the current playback position to the new playback position.
@@ -5863,7 +5876,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          }
  
          self.current_seek_position.set(time);
-@@ -2231,6 +2333,20 @@ impl HTMLMediaElement {
+@@ -2231,6 +2334,20 @@ impl HTMLMediaElement {
          self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
      }
  
@@ -5884,7 +5897,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
      fn player_id(&self) -> Option<usize> {
          self.player
              .borrow()
-@@ -2239,7 +2355,9 @@ impl HTMLMediaElement {
+@@ -2239,7 +2356,9 @@ impl HTMLMediaElement {
      }
  
      fn create_media_player(&self, resource: &Resource) -> Result<(), ()> {
@@ -5894,7 +5907,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              Resource::Object => {
                  if let Some(ref src_object) = *self.src_object.borrow() {
                      match src_object {
-@@ -2320,7 +2438,10 @@ impl HTMLMediaElement {
+@@ -2320,7 +2439,10 @@ impl HTMLMediaElement {
                  self.media_type_id(),
                  HTMLMediaElementTypeId::HTMLVideoElement
              );
@@ -5906,7 +5919,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
                  self.Preload() == "auto"
              } else {
                  self.Loop()
-@@ -2329,6 +2450,9 @@ impl HTMLMediaElement {
+@@ -2329,6 +2451,9 @@ impl HTMLMediaElement {
                  player_guard.set_download_buffering_enabled(should_enable_download_buffering)
              {
                  warn!("Could not set download buffering: {error:?}");
@@ -5916,7 +5929,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              }
  
              if let Err(error) = player_guard.set_mute(self.is_muted()) {
-@@ -2339,6 +2463,16 @@ impl HTMLMediaElement {
+@@ -2339,6 +2464,16 @@ impl HTMLMediaElement {
              if shared_player_id.set(id).is_err() {
                  error!("Error setting player id. Already set?");
              }
@@ -5933,7 +5946,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              id
          };
  
-@@ -2360,12 +2494,15 @@ impl HTMLMediaElement {
+@@ -2360,12 +2495,15 @@ impl HTMLMediaElement {
      }
  
      fn reset_media_player(&self, no_gc: &NoGC) {
@@ -5951,7 +5964,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              error!("Could not stop player: {error:?}");
          }
-@@ -2380,16 +2517,16 @@ impl HTMLMediaElement {
+@@ -2380,16 +2518,16 @@ impl HTMLMediaElement {
      }
  
      pub(crate) fn set_audio_track(&self, idx: usize, enabled: bool) {
@@ -5972,7 +5985,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              warn!("Could not set video track: {error:?}");
          }
-@@ -2422,8 +2559,8 @@ impl HTMLMediaElement {
+@@ -2422,8 +2560,8 @@ impl HTMLMediaElement {
              // direction of playback is forwards, and the media element does not have a loop
              // attribute specified.
              PlaybackDirection::Forwards => {
@@ -5983,7 +5996,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              },
              // Or: The current playback position is the earliest possible position, and the
              // direction of playback is backwards.
-@@ -2581,8 +2718,8 @@ impl HTMLMediaElement {
+@@ -2581,8 +2719,8 @@ impl HTMLMediaElement {
              // enable, then set enable to true, otherwise, set enable to false.
              if let Some(servo_url) = self.resource_url.borrow().as_ref() {
                  let fragment = MediaFragmentParser::from(servo_url);
@@ -5994,7 +6007,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
                  {
                      audio_track_list.set_enabled(audio_track_list.len() - 1, true);
                  }
-@@ -2646,8 +2783,8 @@ impl HTMLMediaElement {
+@@ -2646,8 +2784,8 @@ impl HTMLMediaElement {
              // information that would facilitate the selection of specific video tracks to
              // improve the user's experience, then: if this video track is the first such video
              // track, then set enable to true, otherwise, set enable to false.
@@ -6005,7 +6018,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              {
                  let fragment = MediaFragmentParser::from(servo_url);
                  if let Some(id) = fragment.id() {
-@@ -2707,12 +2844,16 @@ impl HTMLMediaElement {
+@@ -2707,12 +2845,16 @@ impl HTMLMediaElement {
          // in principle infinite), update the duration attribute to the value positive Infinity.
          // Note: The user agent will queue a media element task given the media element to fire an
          // event named durationchange at the element at this point.
@@ -6028,7 +6041,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
  
          // Step 5. For video elements, set the videoWidth and videoHeight attributes, and queue a
          // media element task given the media element to fire an event named resize at the media
-@@ -2751,10 +2892,10 @@ impl HTMLMediaElement {
+@@ -2751,10 +2893,10 @@ impl HTMLMediaElement {
          // is still false, seek to that time.
          if let Some(servo_url) = self.resource_url.borrow().as_ref() {
              let fragment = MediaFragmentParser::from(servo_url);
@@ -6043,7 +6056,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              {
                  self.seek(
                      initial_playback_position,
-@@ -2782,9 +2923,17 @@ impl HTMLMediaElement {
+@@ -2782,9 +2924,17 @@ impl HTMLMediaElement {
      }
  
      fn playback_duration_changed(&self, duration: Option<Duration>) {
@@ -6063,7 +6076,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              return;
          }
  
-@@ -2841,8 +2990,8 @@ impl HTMLMediaElement {
+@@ -2841,8 +2991,8 @@ impl HTMLMediaElement {
          // The media engine signals that the source needs more data. If we already have a valid
          // fetch request, we do nothing. Otherwise, if we have no request and the previous request
          // was cancelled because we got an EnoughData event, we restart fetching where we left.
@@ -6074,7 +6087,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              // XXX(ferjm) Ideally we should just create a fetch request from
              // where we left. But keeping track of the exact next byte that the
-@@ -2858,8 +3007,8 @@ impl HTMLMediaElement {
+@@ -2858,8 +3008,8 @@ impl HTMLMediaElement {
              return;
          }
  
@@ -6085,7 +6098,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
                  let mut data_source = current_fetch_context.data_source().borrow_mut();
                  data_source.set_locked(false);
                  data_source.process_into_player_from_queue(self.player.borrow().as_ref().unwrap())
-@@ -2880,8 +3029,8 @@ impl HTMLMediaElement {
+@@ -2880,8 +3030,8 @@ impl HTMLMediaElement {
          // to avoid excessive buffer queueing, so we cancel the ongoing fetch request if we are able
          // to restart it from where we left. Otherwise, we continue the current fetch request,
          // assuming that some frames will be dropped.
@@ -6096,7 +6109,31 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              current_fetch_context.cancel(CancelReason::Backoff);
          }
-@@ -3334,8 +3483,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -2893,12 +3043,19 @@ impl HTMLMediaElement {
+             return;
+         }
+ 
+-        let _ = self
+-            .played
+-            .borrow_mut()
+-            .add(self.current_playback_position.get(), position);
++        let previous_position = self.current_playback_position.get();
++        let _ = self.played.borrow_mut().add(previous_position, position);
+         self.current_playback_position.set(position);
+         self.official_playback_position.set(position);
++        if pref!(js_mem_gc_shrink_after_playback)
++            && position > previous_position
++            && !self.paused.get()
++            && self.ready_state.get() >= ReadyState::HaveCurrentData
++            && let Some(video) = self.downcast::<HTMLVideoElement>()
++            && video.get_video_width().is_some_and(|width| width > 0)
++        {
++            note_video_playback_for_startup_gc();
++        }
+         // https://html.spec.whatwg.org/multipage/#playing-the-media-resource
+         // > When the current playback position of a media element changes (e.g. due to playback or seeking),
+         // > the user agent must run the time marches on steps.
+@@ -3334,8 +3491,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
          // Step 2. Set element's muted state to value.
          self.muted_state.set(Some(value));
  
@@ -6107,7 +6144,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              warn!("Could not set mute state: {error:?}");
          }
-@@ -3522,9 +3671,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3522,9 +3679,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
          // change the playback speed.
          self.playback_rate.set(*value);
  
@@ -6120,7 +6157,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              warn!("Could not set the playback rate: {error:?}");
          }
-@@ -3538,6 +3687,13 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3538,6 +3695,13 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-duration>
      fn Duration(&self) -> f64 {
@@ -6134,7 +6171,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          self.duration.get()
      }
  
-@@ -3573,8 +3729,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3573,8 +3737,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-ended>
      fn Ended(&self) -> bool {
@@ -6145,7 +6182,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
      }
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-fastseek>
-@@ -3687,8 +3843,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3687,8 +3851,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
  
          self.volume.set(*value);
  
@@ -6156,7 +6193,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              warn!("Could not set the volume: {error:?}");
          }
-@@ -3813,11 +3969,11 @@ pub(crate) enum MediaElementMicrotask {
+@@ -3813,11 +3977,11 @@ pub(crate) enum MediaElementMicrotask {
  impl MicrotaskRunnable for MediaElementMicrotask {
      fn handler(&self, cx: &mut JSContext) {
          let mut realm = match self {
@@ -6173,7 +6210,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
                  enter_auto_realm(cx, &**elem)
              },
          };
-@@ -4095,8 +4251,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4095,8 +4259,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
              current_fetch_context.set_origin_clean(cors_status == CorsStatus::Safe);
          }
  
@@ -6184,7 +6221,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              // For range requests we get the size of the media asset from the Content-Range
              // header. Otherwise, we get it from the Content-Length header.
-@@ -4109,8 +4265,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4109,8 +4273,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
              };
  
              // We only set the expected input size if it changes.
@@ -6195,7 +6232,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              {
                  self.expected_content_length = Some(content_length);
              }
-@@ -4129,8 +4285,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4129,8 +4293,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
              warn!("Could not set player seekable {:?}", e);
          }
  
@@ -6206,7 +6243,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
                  .player
                  .borrow()
                  .as_ref()
-@@ -4227,8 +4383,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4227,8 +4391,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
                  // start and stop positions without the total size of the stream is not
                  // possible. As fallback the media player perform seek with BYTES format
                  // and initiate seek request via "seek-data" callback with required offset.
@@ -6217,7 +6254,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
                          .player
                          .borrow()
                          .as_ref()
-@@ -4299,8 +4455,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4299,8 +4463,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
  
          // Whether the current fetch request was cancelled due to a network or decoding error, or
          // was aborted by the user.
@@ -6228,7 +6265,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
          {
              return false;
          }
-@@ -4396,9 +4552,66 @@ impl HTMLMediaElementEventHandler {
+@@ -4396,9 +4560,66 @@ impl HTMLMediaElementEventHandler {
          }
  
          match event {
@@ -7687,11 +7724,39 @@ index 0000000000000000000000000000000000000000..03030b8d38b0074b16c11ad8b93d9b1c
 +        self.dropped
 +    }
 +}
+diff --git a/components/script/dom/workers/dedicatedworkerglobalscope.rs b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+index 21e01027ecbb16530474b2056ec25a025e676fdc..c0007dbc80480bbed549ee125f6e057289cecc0b 100644
+--- a/components/script/dom/workers/dedicatedworkerglobalscope.rs
++++ b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+@@ -633,6 +633,7 @@ impl DedicatedWorkerGlobalScope {
+                                     Some(&worker),
+                                     cx,
+                                 );
++                                worker_global_scope.maybe_shrink_after_playback(cx);
+                             }
+                         },
+                         reporter_name,
 diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
-index a062abfa4bbdf439652c7ef8846717026cf59b80..6ce3d3a0f1beafd1850fd61dc337a6bd74a3d4de 100644
+index a062abfa4bbdf439652c7ef8846717026cf59b80..d059efc7634d33584435416254583e3e4bc21cf1 100644
 --- a/components/script/dom/workers/workerglobalscope.rs
 +++ b/components/script/dom/workers/workerglobalscope.rs
-@@ -1193,8 +1193,20 @@ impl WorkerGlobalScope {
+@@ -536,6 +536,15 @@ impl WorkerGlobalScope {
+         drop(runtime);
+     }
+ 
++    pub(crate) fn maybe_shrink_after_playback(&self, cx: &mut JSContext) {
++        if !self.is_closing()
++            && self.is_execution_ready()
++            && let Some(runtime) = self.runtime.borrow().as_ref()
++        {
++            runtime.maybe_shrink_after_playback(cx);
++        }
++    }
++
+     pub(crate) fn runtime_handle(&self) -> ParentRuntime {
+         self.runtime
+             .borrow()
+@@ -1193,8 +1202,26 @@ impl WorkerGlobalScope {
              CommonScriptMsg::Task(_, task, _, _) => task.run_box(cx),
              CommonScriptMsg::CollectReports(reports_chan) => {
                  perform_memory_report(|ops| {
@@ -7704,12 +7769,18 @@ index a062abfa4bbdf439652c7ef8846717026cf59b80..6ce3d3a0f1beafd1850fd61dc337a6bd
 +                    } else {
 +                        "other-worker"
 +                    };
++                    let startup_gc_elapsed = self
++                        .runtime
++                        .borrow()
++                        .as_ref()
++                        .and_then(Runtime::startup_gc_elapsed);
 +                    let reports = get_reports(
 +                        cx,
 +                        format!("url({})", self.get_url()),
 +                        runtime_kind,
 +                        ops,
 +                        HashSet::new(),
++                        startup_gc_elapsed,
 +                    );
                      reports_chan.send(ProcessReports::new(reports));
                  });
@@ -7845,23 +7916,50 @@ index d92346ab7c8a1bbb6833f483857872f67b3c2dd3..4cf5f068625aca6575ade64574d8ad25
  
      /// <https://xhr.spec.whatwg.org/#document-response>
 diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
-index be6202515a837f0e2d99a6d43ef68fc63181e78c..f58e0cd2338845de41f9b62beeac90f4ad16da0a 100644
+index be6202515a837f0e2d99a6d43ef68fc63181e78c..abd4a1d33b2eb461dc19f9e0a06ef73b9f5b9c7b 100644
 --- a/components/script/event_loop/script_thread.rs
 +++ b/components/script/event_loop/script_thread.rs
-@@ -2876,7 +2876,7 @@ impl ScriptThread {
+@@ -1054,6 +1054,9 @@ impl ScriptThread {
+     pub(crate) fn start(&self, cx: &mut JSContext) {
+         debug!("Starting script thread.");
+         while self.handle_messages(cx).is_continue() {
++            if !self.closing.load(Ordering::SeqCst) {
++                self.js_runtime.maybe_shrink_after_playback(cx);
++            }
+             // Go on...
+             debug!("Running script thread.");
+         }
+@@ -2876,7 +2879,14 @@ impl ScriptThread {
              }
  
              let prefix = format!("url({urls})");
 -            reports.extend(get_reports(cx, prefix, ops, computed_objects));
-+            reports.extend(get_reports(cx, prefix, "window", ops, computed_objects));
++            reports.extend(get_reports(
++                cx,
++                prefix,
++                "window",
++                ops,
++                computed_objects,
++                self.js_runtime.startup_gc_elapsed(),
++            ));
          });
  
          reports_chan.send(ProcessReports::new(reports));
 diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
-index df0f992f4e599b915b1371467c0a3ff9586497bc..b2791e09ca8dc0489dad857f62e02717906b6a14 100644
+index df0f992f4e599b915b1371467c0a3ff9586497bc..2e6ed6843d1a1f5f16e0a836c642a8ef42e3364b 100644
 --- a/components/script/runtime/script_runtime.rs
 +++ b/components/script/runtime/script_runtime.rs
-@@ -41,11 +41,12 @@ use js::realm::CurrentRealm;
+@@ -16,7 +16,8 @@ use std::ops::{Deref, DerefMut};
+ use std::os::raw::c_void;
+ use std::ptr::NonNull;
+ use std::rc::{Rc, Weak};
+-use std::time::Instant;
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
+ use std::{os, ptr};
+ 
+ use background_hang_monitor_api::ScriptHangAnnotation;
+@@ -41,10 +42,11 @@ use js::realm::CurrentRealm;
  pub(crate) use js::rust::ThreadSafeJSContext;
  use js::rust::wrappers2::{
      CollectServoSizes, ContextOptionsRef, DispatchableRun, InitConsumeStreamCallback,
@@ -7869,17 +7967,103 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..b2791e09ca8dc0489dad857f62e02717
 -    JS_InitReadPrincipalsCallback, JS_NewStringCopyUTF8N, JS_SetGCCallback, JS_SetGCParameter,
 -    JS_SetGlobalJitCompilerOption, JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks,
 -    SetDOMCallbacks, SetGCSliceCallback, SetPreserveWrapperCallbacks,
--    SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch,
-+    JS_AddExtraGCRootsTracer, JS_GetGCParameter, JS_GetPromiseResult,
++    IsIncrementalGCInProgress, JS_AddExtraGCRootsTracer, JS_GetGCParameter, JS_GetPromiseResult,
 +    JS_InitDestroyPrincipalsCallback, JS_InitReadPrincipalsCallback, JS_NewStringCopyUTF8N,
 +    JS_SetGCCallback, JS_SetGCParameter, JS_SetGlobalJitCompilerOption,
-+    JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks, SetDOMCallbacks,
-+    SetGCSliceCallback, SetPreserveWrapperCallbacks, SetPromiseRejectionTrackerCallback,
-+    SetUpEventLoopDispatch,
++    JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks, NonIncrementalGC,
++    PrepareForFullGC, SetDOMCallbacks, SetGCSliceCallback, SetPreserveWrapperCallbacks,
+     SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch,
  };
  use js::rust::{
-     Handle, HandleObject as RustHandleObject, HandleValue, IntoHandle, ParentRuntime,
-@@ -850,6 +851,14 @@ impl Runtime {
+@@ -545,6 +547,25 @@ struct RuntimeCallbackData {
+     script_thread: Option<Weak<ScriptThread>>,
+ }
+ 
++// The focused player has one playback session per process. Share its startup
++// time and serialize diagnostic collections across the runtime owner threads.
++static FIRST_VIDEO_PLAYBACK: OnceLock<Instant> = OnceLock::new();
++static LAST_STARTUP_GC: Mutex<Option<Instant>> = Mutex::new(None);
++
++const STARTUP_GC_WARMUP: Duration = Duration::from_secs(5);
++const STARTUP_GC_WINDOW: Duration = Duration::from_secs(30);
++const STARTUP_GC_MIN_RUNTIME_AGE: Duration = Duration::from_secs(2);
++const STARTUP_GC_SPACING: Duration = Duration::from_millis(500);
++
++pub(crate) fn note_video_playback_for_startup_gc() {
++    FIRST_VIDEO_PLAYBACK.get_or_init(Instant::now);
++}
++
++struct StartupGc {
++    eligible_at: Instant,
++    elapsed: Cell<Option<Duration>>,
++}
++
+ #[derive(JSTraceable, MallocSizeOf)]
+ pub(crate) struct Runtime {
+     #[ignore_malloc_size_of = "Type from mozjs"]
+@@ -552,9 +573,61 @@ pub(crate) struct Runtime {
+     job_queue: JobQueue,
+     /// The data that is set on the SpiderMonkey runtime callbacks as a pointer.
+     runtime_callback_data: Box<RuntimeCallbackData>,
++    #[no_trace]
++    #[ignore_malloc_size_of = "Inline timing data"]
++    startup_gc: Option<StartupGc>,
+ }
+ 
+ impl Runtime {
++    /// Run once at a normal event-loop checkpoint after video playback begins.
++    #[expect(unsafe_code)]
++    pub(crate) fn maybe_shrink_after_playback(&self, cx: &mut JSContext) {
++        let Some(startup_gc) = &self.startup_gc else {
++            return;
++        };
++        if startup_gc.elapsed.get().is_some() {
++            return;
++        }
++        let Some(playback_started) = FIRST_VIDEO_PLAYBACK.get() else {
++            return;
++        };
++
++        let now = Instant::now();
++        let playback_age = now.duration_since(*playback_started);
++        if now < startup_gc.eligible_at
++            || !(STARTUP_GC_WARMUP..STARTUP_GC_WINDOW).contains(&playback_age)
++        {
++            return;
++        }
++
++        // The other runtime threads keep servicing media and script tasks while
++        // one runtime collects. They never wait for this mutex.
++        let Ok(mut last_collection) = LAST_STARTUP_GC.try_lock() else {
++            return;
++        };
++        if last_collection.is_some_and(|last| now.duration_since(last) < STARTUP_GC_SPACING) {
++            return;
++        }
++
++        // SAFETY: The event-loop call sites own this live context and are
++        // outside JS execution. Leave an active incremental collection alone.
++        unsafe {
++            if IsIncrementalGCInProgress(cx) {
++                return;
++            }
++            let start = Instant::now();
++            PrepareForFullGC(cx);
++            NonIncrementalGC(cx, GCOptions::Shrink, GCReason::API);
++            let finished = Instant::now();
++            startup_gc.elapsed.set(Some(finished.duration_since(start)));
++            *last_collection = Some(finished);
++        }
++    }
++
++    pub(crate) fn startup_gc_elapsed(&self) -> Option<Duration> {
++        self.startup_gc.as_ref()?.elapsed.get()
++    }
++
+     /// Create a new runtime, optionally with the given [`SendableTaskSource`] for networking.
+     ///
+     /// # Safety
+@@ -850,6 +923,14 @@ impl Runtime {
              if let Some(val) = in_range(pref!(js_mem_gc_malloc_threshold_base_mb), 0, 10_000) {
                  JS_SetGCParameter(cx, JSGCParamKey::JSGC_MALLOC_THRESHOLD_BASE, val as u32);
              }
@@ -7894,13 +8078,25 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..b2791e09ca8dc0489dad857f62e02717
              if let Some(val) = in_range(pref!(js_mem_gc_urgent_threshold_mb), 0, 10_000) {
                  JS_SetGCParameter(cx, JSGCParamKey::JSGC_URGENT_THRESHOLD_MB, val as u32);
              }
-@@ -1119,9 +1128,19 @@ pub(crate) fn compute_size(
+@@ -858,6 +939,10 @@ impl Runtime {
+             rt: runtime,
+             job_queue,
+             runtime_callback_data: unsafe { Box::from_raw(runtime_callback_data) },
++            startup_gc: pref!(js_mem_gc_shrink_after_playback).then(|| StartupGc {
++                eligible_at: Instant::now() + STARTUP_GC_MIN_RUNTIME_AGE,
++                elapsed: Cell::new(None),
++            }),
+         }
+     }
+ 
+@@ -1119,9 +1204,20 @@ pub(crate) fn compute_size(
  pub(crate) fn get_reports(
      cx: &mut JSContext,
      path_seg: String,
 +    runtime_kind: &'static str,
      ops: &mut MallocSizeOfOps,
      already_computed_objects: HashSet<*const JSObject>,
++    startup_gc_elapsed: Option<Duration>,
  ) -> Vec<Report> {
 +    // Capture runtime counters before the heap walk, which may finish an ongoing GC.
 +    let (nursery_capacity, major_gc_count, minor_gc_count) = unsafe {
@@ -7914,7 +8110,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..b2791e09ca8dc0489dad857f62e02717
      MALLOC_SIZE_OF_OPS.with(|ops_tls| ops_tls.set(ops));
      ALREADY_COMPUTED_OBJECTS.with(|objects| {
          *objects.borrow_mut() = already_computed_objects;
-@@ -1176,6 +1195,19 @@ pub(crate) fn get_reports(
+@@ -1176,6 +1272,24 @@ pub(crate) fn get_reports(
          sizes.0.clear();
      });
  
@@ -7925,7 +8121,12 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..b2791e09ca8dc0489dad857f62e02717
 +            "runtime",
 +            runtime_kind,
 +            major_gc_count.to_string(),
-+            minor_gc_count.to_string()
++            minor_gc_count.to_string(),
++            u8::from(startup_gc_elapsed.is_some()).to_string(),
++            startup_gc_elapsed
++                .unwrap_or_default()
++                .as_micros()
++                .to_string()
 +        ],
 +        ReportKind::NonExplicitSize,
 +        nursery_capacity,
