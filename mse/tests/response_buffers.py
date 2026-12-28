@@ -9,6 +9,7 @@ import argparse
 from base64 import b64encode
 from collections import Counter
 from contextlib import contextmanager
+from gzip import compress
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler
 import json
@@ -16,6 +17,7 @@ import math
 import os
 from pathlib import Path
 from queue import Empty, Full, Queue
+from random import Random
 import re
 from secrets import token_urlsafe
 from tempfile import TemporaryDirectory, TemporaryFile
@@ -31,6 +33,7 @@ from telemetry import _LoopbackServer
 
 CHUNK = 64 * 1024
 STREAM_SIZE = 6 * CHUNK + 23
+COMPRESSED_SCRIPT = "compressed-script.js"
 PAYLOADS = {
     "stream": (STREAM_SIZE, 11, "no-store"),
     "cache": (8 * CHUNK, 37, "public, max-age=60"),
@@ -57,13 +60,50 @@ XHR_ROUTES = {
 EXPECTED_REQUESTS = dict.fromkeys((*XHR_ROUTES.values(), *PAYLOADS), 1)
 EXPECTED_REQUESTS["integrity"] = 2
 EXPECTED_REQUESTS["growing"] = 2
+EXPECTED_REQUESTS[COMPRESSED_SCRIPT] = 2
 LAST_STAGE = "fetch-integrity-rejection"
 STAGES = {
     "xhr-first", "xhr-second", "xhr-head", "fetch-stream", "fetch-cache-fill",
     "fetch-growth", "fetch-oversize", "fetch-cache-replay", "fetch-media",
-    "fetch-media-range", "fetch-media-integrity", "fetch-integrity", LAST_STAGE,
+    "fetch-media-range", "fetch-media-integrity", "fetch-integrity", "compressed-script",
+    LAST_STAGE,
 }
 PROBE_ERRORS = {"invalid_sample", "evaluation_failed", "evaluation_timeout", "document_timeout"}
+
+
+def compressed_script_fixture():
+    # Keep the wire length high enough to trigger the old 5x estimate, and
+    # place executable code after the compact hint so truncation cannot pass.
+    noise = b64encode(Random(7203).randbytes(144 * 1024))
+    source = (
+        b"/*\n" + noise + b"\n" + b"x" * (8 * CHUNK)
+        + b"\n*/\nglobalThis.responseBufferCompressedScript = true;\n"
+    )
+    encoded = compress(source, mtime=0)
+    if len(encoded) <= 105 * 1024 or len(source) <= 8 * CHUNK:
+        raise ValueError("Compressed script does not exceed both capacity thresholds")
+    integrity = "sha256-" + b64encode(sha256(source).digest()).decode("ascii")
+    return encoded, integrity
+
+
+COMPRESSED_SCRIPT_CHECK = """\
+  stage = 'compressed-script';
+  const scriptFixture = fixtures['compressed-script.js'];
+  function loadScript(integrity) {
+    return new Promise(resolve => {
+      const script = document.createElement('script');
+      script.integrity = integrity;
+      script.src = 'compressed-script.js';
+      script.onload = () => resolve(true);
+      script.onerror = () => resolve(false);
+      document.head.append(script);
+    });
+  }
+  check(!(await loadScript(scriptFixture.invalidIntegrity)), 'Invalid script integrity accepted');
+  check(globalThis.responseBufferCompressedScript !== true, 'Rejected compressed script ran');
+  check(await loadScript(scriptFixture.integrity), 'Compressed script failed to load');
+  check(globalThis.responseBufferCompressedScript === true, 'Missing compressed script tail');
+"""
 
 
 @contextmanager
@@ -87,7 +127,15 @@ def serve_fixture(events, hits):
     invalid_digest = b64encode(sha256(bodies["cache"]).digest()).decode("ascii")
     manifest["integrity"]["integrity"] = f"sha256-{digest}"
     manifest["integrity"]["invalidIntegrity"] = f"sha256-{invalid_digest}"
+    compressed_script, script_integrity = compressed_script_fixture()
+    manifest[COMPRESSED_SCRIPT] = {
+        "integrity": script_integrity, "invalidIntegrity": f"sha256-{invalid_digest}",
+    }
     page = Path(__file__).with_name("xhr-buffer.html").read_text(encoding="utf-8")
+    script_check_anchor = "  stage = 'fetch-stream';"
+    if page.count(script_check_anchor) != 1:
+        raise ValueError("Compressed script check insertion point changed")
+    page = page.replace(script_check_anchor, COMPRESSED_SCRIPT_CHECK + script_check_anchor)
     page = page.replace(
         "<!-- response-buffer-config -->",
         '<script type="application/json" id="response-buffer-config">'
@@ -115,8 +163,12 @@ def serve_fixture(events, hits):
                 self.accept_result(query)
                 return
             chunked = False
+            content_encoding = None
             status = 200
-            if asset == "growing" and self.command == "GET" and not query:
+            if asset == COMPRESSED_SCRIPT and self.command == "GET" and not query:
+                name, body, cache = asset, compressed_script, "no-store"
+                content_type, content_encoding = "text/javascript; charset=utf-8", "gzip"
+            elif asset == "growing" and self.command == "GET" and not query:
                 name = "growing"
                 # A reload replaces a previously fresh cacheable representation.
                 key = "oversize" if hits[name] else "cache"
@@ -142,6 +194,8 @@ def serve_fixture(events, hits):
             hits[name] += 1
             self.send_response(status)
             self.send_header("Content-Type", content_type)
+            if content_encoding:
+                self.send_header("Content-Encoding", content_encoding)
             if status == 206:
                 self.send_header("Content-Range", MEDIA_CONTENT_RANGE)
             if chunked:

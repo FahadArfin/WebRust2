@@ -15,6 +15,21 @@ Use the [Windows installation instructions](package/INSTALL.md). Run these comma
 
 YouTube receives the [desktop app identity](https://developers.google.com/youtube/terms/required-minimum-functionality) only on the official initial embed request. Twitch receives its [player iframe](https://dev.twitch.tv/docs/embed/video-and-clips/) inside an ephemeral loopback document. A bounded local listener serves this one document on 127.0.0.1 and closes with the host. Only validated YouTube video and Twitch channel or recording URLs enter lightweight mode. Without that switch, the standalone host opens the public page directly.
 
+### Media memory and rendering in 0.1.11
+
+In compact mode, the initial buffer estimate for a compressed response is capped at 512 KiB, or the configured smaller limit. A response can still grow as its decoded bytes arrive. HTTP headers, integrity checks and the maximum accepted payload are unchanged.
+
+The optional diagnostic stream separates four cumulative process counters in `nativeFrames`. The first three cover native video textures and the last covers all host paints.
+
+| Field | What it counts |
+| --- | --- |
+| `published` | Frame generations submitted to native image slots |
+| `acquired` | Generations successfully acquired by WebRender for the first time |
+| `repeated` | Further acquisitions of a generation already seen |
+| `hostPaints` | Completed window paints, including interface updates and redraws |
+
+A decoder can run ahead of the compositor. A redraw can reuse a video frame. Differences across a short interval can include work queued at either boundary. Neither these counters nor the media sink's dropped-frame count establishes the physical display rate.
+
 ### Media memory and diagnostics in 0.1.10
 
 A full HTTP response now retires matching cached partial responses. The network reader waits when all media queue credits are in use. Progressive video can send data directly to a ready decoder and release drained queue storage. Dedicated workers release their startup message buffers after dispatch or shutdown.

@@ -538,7 +538,7 @@ impl Page {
                     self.view.paint();
                     #[cfg(feature = "mse")]
                     if let Some(probe) = probe {
-                        probe.fixture_pixels(&self.view, &self.context);
+                        probe.painted(&self.view, &self.context);
                     }
                     self.delegate.window.pre_present_notify();
                     self.context.present();

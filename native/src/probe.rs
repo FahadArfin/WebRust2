@@ -85,6 +85,7 @@ pub struct Probe {
     request_memory: bool,
     memory: Option<MemoryReport>,
     fixture: Option<(url::Url, Instant)>,
+    host_paints: u64,
 }
 
 fn script(muted: bool, expected: &str, child: bool) -> String {
@@ -182,13 +183,21 @@ impl Probe {
             request_memory,
             memory: None,
             fixture: fixture.map(|url| (url, start)),
+            host_paints: 0,
         })
+    }
+
+    // Count every completed host paint, including redraws of paused video
+    // and UI changes. These counts do not establish physical presentation.
+    pub fn painted(&mut self, view: &WebView, context: &servo::WindowRenderingContext) {
+        self.host_paints = self.host_paints.saturating_add(1);
+        self.fixture_pixels(view, context);
     }
 
     // Explicit loopback fixture only. Sample nine colors from the actual
     // backbuffer just before the swap. No images are saved, and provider
     // windows never enable this path, including the localhost Twitch wrapper.
-    pub fn fixture_pixels(&mut self, view: &WebView, context: &servo::WindowRenderingContext) {
+    fn fixture_pixels(&mut self, view: &WebView, context: &servo::WindowRenderingContext) {
         use servo::RenderingContext;
         let Some((expected, next)) = &mut self.fixture else {
             return;
@@ -268,6 +277,13 @@ impl Probe {
                         "peakRetainedBytes": append.peak_retained_bytes,
                         "limitBytes": append.limit_bytes,
                         "rejectedAppends": append.rejected_appends,
+                    });
+                    let [published, acquired, repeated] = servo::native_video_frame_counts();
+                    line["nativeFrames"] = json!({
+                        "published": published,
+                        "acquired": acquired,
+                        "repeated": repeated,
+                        "hostPaints": self.host_paints,
                     });
                     line["nativeBuffers"] = json!({
                         "d3d11Avc": avc, "d3d11Vp9": vp9, "d3d11Av1": av1,

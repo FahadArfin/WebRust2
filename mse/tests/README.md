@@ -57,6 +57,8 @@ python mse/tests/response_buffers.py --exe $exe --stream-uncached 1
 
 The counter measures traffic that avoided a redundant response body. The fixture does not estimate resident RAM savings.
 
+A gzip-compressed classic script exercises the native loader with a wire length above 105 KiB and a decoded length above 512 KiB. The wire length would produce a hint above 512 KiB under the five-times estimate. The harness checks that a wrong integrity digest prevents execution and that the exact decoded script executes through its final statement beyond the compact hint.
+
 ## GPU presentation and timing
 
 These short Windows checks run on a private desktop. Point `$exe` to the installed or staged MSE executable. FFmpeg needs libx264 and libaom-av1. The presentation tests read a small set of backbuffer pixels from a synthetic loopback document, check their layout and motion and require increasing decoder and interop counters. They report a failure or missing evidence if the driver lacks the requested hardware path.

@@ -6099,21 +6099,27 @@ index 790c6192674e0ff1e991a12ddcafc9f513f0640e..ea72b7374869fbef82192f7d7522dcb7
              },
              StreamType::Seekable => (),
 diff --git a/components/media/media-thread/lib.rs b/components/media/media-thread/lib.rs
-index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..b45fe3fb4ead273465cc041a6491eb215ed9b772 100644
+index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..9129c17adc98b44422640316a6376464bfee1ab8 100644
 --- a/components/media/media-thread/lib.rs
 +++ b/components/media/media-thread/lib.rs
-@@ -6,6 +6,10 @@
+@@ -6,6 +6,16 @@
  #![allow(clippy::type_complexity)]
  
  mod media_thread;
 +#[cfg(windows)]
 +mod native_video;
 +#[cfg(windows)]
-+pub use native_video::NativeVideoImage;
++pub use native_video::{NativeVideoImage, native_video_frame_counts};
++
++/// Return zero counts on platforms without the Windows native video path.
++#[cfg(not(windows))]
++pub fn native_video_frame_counts() -> [u64; 3] {
++    [0; 3]
++}
  
  use std::sync::Mutex;
  
-@@ -144,6 +148,11 @@ impl WindowGLContext {
+@@ -144,6 +154,11 @@
      }
  
      pub fn initialize_image_handler(external_image_handlers: &mut WebRenderExternalImageHandlers) {
@@ -6127,10 +6133,10 @@ index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..b45fe3fb4ead273465cc041a6491eb21
          }
 diff --git a/components/media/media-thread/native_video.rs b/components/media/media-thread/native_video.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa68d34c39a
+index 0000000000000000000000000000000000000000..4c5925678503b0b3c06b6a5de54f499a608d91b2
 --- /dev/null
 +++ b/components/media/media-thread/native_video.rs
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,479 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -6139,7 +6145,8 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +//! There are no synchronous calls from WebRender back into the script thread.
 +
 +use std::collections::HashMap;
-+use std::sync::{Arc, Mutex, Weak};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Arc, Mutex, OnceLock, Weak};
 +
 +use euclid::default::Size2D;
 +use paint_api::{
@@ -6152,10 +6159,36 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +// This path is confined to the single-process, single-window media host.
 +// A weak reference cannot keep a closed WebRender instance alive.
 +static ACTIVE: Mutex<Weak<Registry>> = Mutex::new(Weak::new());
++static COUNTS: OnceLock<Arc<FrameCounts>> = OnceLock::new();
++
++#[derive(Default)]
++struct FrameCounts {
++    published: AtomicU64,
++    first: AtomicU64,
++    repeated: AtomicU64,
++}
++
++impl FrameCounts {
++    fn increment(counter: &AtomicU64) {
++        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
++            value.checked_add(1)
++        });
++    }
++
++    fn snapshot(&self) -> [u64; 3] {
++        [&self.published, &self.first, &self.repeated].map(|counter| counter.load(Ordering::Relaxed))
++    }
++}
++
++/// Return process-wide native video publications, first acquisitions and repeated acquisitions.
++pub fn native_video_frame_counts() -> [u64; 3] {
++    COUNTS.get().map_or([0; 3], |counts| counts.snapshot())
++}
 +
 +struct Registry {
 +    ids: WebRenderExternalImageIdManager,
 +    frames: Mutex<HashMap<u64, Weak<Slot>>>,
++    counts: Arc<FrameCounts>,
 +}
 +
 +struct Slot {
@@ -6167,7 +6200,8 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +#[derive(Clone)]
 +struct FrameSnapshot {
 +    frame: VideoFrame,
-+    generation: u64,
++    generation: u128,
++    acquired: bool,
 +}
 +
 +impl Drop for Slot {
@@ -6183,6 +6217,10 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +    pub fn new(frame: &VideoFrame) -> Option<Self> {
 +        frame.native_surface()?;
 +        let registry = ACTIVE.lock().unwrap().upgrade()?;
++        Some(Self::register(frame, registry))
++    }
++
++    fn register(frame: &VideoFrame, registry: Arc<Registry>) -> Self {
 +        let id = registry
 +            .ids
 +            .clone()
@@ -6193,21 +6231,25 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +            frame: Mutex::new(FrameSnapshot {
 +                frame: frame.clone(),
 +                generation: 0,
++                acquired: false,
 +            }),
 +        });
++        FrameCounts::increment(&slot.registry.counts.published);
 +        slot.registry
 +            .frames
 +            .lock()
 +            .unwrap()
 +            .insert(id.0, Arc::downgrade(&slot));
-+        Some(Self(slot))
++        Self(slot)
 +    }
 +
 +    pub fn replace(&self, frame: &VideoFrame) {
 +        // Release the previous GStreamer sample after dropping the slot lock.
 +        let old = {
 +            let mut current = self.0.frame.lock().unwrap();
-+            current.generation += 1;
++            current.generation = current.generation.wrapping_add(1);
++            current.acquired = false;
++            FrameCounts::increment(&self.0.registry.counts.published);
 +            std::mem::replace(&mut current.frame, frame.clone())
 +        };
 +        drop(old);
@@ -6224,7 +6266,7 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +    // navigates or swaps dimensions while WebRender is drawing.
 +    slot: Arc<Slot>,
 +    size: Size2D<i32>,
-+    generation: u64,
++    generation: u128,
 +    depth: u32,
 +}
 +
@@ -6232,7 +6274,7 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +    id: u64,
 +    slot: Weak<Slot>,
 +    size: Size2D<i32>,
-+    generation: u64,
++    generation: u128,
 +    native: Box<dyn std::any::Any>,
 +}
 +
@@ -6288,7 +6330,11 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +            return Some((locked.texture.name(), locked.size));
 +        }
 +        let slot = self.registry.frames.lock().unwrap().get(&id)?.upgrade()?;
-+        let FrameSnapshot { frame, generation } = slot.frame.lock().unwrap().clone();
++        let FrameSnapshot {
++            frame,
++            generation,
++            acquired,
++        } = slot.frame.lock().unwrap().clone();
 +        let size = Size2D::new(frame.get_width(), frame.get_height());
 +        // The external image ID stays stable as new frames arrive. Capture its
 +        // generation with the sample and preserve it through the matching unlock.
@@ -6297,6 +6343,17 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +            .take_idle(id, size)
 +            .map(|item| (item.native, item.id == id && item.generation == generation));
 +        let texture = surface.lock(reuse)?;
++        if acquired {
++            FrameCounts::increment(&self.registry.counts.repeated);
++        } else {
++            let mut current = slot.frame.lock().unwrap();
++            // The producer can replace the frame while the GPU lock is in
++            // progress. Count the captured generation without marking its successor.
++            if current.generation == generation {
++                current.acquired = true;
++            }
++            FrameCounts::increment(&self.registry.counts.first);
++        }
 +        let name = texture.name();
 +        self.locked.insert(
 +            id,
@@ -6352,6 +6409,7 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +    let registry = Arc::new(Registry {
 +        ids: handlers.id_manager(),
 +        frames: Mutex::new(HashMap::new()),
++        counts: COUNTS.get_or_init(Arc::default).clone(),
 +    });
 +    *ACTIVE.lock().unwrap() = Arc::downgrade(&registry);
 +    let handler = Box::new(Handler {
@@ -6365,6 +6423,7 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +#[cfg(test)]
 +mod tests {
 +    use std::any::Any;
++    use std::sync::atomic::AtomicBool;
 +
 +    use servo_media::player::video::NativeVideoSurface;
 +
@@ -6387,10 +6446,14 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +    struct TestSurface {
 +        color: u32,
 +        reuse: Arc<Mutex<Reuse>>,
++        fail_next: Arc<AtomicBool>,
 +    }
 +
 +    impl NativeVideoSurface for TestSurface {
 +        fn lock(&self, idle: Option<(Box<dyn Any>, bool)>) -> Option<Box<dyn NativeVideoLock>> {
++            if self.fail_next.swap(false, Ordering::Relaxed) {
++                return None;
++            }
 +            let reuse = idle.map(|(native, same_frame)| {
 +                let texture = native.downcast::<TestTexture>().ok().unwrap();
 +                if same_frame {
@@ -6410,6 +6473,7 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +    struct Fixture {
 +        handler: Handler,
 +        reuse: Arc<Mutex<Reuse>>,
++        fail_next: Arc<AtomicBool>,
 +    }
 +
 +    impl Fixture {
@@ -6419,11 +6483,13 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +                    registry: Arc::new(Registry {
 +                        ids: WebRenderExternalImageIdManager::default(),
 +                        frames: Mutex::new(HashMap::new()),
++                        counts: Arc::default(),
 +                    }),
 +                    locked: HashMap::new(),
 +                    idle: Vec::new(),
 +                },
 +                reuse: Arc::default(),
++                fail_next: Arc::default(),
 +            }
 +        }
 +
@@ -6434,30 +6500,17 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +                Arc::new(TestSurface {
 +                    color,
 +                    reuse: self.reuse.clone(),
++                    fail_next: self.fail_next.clone(),
 +                }),
 +            )
 +        }
 +
 +        fn image(&self, size: Size2D<i32>, color: u32) -> NativeVideoImage {
-+            let registry = self.handler.registry.clone();
-+            let id = registry
-+                .ids
-+                .clone()
-+                .next_id(WebRenderImageHandlerType::Media);
-+            let slot = Arc::new(Slot {
-+                id,
-+                registry,
-+                frame: Mutex::new(FrameSnapshot {
-+                    frame: self.frame(size, color),
-+                    generation: 0,
-+                }),
-+            });
-+            slot.registry
-+                .frames
-+                .lock()
-+                .unwrap()
-+                .insert(id.0, Arc::downgrade(&slot));
-+            NativeVideoImage(slot)
++            NativeVideoImage::register(&self.frame(size, color), self.handler.registry.clone())
++        }
++
++        fn counts(&self) -> [u64; 3] {
++            self.handler.registry.counts.snapshot()
 +        }
 +
 +        fn draw(&mut self, image: &NativeVideoImage, size: Size2D<i32>, color: u32, reuse: Reuse) {
@@ -6502,6 +6555,45 @@ index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa6
 +        fixture.draw(&newcomer, size, 7, Some((2, false)));
 +        fixture.draw(&resized, larger, 4, Some((4, true)));
 +        fixture.draw(&replacement, size, 5, Some((5, true)));
++    }
++
++    #[test]
++    fn counts_distinguish_generations_from_redraws_and_nested_locks() {
++        let mut fixture = Fixture::new();
++        let size = Size2D::new(160, 90);
++        let first = fixture.image(size, 1);
++        let old_id = first.id().0;
++        assert_eq!(fixture.counts(), [1, 0, 0]);
++
++        fixture.fail_next.store(true, Ordering::Relaxed);
++        assert_eq!(fixture.handler.acquire(old_id), None);
++        assert_eq!(fixture.counts(), [1, 0, 0]);
++        assert_eq!(fixture.handler.acquire(old_id), Some((1, size)));
++        assert_eq!(fixture.handler.acquire(old_id), Some((1, size)));
++        assert_eq!(fixture.counts(), [1, 1, 0]);
++        fixture.handler.unlock(old_id);
++        fixture.handler.unlock(old_id);
++        fixture.draw(&first, size, 1, Some((1, true)));
++        assert_eq!(fixture.counts(), [1, 1, 1]);
++
++        first.replace(&fixture.frame(size, 2));
++        first.replace(&fixture.frame(size, 3));
++        fixture.draw(&first, size, 3, Some((1, false)));
++        assert_eq!(fixture.counts(), [3, 2, 1]);
++        drop(first);
++        assert_eq!(fixture.handler.acquire(old_id), None);
++
++        let next = fixture.image(size, 4);
++        fixture.draw(&next, size, 4, Some((3, false)));
++        assert_eq!(fixture.counts(), [4, 3, 1]);
++    }
++
++    #[test]
++    fn counters_saturate_instead_of_wrapping() {
++        let counter = AtomicU64::new(u64::MAX - 1);
++        FrameCounts::increment(&counter);
++        FrameCounts::increment(&counter);
++        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
 +    }
 +
 +    #[test]
@@ -7459,7 +7551,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..064fe788b3018e6b83f5a6bc7f947856
 +    }
  }
 diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
-index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9f9aaf91e 100644
+index cd37583373b575aae5ad2566cdc9c6743a427388..ebdfb6cfb6f13cf41de82a6ecae22696d656b128 100644
 --- a/components/net/http_loader.rs
 +++ b/components/net/http_loader.rs
 @@ -5,7 +5,7 @@
@@ -7471,7 +7563,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
  use std::time::{Duration, SystemTime};
  
  use async_recursion::async_recursion;
-@@ -68,6 +68,7 @@
+@@ -68,6 +68,7 @@ use servo_base::generic_channel::GenericSharedMemory;
  use servo_base::id::HistoryStateId;
  use servo_config::pref;
  use servo_url::{ImmutableOrigin, ServoUrl};
@@ -7479,7 +7571,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
  use tokio::sync::mpsc::{
      Receiver as TokioReceiver, Sender as TokioSender, UnboundedReceiver, UnboundedSender, channel,
      unbounded_channel,
-@@ -1278,6 +1279,13 @@
+@@ -1278,6 +1279,13 @@ pub async fn http_redirect_fetch(
      // Step 8: Increase request’s redirect count by 1.
      request.redirect_count += 1;
  
@@ -7493,7 +7585,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
      // Step 9. If request’s mode is "cors", locationURL includes credentials,
      // and request’s origin is not same origin with locationURL’s origin, then return a network error.
      let has_credentials = has_credentials(&location_url);
-@@ -1692,7 +1700,13 @@
+@@ -1692,7 +1700,13 @@ async fn http_network_or_cache_fetch(
  
                  // Per https://httpwg.org/specs/rfc9111.html#response.cacheability we must not cache responses
                  // if the No-Store directive is present
@@ -7508,7 +7600,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
                      // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
                      //             "Storing Responses in Caches" chapter of HTTP Caching.
                      cache_guard.insert(http_request, forward_response);
-@@ -1886,10 +1900,10 @@
+@@ -1886,10 +1900,10 @@ async fn block_for_cache_ready<'a>(
      let guard_result = context.state.http_cache.get_or_guard(entry_key).await;
  
      match guard_result {
@@ -7521,7 +7613,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
              // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
              // HTTP cache partition, given httpRequest.
              // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
-@@ -2015,7 +2029,10 @@
+@@ -2015,7 +2029,10 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut
  
          loop {
              match ch.1.recv().await {
@@ -7533,7 +7625,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
                  Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
                  Some(Data::Cancelled) => {
                      // The response was cancelled while the fetch was ongoing.
-@@ -2181,6 +2198,234 @@
+@@ -2181,6 +2198,302 @@ impl Drop for ResponseEndTimer {
      }
  }
  
@@ -7627,6 +7719,28 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
 +                .is_some_and(|cc| cc.no_store()))
 +}
 +
++const COMPACT_ENCODED_PREALLOCATION_LIMIT: usize = 512 * 1024;
++
++fn response_preallocation_hint(
++    content_length: Option<usize>,
++    encoded: bool,
++    compact: bool,
++    max_length: usize,
++) -> usize {
++    let estimate = match content_length {
++        // The wire length is only a guess at the decoded size.
++        Some(length) if encoded => length.saturating_mul(5),
++        Some(length) => length,
++        None => 4096,
++    };
++    let limit = if encoded && compact {
++        max_length.min(COMPACT_ENCODED_PREALLOCATION_LIMIT)
++    } else {
++        max_length
++    };
++    estimate.min(limit)
++}
++
 +#[derive(Clone, Copy)]
 +enum ResponseReplay {
 +    Full,
@@ -7695,8 +7809,54 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
 +    use super::{
 +        CONTENT_ENCODING, ContentLength, HeaderMap, HeaderMapExt, HeaderValue,
 +        MEDIA_PAYLOAD_BLOCK, MEDIA_PAYLOAD_CREDITS, ResponseReplay, TRANSFER_ENCODING,
-+        media_payload_credits,
++        media_payload_credits, response_preallocation_hint,
 +    };
++
++    #[test]
++    fn compact_encoded_hint_limits_initial_capacity_without_limiting_the_body() {
++        let wire_length = 1024 * 1024;
++        let default_limit = 5 * 1024 * 1024;
++        let hint = response_preallocation_hint(Some(wire_length), true, true, default_limit);
++        assert_eq!(hint, 512 * 1024);
++
++        let mut replay = ResponseReplay::Full;
++        let mut body = Vec::with_capacity(replay.capacity(hint));
++        replay.append(&mut body, &vec![0x61; hint]);
++        replay.append(&mut body, b"decoded tail");
++        assert_eq!(body.len(), hint + b"decoded tail".len());
++        assert!(body[..hint].iter().all(|&byte| byte == 0x61));
++        assert_eq!(&body[hint..], b"decoded tail");
++    }
++
++    #[test]
++    fn response_preallocation_respects_the_configured_ceiling_and_ordinary_hints() {
++        let default_limit = 5 * 1024 * 1024;
++        let wire_length = 1024 * 1024;
++        assert_eq!(
++            response_preallocation_hint(Some(wire_length / 2), true, false, default_limit),
++            5 * wire_length / 2
++        );
++        assert_eq!(
++            response_preallocation_hint(Some(usize::MAX), true, false, default_limit),
++            default_limit
++        );
++        assert_eq!(
++            response_preallocation_hint(Some(wire_length), false, true, default_limit),
++            wire_length
++        );
++        assert_eq!(
++            response_preallocation_hint(Some(wire_length), true, true, 256 * 1024),
++            256 * 1024
++        );
++        assert_eq!(
++            response_preallocation_hint(Some(16 * 1024), true, true, default_limit),
++            80 * 1024
++        );
++        assert_eq!(
++            response_preallocation_hint(None, true, true, default_limit),
++            4096
++        );
++    }
 +
 +    #[test]
 +    fn media_payload_credits_account_for_small_and_oversized_chunks() {
@@ -7768,7 +7928,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
  /// [HTTP network fetch](https://fetch.spec.whatwg.org/#http-network-fetch)
  #[servo_tracing::instrument(skip_all,fields(url=fetch_params.request.url().as_str()))]
  async fn http_network_fetch(
-@@ -2190,6 +2435,9 @@
+@@ -2190,6 +2503,9 @@ async fn http_network_fetch(
      context: &FetchContext,
  ) -> Response {
      let mut response_end_timer = ResponseEndTimer(Some(fetch_params.timing_info.clone()));
@@ -7778,7 +7938,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
  
      // Step 1: Let request be fetchParams’s request.
      let request = &mut fetch_params.request;
-@@ -2360,14 +2608,14 @@
+@@ -2360,15 +2676,15 @@ async fn http_network_fetch(
  
      let response_body = response.body.clone();
  
@@ -7790,41 +7950,36 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
      if cancellation_listener.cancelled() {
          return Response::network_error(NetworkError::LoadCancelled);
      }
-+
+ 
 +    // Publish the completion channel only when a worker will own it.
 +    let (done_sender, done_receiver) = unbounded_channel();
 +    *done_chan = Some((done_sender.clone(), done_receiver));
- 
++
      #[cfg(feature = "devtools")]
      let (devtools_request, status, headers, devtools_chan) = {
-@@ -2391,6 +2639,7 @@
+         if let Some(ref sender) = context.devtools_chan &&
+@@ -2391,71 +2707,189 @@ async fn http_network_fetch(
      let url1 = request.url();
      let url2 = url1.clone();
  
+-    let prealloc_size: usize = if let Some(possible_length) = response_stream
 +    let encoded = response_stream.body().is_encoded();
-     let prealloc_size: usize = if let Some(possible_length) = response_stream
++    let content_length = response_stream
          .headers()
          .get(http::header::CONTENT_LENGTH)
-@@ -2399,11 +2648,7 @@
-     {
-         // For compressed content, we pre-allocate a multiple of the
-         // compressed size, assuming typical content will be highly compressed.
--        let multiplier: usize = if response_stream.body().is_encoded() {
--            5
--        } else {
--            1
--        };
-+        let multiplier = if encoded { 5 } else { 1 };
-         possible_length.saturating_mul(multiplier)
-     } else {
-         // We don't know the length, so we fallback to something to still
-@@ -2412,50 +2657,178 @@
-     }
-     .min(pref!(network_max_content_length) as usize);
-     let _ = done_sender.send(Data::ContentLength(prealloc_size));
--    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
+         .and_then(|header_value| header_value.to_str().ok())
+-        .and_then(|s| s.parse::<usize>().ok())
++        .and_then(|value| value.parse::<usize>().ok());
++    let compact_response_body_limit = context.state.http_cache.compact_response_body_limit();
++    let prealloc_size = response_preallocation_hint(
++        content_length,
++        encoded,
++        compact_response_body_limit.is_some(),
++        pref!(network_max_content_length) as usize,
++    );
++    let _ = done_sender.send(Data::ContentLength(prealloc_size));
 +    let stream_only = stream_without_replay(request, &response);
-     let response_body2 = response_body.clone();
++    let response_body2 = response_body.clone();
 +    // The compact cache takes no ownership of growing response bodies.
 +    // Admit successful responses before EOF so the next request can replay them.
 +    let cache_admission = initial_generation
@@ -7853,20 +8008,32 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
 +    let replay = if stream_only {
 +        STREAMED_RESPONSES.fetch_add(1, Ordering::Relaxed);
 +        ResponseReplay::Uncached
-+    } else if let Some(limit) = context
-+        .state
-+        .http_cache
-+        .compact_response_body_limit()
++    } else if let Some(limit) = compact_response_body_limit
 +        .filter(|_| cache_admission.is_some() && chunk_delivery_is_enough(request, &response))
-+    {
+     {
+-        // For compressed content, we pre-allocate a multiple of the
+-        // compressed size, assuming typical content will be highly compressed.
+-        let multiplier: usize = if response_stream.body().is_encoded() {
+-            5
 +        if skip_media_replay() {
 +            // These callers already receive the encoded bytes in chunks.
 +            // Keep one copy with the consumer and skip replay allocation.
 +            ResponseReplay::Media(0)
-+        } else {
+         } else {
+-            1
+-        };
+-        possible_length.saturating_mul(multiplier)
 +            ResponseReplay::bounded(limit, response_stream.headers(), encoded)
 +        }
-+    } else {
+     } else {
+-        // We don't know the length, so we fallback to something to still
+-        // avoid some reallocs.
+-        4096
+-    }
+-    .min(pref!(network_max_content_length) as usize);
+-    let _ = done_sender.send(Data::ContentLength(prealloc_size));
+-    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
+-    let response_body2 = response_body.clone();
 +        ResponseReplay::Full
 +    };
 +    let limit_media_payload = matches!(replay, ResponseReplay::Media(_))
@@ -7891,7 +8058,11 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
 +            let _ = done_sender.send(Data::Cancelled);
 +            std::io::Error::new(std::io::ErrorKind::Interrupted, "Fetch aborted")
 +        };
-+
+ 
+-    spawn_task(
+-        response_stream
+-            .into_body()
+-            .try_fold(response_body, move |response_body_accumulator, chunk| {
 +        let receive = async {
 +            loop {
 +                // Stop polling the decoder while every credit is held.
@@ -7910,9 +8081,18 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
 +                let Some(chunk) = stream.try_next().await? else {
 +                    break;
 +                };
-+                if cancellation_listener.cancelled() {
+                 if cancellation_listener.cancelled() {
+-                    *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
+-                    let _ = done_sender.send(Data::Cancelled);
+-                    return future::ready(Err(std::io::Error::new(
+-                        std::io::ErrorKind::Interrupted,
+-                        "Fetch aborted",
+-                    )));
 +                    return Err(abort());
-+                }
+                 }
+-                if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
+-                    body.extend_from_slice(&chunk);
+-                    let _ = done_sender.send(Data::Payload(chunk));
 +                let credit = match &budget {
 +                    Some(budget) => Some(
 +                        budget
@@ -7930,7 +8110,10 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
 +                        None => Data::Payload(chunk),
 +                    };
 +                    let _ = done_sender.send(payload);
-+                }
+                 }
+-                future::ready(Ok(response_body_accumulator))
+-            })
+-            .and_then(move |complete_response_body| {
 +            }
 +            Ok(replay)
 +        };
@@ -7948,22 +8131,30 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
 +            result = receive => result,
 +        }
 +    };
- 
-     spawn_task(
--        response_stream
--            .into_body()
--            .try_fold(response_body, move |response_body_accumulator, chunk| {
--                if cancellation_listener.cancelled() {
--                    *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
--                    let _ = done_sender.send(Data::Cancelled);
--                    return future::ready(Err(std::io::Error::new(
--                        std::io::ErrorKind::Interrupted,
--                        "Fetch aborted",
--                    )));
++
++    spawn_task(
 +        receive_body
 +            .and_then(move |replay| async move {
-+                debug!("successfully finished response for {:?}", url1);
-+                #[cfg(feature = "devtools")]
+                 debug!("successfully finished response for {:?}", url1);
+-                let mut body = complete_response_body.lock();
+-                let mut completed_body = match *body {
+-                    ResponseBody::Receiving(ref mut body) => std::mem::take(body),
+-                    _ => vec![],
+-                };
+-                // This allocation may be retained by the http-cache.
+-                completed_body.shrink_to_fit();
+-                // If devtools is disabled avoid cloning, since the result would
+-                // be unused anyway.
+                 #[cfg(feature = "devtools")]
+-                let devtools_response_body = if devtools_chan.is_some() {
+-                    let (data, truncated, content_size) = body_for_devtools(&completed_body);
+-                    Some(DevtoolsHttpResponseBody {
+-                        data: data.into(),
+-                        truncated,
+-                        content_size,
+-                    })
+-                } else {
+-                    None
 +                let devtools_response_body;
 +                {
 +                    let mut body = complete_response_body.lock();
@@ -7986,10 +8177,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
 +                        });
 +                    }
 +                    *body = ResponseBody::Done(completed_body);
-                 }
--                if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
--                    body.extend_from_slice(&chunk);
--                    let _ = done_sender.send(Data::Payload(chunk));
++                }
 +                let replay_discarded = match replay {
 +                    ResponseReplay::Media(bytes) => {
 +                        SKIPPED_MEDIA_REPLAYS.fetch_add(1, Ordering::Relaxed);
@@ -8001,42 +8189,18 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ed5fe0a758860c903fdba42a382ca1b9
 +                        true
 +                    },
 +                    _ => false,
-+                };
+                 };
+-                *body = ResponseBody::Done(completed_body);
 +                if let Some((state, request, response, generation)) = cache_admission {
 +                    state
 +                        .http_cache
 +                        .store_completed(&request, &response, generation, replay_discarded)
 +                        .await;
-                 }
--                future::ready(Ok(response_body_accumulator))
--            })
--            .and_then(move |complete_response_body| {
--                debug!("successfully finished response for {:?}", url1);
--                let mut body = complete_response_body.lock();
--                let mut completed_body = match *body {
--                    ResponseBody::Receiving(ref mut body) => std::mem::take(body),
--                    _ => vec![],
--                };
--                // This allocation may be retained by the http-cache.
--                completed_body.shrink_to_fit();
--                // If devtools is disabled avoid cloning, since the result would
--                // be unused anyway.
--                #[cfg(feature = "devtools")]
--                let devtools_response_body = if devtools_chan.is_some() {
--                    let (data, truncated, content_size) = body_for_devtools(&completed_body);
--                    Some(DevtoolsHttpResponseBody {
--                        data: data.into(),
--                        truncated,
--                        content_size,
--                    })
--                } else {
--                    None
--                };
--                *body = ResponseBody::Done(completed_body);
++                }
                  #[cfg(feature = "devtools")]
                  send_response_values_to_devtools(
                      Some(headers),
-@@ -2467,7 +2840,7 @@
+@@ -2467,7 +2901,7 @@ async fn http_network_fetch(
                  );
                  timing_ptr2.set_attribute(ResourceAttribute::ResponseEnd);
                  let _ = done_sender2.send(Data::Done);
@@ -11494,20 +11658,21 @@ index 0000000000000000000000000000000000000000..f48ba995760282e5063f0551f100e660
 +  readonly attribute unsigned long droppedVideoFrames;
 +};
 diff --git a/components/servo/lib.rs b/components/servo/lib.rs
-index 71e2d2f133fb188350127ac907b8c1efda24eead..bce7e520b7b30cb918e45f2df0090889d4f0e129 100644
+index 71e2d2f133fb188350127ac907b8c1efda24eead..f0a11bb87ed23042207df5f14adc86d4a79280dd 100644
 --- a/components/servo/lib.rs
 +++ b/components/servo/lib.rs
-@@ -75,6 +75,9 @@ pub use keyboard_types::{
+@@ -74,6 +74,10 @@
+ };
  pub use media::{
      GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
- };
++    native_video_frame_counts,
++};
 +pub use net::http_loader::{
 +    discarded_oversized_replays, skipped_media_replay_counts, uncached_stream_counts,
-+};
+ };
  pub use net::image_cache::should_panic_hook_suppress_termination;
  pub use net_traits::CookieSource;
- // This API should probably not be exposed in this way. Instead there should be a fully
-@@ -91,6 +94,11 @@ pub use profile_traits;
+@@ -91,6 +95,11 @@
  // This should be replaced with an API on ServoBuilder.
  // See <https://github.com/servo/servo/issues/40950>.
  pub use resources;
