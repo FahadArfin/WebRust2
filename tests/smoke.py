@@ -33,7 +33,17 @@ PAGE = """<!doctype html>
   const box = target.getBoundingClientRect();
   const childBox = child.getBoundingClientRect();
   const style = getComputedStyle(target);
+  const video = document.createElement("video");
+  const media = {
+    mediaSource: typeof MediaSource === "function",
+    encryptedMedia: typeof navigator.requestMediaKeySystemAccess === "function",
+    h264: video.canPlayType('video/mp4; codecs="avc1.42E01E"'),
+    av1: video.canPlayType('video/mp4; codecs="av01.0.08M.08"'),
+    vp9: video.canPlayType('video/webm; codecs="vp09.00.10.08"'),
+    videoFrameCallback: typeof video.requestVideoFrameCallback === "function"
+  };
   const proof = {
+    media,
     left: box.left,
     top: box.top,
     width: box.width,
@@ -57,6 +67,18 @@ EXPECTED_LAYOUT = {
     "computedWidth": "123px",
     "backgroundColor": "rgb(12, 34, 56)",
 }
+
+
+def valid_media(value):
+    if not isinstance(value, dict):
+        return False
+    boolean = ("mediaSource", "encryptedMedia", "videoFrameCallback")
+    codecs = ("h264", "av1", "vp9")
+    return (
+        set(value) == set(boolean + codecs)
+        and all(type(value[k]) is bool for k in boolean)
+        and all(value[k] in ("", "maybe", "probably") for k in codecs)
+    )
 
 
 def run_smoke(executable, timeout_seconds):
@@ -144,6 +166,9 @@ def run_smoke(executable, timeout_seconds):
                             "exit_code": exit_code,
                         }
 
+                media = received_layout.pop("media", None) if isinstance(received_layout, dict) else None
+                if not valid_media(media):
+                    return {"status": "failed", "error": "Invalid media API measurements."}
                 if received_layout != EXPECTED_LAYOUT:
                     return {
                         "status": "failed",
@@ -155,7 +180,12 @@ def run_smoke(executable, timeout_seconds):
                     return {"status": "failed", "error": "Servo failed to exit after layout."}
                 if code != 0:
                     return {"status": "failed", "error": "Servo failed during shutdown.", "exit_code": code}
-                return {"status": "passed", "layout": received_layout}
+                return {
+                    "status": "passed",
+                    "layout": received_layout,
+                    "media_api": media,
+                    "playback": "unverified",
+                }
             finally:
                 # The broker's Windows job owns the engine tree and closes with it.
                 if process.poll() is None:

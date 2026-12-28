@@ -19,7 +19,7 @@ For a standalone session, run **WebRust2/webrust2.exe https://example.org/**. Th
 
 ## Direct Rust embedding
 
-The [native developer build](native/README.md) links the Servo crate directly into a small Rust window. The [native workflow](https://github.com/FahadArfin/WebRust2/actions/workflows/native.yml) compiles this path separately. It uses OpenGL, has limited input handling and omits the GStreamer media backend. The Astra 0.1.12 preview uses the official runtime path above. Do not substitute the developer executable for the pinned host.
+The [native developer build](native/README.md) links the Servo crate directly into a small Rust window. The [native workflow](https://github.com/FahadArfin/WebRust2/actions/workflows/native.yml) compiles this path separately. It uses OpenGL, has limited input handling and omits the GStreamer media backend. Astra 0.1.12 and 0.1.13 use the official runtime path above. Do not substitute the developer executable for the pinned host.
 
 ## Build and verify
 
@@ -32,5 +32,11 @@ python tests/smoke.py --exe target/release/webrust2.exe
 ~~~
 
 The Windows workflow compiles the host, stages the official runtime and verifies a one-time loopback beacon after Servo executes JavaScript and computes CSS layout. [Runtime provenance and licenses](scripts/THIRD_PARTY.md).
+
+### Streaming readiness
+
+The headless workflow records MediaSource, encrypted media and video frame callback availability along with the runtime's H.264, AV1 and VP9 file format claims. Read the JSON in the layout step of each [Windows run](https://github.com/FahadArfin/WebRust2/actions/workflows/windows.yml). Passing requires a real browser measurement. An unavailable API is a valid measurement. Codec claims alone cannot establish playback or acceleration.
+
+In the [Astra 0.1.12 measurements](https://github.com/FahadArfin/Astra-Browser/blob/v0.1.12/docs/RAM-AND-VIDEO.md), a local H.264 clip progressed while AV1 failed. YouTube and Twitch playback in Servo remains unverified. Use the regular Astra player for those sites.
 
 Servo chooses its own rendering and media paths. The stable Astra backend keeps its existing D3D11 path. A lower working set on an incomplete page is not evidence of more efficient video playback. Compare identical content, resolution, frame progress, dropped frames, CPU, private working set, commit and GPU counters before drawing conclusions.
