@@ -2558,7 +2558,7 @@ index b9ac9c700593f240599bd83a137a8f548e22679b..6b4f43e9e43a2c6b24146f5900980095
  }
  
 diff --git a/components/media/backends/gstreamer/render.rs b/components/media/backends/gstreamer/render.rs
-index 1da16df270e1c3b2f2899c54299375942ae8770e..fc6bfec35b4039a153abdc155f06d6efc68593de 100644
+index 1da16df270e1c3b2f2899c54299375942ae8770e..b60e04aacd00855e78b2739e33a469937afcee7f 100644
 --- a/components/media/backends/gstreamer/render.rs
 +++ b/components/media/backends/gstreamer/render.rs
 @@ -12,6 +12,11 @@ use servo_media_player::PlayerError;
@@ -2591,7 +2591,7 @@ index 1da16df270e1c3b2f2899c54299375942ae8770e..fc6bfec35b4039a153abdc155f06d6ef
 +            }
 +            #[cfg(windows)]
 +            if caps.features(0).is_some_and(|features| features.contains(d3d11::D3D11_MEMORY))
-+                && interop::enabled()
++                && interop::use_native_frame(&buffer)
 +                && info.width() > 0 && info.height() > 0 && info.width() <= 8192 && info.height() <= 8192
 +            {
 +                return Some(interop::video_frame(buffer, info));
@@ -2782,17 +2782,17 @@ index 0000000000000000000000000000000000000000..496de8bddfafe53082d4817fd1ab0034
 +}
 diff --git a/components/media/backends/gstreamer/render/interop.rs b/components/media/backends/gstreamer/render/interop.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4b88f785b576933b5e1c80fdc1e853c26aa0878a
+index 0000000000000000000000000000000000000000..2bc8bf81a68e8ca6a2e24818c58a606942177391
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop.rs
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,359 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 +
 +//! Keep the GStreamer BGRA sample device-resident until WebRender requests it.
 +//! Sample a compatible converter buffer directly or use the owned-copy bridge.
-+//! Retain the converter buffer while a direct sampling registration is live.
++//! Retain the converter buffer while the compositor holds its sampling lock.
 +
 +#[cfg(feature = "angle-interop")]
 +mod angle;
@@ -2853,6 +2853,22 @@ index 0000000000000000000000000000000000000000..4b88f785b576933b5e1c80fdc1e853c2
 +    (!module.is_null()).then_some(module)
 +}
 +
++pub(super) fn use_native_frame(
++    #[cfg(feature = "angle-interop")] buffer: &gstreamer::BufferRef,
++    #[cfg(not(feature = "angle-interop"))] _: &gstreamer::BufferRef,
++) -> bool {
++    if enabled() {
++        return true;
++    }
++    #[cfg(feature = "angle-interop")]
++    if surface::uses_keyed_converter(buffer) {
++        // Pools already negotiated can still have keyed samples after the
++        // direct path is disabled. Route their maps through the access guard.
++        return true;
++    }
++    false
++}
++
 +pub(super) fn enabled() -> bool {
 +    !DISABLED.load(Ordering::Acquire)
 +        && std::env::var_os("WEBRUST2_D3D11_INTEROP").as_deref() == Some(OsStr::new("1"))
@@ -2886,11 +2902,27 @@ index 0000000000000000000000000000000000000000..4b88f785b576933b5e1c80fdc1e853c2
 +            return None;
 +        }
 +        if self.is_borrowed() {
-+            // Drop the registration before returning the GstBuffer to the
-+            // converter pool. Only owned copies can enter the idle cache.
++            // A borrowed WGL registration must be dropped before returning
++            // its GstBuffer to the converter pool.
 +            return None;
 +        }
 +        Some(self)
++    }
++}
++
++#[cfg(feature = "angle-interop")]
++impl NativeVideoLock for platform::BorrowedTexture {
++    fn name(&self) -> u32 {
++        self.id()
++    }
++
++    fn recycle(mut self: Box<Self>) -> Option<Box<dyn Any>> {
++        if !self.unlock() {
++            mse_probe::UNLOCK_FAILED.fetch_add(1, Ordering::Relaxed);
++            DISABLED.store(true, Ordering::Release);
++            return None;
++        }
++        self.into_idle()
 +    }
 +}
 +
@@ -2958,6 +2990,8 @@ index 0000000000000000000000000000000000000000..4b88f785b576933b5e1c80fdc1e853c2
 +        &self,
 +        use_plane: impl FnOnce(MappedBgra<'_>) -> Option<T>,
 +    ) -> Option<T> {
++        #[cfg(feature = "angle-interop")]
++        let _access = surface::ConverterAccess::try_acquire(&self.buffer)?;
 +        let frame = VideoFrameRef::from_buffer_ref_readable(&self.buffer, &self.info).ok()?;
 +        mse_probe::readback();
 +        let (width, height) = (self.info.width(), self.info.height());
@@ -3009,14 +3043,19 @@ index 0000000000000000000000000000000000000000..4b88f785b576933b5e1c80fdc1e853c2
 +        }
 +        if !DISABLED.load(Ordering::Acquire) {
 +            #[cfg(feature = "angle-interop")]
-+            if let Some(surface) = surface::borrow_shared_converter(&self.buffer, w, h) {
-+                if let Some(texture) = platform::lock(surface) {
-+                    mse_probe::imported();
-+                    return Some(Box::new(texture));
++            {
++                let access = surface::ConverterAccess::try_acquire(&self.buffer)?;
++                if access.is_keyed()
++                    && let Some(surface) = surface::borrow_shared_converter(&self.buffer, w, h, access)
++                {
++                    if let Some(texture) = platform::BorrowedTexture::lock(surface, idle) {
++                        mse_probe::imported();
++                        return Some(Box::new(texture));
++                    }
++                    // A failed import may leave key 0 unavailable. Never enter
++                    // a blocking GStreamer CPU map on a contested allocation.
++                    return None;
 +                }
-+                // The texture belongs to the converter's pool. Once the
-+                // failed import has released the mutex, use the staging path.
-+                return self.upload_fallback();
 +            }
 +            let (recycled, same_frame) = idle.map_or((None, false), |(value, same_frame)| {
 +                (value.downcast::<platform::LockedTexture>().ok(), same_frame)
@@ -3428,7 +3467,7 @@ index 0000000000000000000000000000000000000000..78ec7377d47252b8c6a97bce64da95a9
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/converter_pool.rs b/components/media/backends/gstreamer/render/interop/angle/converter_pool.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1a65f6b7a60181aefad3bc3cb3f06a8f0a5914a0
+index 0000000000000000000000000000000000000000..6b563c13838cebd9b09a645d5acba0c6dd2be69f
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/angle/converter_pool.rs
 @@ -0,0 +1,134 @@
@@ -3479,7 +3518,7 @@ index 0000000000000000000000000000000000000000..1a65f6b7a60181aefad3bc3cb3f06a8f
 +    if !super::super::enabled()
 +        || !super::prefer_direct()
 +        || crate::mse_probe::fixture_upload()
-+        || std::env::var_os("WEBRUST2_ANGLE_CONVERTER_SHARE").as_deref() == Some(OsStr::new("0"))
++        || std::env::var_os("WEBRUST2_ANGLE_CONVERTER_SHARE").as_deref() != Some(OsStr::new("1"))
 +    {
 +        return;
 +    }
@@ -4180,10 +4219,10 @@ index 0000000000000000000000000000000000000000..058a954839d72effd86bf024438b2a3d
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/mod.rs b/components/media/backends/gstreamer/render/interop/angle/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1d63d61337abb693e025abfe3de80e372b0c5924
+index 0000000000000000000000000000000000000000..9087476f1f5361e8387ca02b39fe5b7087bb301c
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/angle/mod.rs
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,292 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -4196,19 +4235,26 @@ index 0000000000000000000000000000000000000000..1d63d61337abb693e025abfe3de80e37
 +
 +pub(in crate::render) use converter_pool::propose_angle_converter_pool;
 +
++use std::any::Any;
 +use std::ffi::OsStr;
 +use std::sync::OnceLock;
 +use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 +
 +use super::surface::Surface;
 +use crate::mse_probe;
++use crate::mse_probe::{CONVERTER_UNLOCKS, DIRECT_FALLBACKS, DIRECT_UNLOCKS, LOCAL_COPIES};
 +use bridge::{Bridge, Frame, LocalTexture};
 +use image::pbuffer::Pbuffer;
 +use image::{Context, Image};
 +
 +static PREFER_DIRECT: OnceLock<bool> = OnceLock::new();
 +static DIRECT_DISABLED: AtomicBool = AtomicBool::new(false);
-+use crate::mse_probe::{CONVERTER_UNLOCKS, DIRECT_FALLBACKS, DIRECT_UNLOCKS, LOCAL_COPIES};
++static CONVERTER_REGISTRATIONS: AtomicU64 = AtomicU64::new(0);
++static CONVERTER_REGISTRATION_HITS: AtomicU64 = AtomicU64::new(0);
++
++// The existing WebRender idle cache owns these registrations. Bound the
++// registrations carried by each entry even when a pool or device changes.
++const MAX_CONVERTER_REGISTRATIONS: usize = 4;
 +
 +enum Texture {
 +    Direct(Pbuffer),
@@ -4224,6 +4270,66 @@ index 0000000000000000000000000000000000000000..1d63d61337abb693e025abfe3de80e37
 +    context: Context,
 +    locked: bool,
 +    retired: bool,
++}
++
++#[derive(Default)]
++struct ConverterRegistrations(Vec<LockedTexture>);
++
++pub(super) struct BorrowedTexture {
++    active: LockedTexture,
++    idle: ConverterRegistrations,
++}
++
++impl BorrowedTexture {
++    pub(super) fn lock(surface: Surface, idle: Option<(Box<dyn Any>, bool)>) -> Option<Self> {
++        let mut idle = idle
++            .and_then(|(entry, _)| entry.downcast::<ConverterRegistrations>().ok())
++            .map_or_else(ConverterRegistrations::default, |entry| *entry);
++        let active = if let Some(index) = idle.0.iter().position(|texture| {
++            texture.context.is_current() && texture.surface.texture() == surface.texture()
++        }) {
++            let mut texture = idle.0.remove(index);
++            // The idle registration holds the original producer COM reference,
++            // so its pointer cannot be reused for a different allocation.
++            // Every GstD3D11Memory producer write returns key 0, even when the
++            // pool has supplied new contents since this registration was used.
++            if !texture.relock_frame(Frame::Cached) {
++                return None;
++            }
++            texture.surface = surface;
++            record_count(&CONVERTER_REGISTRATION_HITS, "converter_registration_hits");
++            texture
++        } else {
++            if idle.0.len() == MAX_CONVERTER_REGISTRATIONS {
++                idle.0.remove(0);
++            }
++            let texture = lock(surface)?;
++            if matches!(texture.texture, Texture::Direct(_)) {
++                record_count(&CONVERTER_REGISTRATIONS, "converter_registrations");
++            }
++            texture
++        };
++        Some(Self { active, idle })
++    }
++
++    pub(super) fn id(&self) -> u32 {
++        self.active.id()
++    }
++
++    pub(super) fn unlock(&mut self) -> bool {
++        self.active.unlock()
++    }
++
++    pub(super) fn into_idle(self) -> Option<Box<dyn Any>> {
++        let Self { mut active, mut idle } = self;
++        if !matches!(active.texture, Texture::Direct(_)) || DIRECT_DISABLED.load(Ordering::Relaxed) {
++            return None;
++        }
++        debug_assert!(!active.locked && active.is_borrowed());
++        active.surface.release_converter_buffer();
++        idle.0.push(active);
++        Some(Box::new(idle))
++    }
 +}
 +
 +fn failed<T>(reason: &'static str) -> Option<T> {
@@ -4754,10 +4860,10 @@ index 0000000000000000000000000000000000000000..c72e68a037e87adcd2dd96ee1c6e0f71
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/surface.rs b/components/media/backends/gstreamer/render/interop/surface.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e9e0c0bd093b776662210f0015f76c2b2620e338
+index 0000000000000000000000000000000000000000..e05d99d4a0be6cbb0b23263a7a9eaf80c284f866
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/surface.rs
-@@ -0,0 +1,567 @@
+@@ -0,0 +1,653 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -4765,6 +4871,8 @@ index 0000000000000000000000000000000000000000..e9e0c0bd093b776662210f0015f76c2b
 +use std::ffi::{c_int, c_void};
 +use std::mem::MaybeUninit;
 +use std::ptr::{NonNull, null, null_mut};
++#[cfg(feature = "angle-interop")]
++use std::{collections::HashSet, sync::{LazyLock, Mutex}};
 +
 +use gstreamer as gst;
 +use gstreamer_video::{VideoCropMeta, VideoFormat, VideoMeta};
@@ -4809,6 +4917,11 @@ index 0000000000000000000000000000000000000000..e9e0c0bd093b776662210f0015f76c2b
 +unsafe extern "C" {
 +    fn gst_is_d3d11_memory(memory: *mut gst::ffi::GstMemory) -> gst::glib::ffi::gboolean;
 +    fn gst_d3d11_memory_get_native_type(memory: *mut GstD3D11Memory) -> c_int;
++    #[cfg(feature = "angle-interop")]
++    fn gst_d3d11_memory_get_texture_desc(
++        memory: *mut GstD3D11Memory,
++        desc: *mut D3D11_TEXTURE2D_DESC,
++    ) -> gst::glib::ffi::gboolean;
 +    fn gst_d3d11_memory_get_resource_handle(memory: *mut GstD3D11Memory) -> *mut ID3D11Resource;
 +    fn gst_d3d11_memory_get_resource_stride(
 +        memory: *mut GstD3D11Memory,
@@ -4874,10 +4987,73 @@ index 0000000000000000000000000000000000000000..e9e0c0bd093b776662210f0015f76c2b
 +    }
 +}
 +
++#[cfg(feature = "angle-interop")]
++static ACTIVE_CONVERTER_ACCESS: LazyLock<Mutex<HashSet<usize>>> =
++    LazyLock::new(|| Mutex::new(HashSet::new()));
++
++#[cfg(feature = "angle-interop")]
++fn keyed_converter_memory(buffer: &gst::BufferRef) -> Option<&gst::MemoryRef> {
++    // The converter pool exports one BGRA texture per buffer.
++    if buffer.n_memory() != 1 {
++        return None;
++    }
++    let memory = buffer.peek_memory(0);
++    let mut desc = MaybeUninit::uninit();
++    // SAFETY: The buffer owns its memory. The descriptor getter reads immutable
++    // texture metadata and does not wait on the device or acquire the keyed mutex.
++    let has_keyed_mutex = unsafe {
++        gst_is_d3d11_memory(memory.as_mut_ptr()) != 0
++            && gst_d3d11_memory_get_texture_desc(memory.as_mut_ptr().cast(), desc.as_mut_ptr()) != 0
++            && desc.assume_init().MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX != 0
++    };
++    has_keyed_mutex.then_some(memory)
++}
++
++#[cfg(feature = "angle-interop")]
++pub(super) fn uses_keyed_converter(buffer: &gst::BufferRef) -> bool {
++    keyed_converter_memory(buffer).is_some()
++}
++
++#[cfg(feature = "angle-interop")]
++pub(super) struct ConverterAccess(Option<usize>);
++
++#[cfg(feature = "angle-interop")]
++impl ConverterAccess {
++    // GStreamer takes the producer device lock before waiting on the DXGI
++    // key during a CPU map. WebRender can hold multiple keys and may need
++    // the same device lock to import the next image. Reserve this allocation
++    // before either operation so an overlapping map is deferred.
++    pub(super) fn try_acquire(buffer: &gst::BufferRef) -> Option<Self> {
++        let key = keyed_converter_memory(buffer).map(|memory| memory.as_mut_ptr().addr());
++        if let Some(key) = key
++            && !ACTIVE_CONVERTER_ACCESS.lock().ok()?.insert(key)
++        {
++            return None;
++        }
++        Some(Self(key))
++    }
++
++    pub(super) fn is_keyed(&self) -> bool {
++        self.0.is_some()
++    }
++}
++
++#[cfg(feature = "angle-interop")]
++impl Drop for ConverterAccess {
++    fn drop(&mut self) {
++        if let Some(key) = self.0 {
++            ACTIVE_CONVERTER_ACCESS.lock().unwrap().remove(&key);
++        }
++    }
++}
++
 +pub(super) struct Surface {
 +    texture: NonNull<ID3D11Texture2D>,
 +    size: (u32, u32),
 +    device: NonNull<ID3D11Device>,
++    // Release the access reservation before the GstBuffer can return to its pool.
++    #[cfg(feature = "angle-interop")]
++    converter_access: Option<ConverterAccess>,
 +    // Retain the GstBuffer until after the compositor releases its texture.
 +    converter_buffer: Option<gst::Buffer>,
 +}
@@ -4945,6 +5121,14 @@ index 0000000000000000000000000000000000000000..e9e0c0bd093b776662210f0015f76c2b
 +
 +    pub(super) fn is_borrowed(&self) -> bool {
 +        self.converter_buffer.is_some()
++    }
++
++    #[cfg(feature = "angle-interop")]
++    pub(super) fn release_converter_buffer(&mut self) {
++        // An idle ANGLE registration keeps the COM references as stable
++        // resource identity. Return the GstBuffer to its pool immediately.
++        self.converter_access = None;
++        self.converter_buffer = None;
 +    }
 +
 +    #[cfg(feature = "angle-interop")]
@@ -5175,8 +5359,12 @@ index 0000000000000000000000000000000000000000..e9e0c0bd093b776662210f0015f76c2b
 +    buffer: &gst::Buffer,
 +    width: u32,
 +    height: u32,
++    access: ConverterAccess,
 +) -> Option<Surface> {
-+    borrow_whole_texture(buffer, width, height, SHARE_FLAGS)
++    debug_assert!(access.is_keyed());
++    let mut surface = borrow_whole_texture(buffer, width, height, SHARE_FLAGS)?;
++    surface.converter_access = Some(access);
++    Some(surface)
 +}
 +
 +fn borrow_whole_texture(
@@ -5207,6 +5395,8 @@ index 0000000000000000000000000000000000000000..e9e0c0bd093b776662210f0015f76c2b
 +            texture,
 +            size: (width, height),
 +            device: source.device,
++            #[cfg(feature = "angle-interop")]
++            converter_access: None,
 +            converter_buffer: Some(buffer.clone()),
 +        })
 +    })
@@ -5305,6 +5495,8 @@ index 0000000000000000000000000000000000000000..e9e0c0bd093b776662210f0015f76c2b
 +            texture,
 +            device,
 +            size: (width, height),
++            #[cfg(feature = "angle-interop")]
++            converter_access: None,
 +            converter_buffer: None,
 +        };
 +        surface.write(|| {
@@ -6628,6 +6820,66 @@ index 3ebfbd422a8f1696b0f5890641888429e0e9baa9..638615b50302bb8bd639efa85590d186
                  },
              )
          } else {
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 12b3b0b9fbda8cf97afac09bc4bd860f5f2fa819..05597316e140a7083ab2865af946af1ab61e3d5c 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -43,6 +43,7 @@ use servo_base::generic_channel::CallbackSetter;
+ use servo_base::id::PipelineId;
+ use servo_url::{Host, ImmutableOrigin, ServoUrl};
+ use tokio::sync::Mutex as TokioMutex;
++use tokio::sync::{Notify, OwnedSemaphorePermit};
+ use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender};
+ 
+ use crate::connector::CACertificates;
+@@ -69,6 +70,9 @@ pub enum Data {
+     Done,
+     Cancelled,
+     Error(NetworkError),
++    // This is an in-process handoff. The credit follows the queued payload.
++    #[serde(skip)]
++    MediaPayload(Bytes, Arc<OwnedSemaphorePermit>),
+ }
+ 
+ pub struct WebSocketChannel {
+@@ -117,15 +121,24 @@ pub struct FetchContext {
+ #[derive(Default)]
+ pub struct CancellationListener {
+     cancelled: AtomicBool,
++    notification: Notify,
+ }
+ 
+ impl CancellationListener {
+     pub(crate) fn cancelled(&self) -> bool {
+-        self.cancelled.load(Ordering::Relaxed)
++        self.cancelled.load(Ordering::Acquire)
+     }
+ 
+     pub(crate) fn cancel(&self) {
+-        self.cancelled.store(true, Ordering::Relaxed)
++        self.cancelled.store(true, Ordering::Release);
++        self.notification.notify_waiters();
++    }
++
++    pub(crate) async fn wait_for_cancellation(&self) {
++        let notified = self.notification.notified();
++        if !self.cancelled() {
++            notified.await;
++        }
+     }
+ }
+ 
+@@ -923,6 +936,10 @@ async fn wait_for_response(
+                     }
+                     target.process_response_chunk(request, bytes);
+                 },
++                Some(Data::MediaPayload(bytes, credit)) => {
++                    target.process_response_chunk(request, bytes);
++                    drop(credit);
++                },
+                 Some(Data::Error(network_error)) => {
+                     if network_error == NetworkError::DecompressionError {
+                         response.termination_reason = Some(TerminationReason::Fatal);
 diff --git a/components/net/http_cache.rs b/components/net/http_cache.rs
 index 75d8758bdddb90589aba576292e3eebeb630fd4d..944c968453662e5536517fe6155c18e0b3d55bf6 100644
 --- a/components/net/http_cache.rs
@@ -7155,7 +7407,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..944c968453662e5536517fe6155c18e0
 +    }
 +}
 diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
-index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640bfbea44ba 100644
+index cd37583373b575aae5ad2566cdc9c6743a427388..5a651fcd4a07d5f8a3baec57f69e35beb7e28baa 100644
 --- a/components/net/http_loader.rs
 +++ b/components/net/http_loader.rs
 @@ -5,7 +5,7 @@
@@ -7167,7 +7419,15 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640b
  use std::time::{Duration, SystemTime};
  
  use async_recursion::async_recursion;
-@@ -1278,6 +1278,13 @@ pub async fn http_redirect_fetch(
+@@ -68,6 +68,7 @@ use servo_base::generic_channel::GenericSharedMemory;
+ use servo_base::id::HistoryStateId;
+ use servo_config::pref;
+ use servo_url::{ImmutableOrigin, ServoUrl};
++use tokio::sync::Semaphore;
+ use tokio::sync::mpsc::{
+     Receiver as TokioReceiver, Sender as TokioSender, UnboundedReceiver, UnboundedSender, channel,
+     unbounded_channel,
+@@ -1278,6 +1279,13 @@ pub async fn http_redirect_fetch(
      // Step 8: Increase request’s redirect count by 1.
      request.redirect_count += 1;
  
@@ -7181,7 +7441,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640b
      // Step 9. If request’s mode is "cors", locationURL includes credentials,
      // and request’s origin is not same origin with locationURL’s origin, then return a network error.
      let has_credentials = has_credentials(&location_url);
-@@ -1692,7 +1699,13 @@ async fn http_network_or_cache_fetch(
+@@ -1692,7 +1700,13 @@ async fn http_network_or_cache_fetch(
  
                  // Per https://httpwg.org/specs/rfc9111.html#response.cacheability we must not cache responses
                  // if the No-Store directive is present
@@ -7196,7 +7456,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640b
                      // Step 10.5.2 Store httpRequest and forwardResponse in httpCache, as per the
                      //             "Storing Responses in Caches" chapter of HTTP Caching.
                      cache_guard.insert(http_request, forward_response);
-@@ -1886,10 +1899,10 @@ async fn block_for_cache_ready<'a>(
+@@ -1886,10 +1900,10 @@ async fn block_for_cache_ready<'a>(
      let guard_result = context.state.http_cache.get_or_guard(entry_key).await;
  
      match guard_result {
@@ -7209,7 +7469,19 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640b
              // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
              // HTTP cache partition, given httpRequest.
              // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
-@@ -2181,6 +2194,151 @@ impl Drop for ResponseEndTimer {
+@@ -2015,7 +2029,10 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut
+ 
+         loop {
+             match ch.1.recv().await {
+-                Some(Data::ContentLength(_)) | Some(Data::Payload(_)) | Some(Data::Error(_)) => {},
++                Some(Data::ContentLength(_)) |
++                Some(Data::Payload(_)) |
++                Some(Data::MediaPayload(..)) |
++                Some(Data::Error(_)) => {},
+                 Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
+                 Some(Data::Cancelled) => {
+                     // The response was cancelled while the fetch was ongoing.
+@@ -2181,6 +2198,176 @@ impl Drop for ResponseEndTimer {
      }
  }
  
@@ -7263,7 +7535,19 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640b
 +        })
 +}
 +
-+// Ordinary asynchronous fetch/XHR consumes Data::Payload chunks. Preloads,
++// Limit the data waiting for the fetch target to about 512 KiB per media
++// response. Round up each chunk to also bound the number of small messages.
++const MEDIA_PAYLOAD_BLOCK: usize = 4 * 1024;
++const MEDIA_PAYLOAD_CREDITS: usize = 128;
++
++fn media_payload_credits(length: usize) -> u32 {
++    // A chunk larger than the budget takes every credit and is queued alone.
++    length
++        .div_ceil(MEDIA_PAYLOAD_BLOCK)
++        .clamp(1, MEDIA_PAYLOAD_CREDITS) as u32
++}
++
++// Ordinary asynchronous fetch/XHR consumes response chunks. Preloads,
 +// SRI, devtools and other consumers may need a complete copy after EOF.
 +fn chunk_delivery_is_enough(request: &Request, response: &Response) -> bool {
 +    !cfg!(feature = "devtools")
@@ -7340,7 +7624,20 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640b
 +
 +#[cfg(test)]
 +mod replay_tests {
-+    use super::ResponseReplay;
++    use super::{
++        MEDIA_PAYLOAD_BLOCK, MEDIA_PAYLOAD_CREDITS, ResponseReplay, media_payload_credits,
++    };
++
++    #[test]
++    fn media_payload_credits_account_for_small_and_oversized_chunks() {
++        assert_eq!(media_payload_credits(0), 1);
++        assert_eq!(media_payload_credits(MEDIA_PAYLOAD_BLOCK), 1);
++        assert_eq!(media_payload_credits(MEDIA_PAYLOAD_BLOCK + 1), 2);
++        assert_eq!(
++            media_payload_credits(usize::MAX),
++            MEDIA_PAYLOAD_CREDITS as u32
++        );
++    }
 +
 +    #[test]
 +    fn bounded_replay_frees_the_prefix_on_the_first_excess_byte() {
@@ -7361,7 +7658,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640b
  /// [HTTP network fetch](https://fetch.spec.whatwg.org/#http-network-fetch)
  #[servo_tracing::instrument(skip_all,fields(url=fetch_params.request.url().as_str()))]
  async fn http_network_fetch(
-@@ -2190,6 +2348,9 @@ async fn http_network_fetch(
+@@ -2190,6 +2377,9 @@ async fn http_network_fetch(
      context: &FetchContext,
  ) -> Response {
      let mut response_end_timer = ResponseEndTimer(Some(fetch_params.timing_info.clone()));
@@ -7371,7 +7668,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640b
  
      // Step 1: Let request be fetchParams’s request.
      let request = &mut fetch_params.request;
-@@ -2412,50 +2573,119 @@ async fn http_network_fetch(
+@@ -2412,50 +2602,158 @@ async fn http_network_fetch(
      }
      .min(pref!(network_max_content_length) as usize);
      let _ = done_sender.send(Data::ContentLength(prealloc_size));
@@ -7401,6 +7698,8 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640b
 +                generation,
 +            )
 +        });
++    let skip_media_replay =
++        || pref!(network_skip_media_replay) && encoded_media_content_type(&response.headers);
 +    let replay = if stream_only {
 +        STREAMED_RESPONSES.fetch_add(1, Ordering::Relaxed);
 +        ResponseReplay::Uncached
@@ -7410,7 +7709,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640b
 +        .compact_response_body_limit()
 +        .filter(|_| cache_admission.is_some() && chunk_delivery_is_enough(request, &response))
 +    {
-+        if pref!(network_skip_media_replay) && encoded_media_content_type(&response.headers) {
++        if skip_media_replay() {
 +            // These callers already receive the encoded bytes in chunks.
 +            // Keep one copy with the consumer and skip replay allocation.
 +            ResponseReplay::Media(0)
@@ -7420,48 +7719,85 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640b
 +    } else {
 +        ResponseReplay::Full
 +    };
++    let limit_media_payload = matches!(replay, ResponseReplay::Media(_))
++        || (matches!(replay, ResponseReplay::Uncached) && skip_media_replay());
 +    *response_body.lock() =
 +        ResponseBody::Receiving(Vec::with_capacity(replay.capacity(prealloc_size)));
++
++    let complete_response_body = response_body.clone();
++    let stream = response_stream.into_body();
++    let receive_body = async move {
++        let mut stream = std::pin::pin!(stream);
++        let budget =
++            limit_media_payload.then(|| StdArc::new(Semaphore::new(MEDIA_PAYLOAD_CREDITS)));
++        let mut replay = replay;
++        let abort = || {
++            *response_body.lock() = ResponseBody::Done(vec![]);
++            let _ = done_sender.send(Data::Cancelled);
++            std::io::Error::new(std::io::ErrorKind::Interrupted, "Fetch aborted")
++        };
  
-     spawn_task(
-         response_stream
-             .into_body()
+-    spawn_task(
+-        response_stream
+-            .into_body()
 -            .try_fold(response_body, move |response_body_accumulator, chunk| {
--                if cancellation_listener.cancelled() {
++        let receive = async {
++            while let Some(chunk) = stream.try_next().await? {
+                 if cancellation_listener.cancelled() {
 -                    *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
 -                    let _ = done_sender.send(Data::Cancelled);
 -                    return future::ready(Err(std::io::Error::new(
 -                        std::io::ErrorKind::Interrupted,
 -                        "Fetch aborted",
 -                    )));
--                }
++                    return Err(abort());
+                 }
 -                if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
 -                    body.extend_from_slice(&chunk);
 -                    let _ = done_sender.send(Data::Payload(chunk));
--                }
++                let credit = match &budget {
++                    Some(budget) => Some(
++                        budget
++                            .clone()
++                            .acquire_many_owned(media_payload_credits(chunk.len()))
++                            .await
++                            .expect("response payload budget is never closed"),
++                    ),
++                    None => None,
++                };
++                if let ResponseBody::Receiving(ref mut body) = *response_body.lock() {
++                    replay.append(body, &chunk);
++                    let payload = match credit {
++                        Some(credit) => Data::MediaPayload(chunk, StdArc::new(credit)),
++                        None => Data::Payload(chunk),
++                    };
++                    let _ = done_sender.send(payload);
+                 }
 -                future::ready(Ok(response_body_accumulator))
 -            })
 -            .and_then(move |complete_response_body| {
-+            .try_fold(
-+                (response_body, replay),
-+                move |(response_body_accumulator, mut replay), chunk| {
-+                    if cancellation_listener.cancelled() {
-+                        *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
-+                        let _ = done_sender.send(Data::Cancelled);
-+                        return future::ready(Err(std::io::Error::new(
-+                            std::io::ErrorKind::Interrupted,
-+                            "Fetch aborted",
-+                        )));
-+                    }
-+                    if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock()
-+                    {
-+                        replay.append(body, &chunk);
-+                        let _ = done_sender.send(Data::Payload(chunk));
-+                    }
-+                    future::ready(Ok((response_body_accumulator, replay)))
-+                },
-+            )
-+            .and_then(move |(complete_response_body, replay)| async move {
++            }
++            Ok(replay)
++        };
++
++        if limit_media_payload {
++            tokio::select! {
++                biased;
++                _ = cancellation_listener.wait_for_cancellation() => Err(abort()),
++                _ = done_sender.closed() => Err(std::io::Error::new(
++                    std::io::ErrorKind::Interrupted,
++                    "Fetch response target closed",
++                )),
++                result = receive => result,
++            }
++        } else {
++            receive.await
++        }
++    };
++
++    spawn_task(
++        receive_body
++            .and_then(move |replay| async move {
                  debug!("successfully finished response for {:?}", url1);
 -                let mut body = complete_response_body.lock();
 -                let mut completed_body = match *body {
@@ -7527,7 +7863,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..82f478231d5c68e93216db0b2761640b
                  #[cfg(feature = "devtools")]
                  send_response_values_to_devtools(
                      Some(headers),
-@@ -2467,7 +2697,7 @@ async fn http_network_fetch(
+@@ -2467,7 +2765,7 @@ async fn http_network_fetch(
                  );
                  timing_ptr2.set_attribute(ResourceAttribute::ResponseEnd);
                  let _ = done_sender2.send(Data::Done);
@@ -8704,7 +9040,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..0f65be6ee1db6b5d1f34b73e1e2e3c43
              PlayerEvent::MetadataUpdated(ref metadata) => {
                  element.playback_metadata_updated(cx, metadata)
 diff --git a/components/script/dom/html/embedded_content/htmlvideoelement.rs b/components/script/dom/html/embedded_content/htmlvideoelement.rs
-index a74ab804123e40c8704b27373123f75f4fa84b3d..86602de407fb9b399528e3e9cbd624540a33ecb2 100644
+index a74ab804123e40c8704b27373123f75f4fa84b3d..022bd0b4fe33f9c734dd53f40ec83122707e2a79 100644
 --- a/components/script/dom/html/embedded_content/htmlvideoelement.rs
 +++ b/components/script/dom/html/embedded_content/htmlvideoelement.rs
 @@ -32,6 +32,7 @@ use style::attr::{AttrValue, LengthOrPercentageOrAuto};
@@ -8728,7 +9064,7 @@ index a74ab804123e40c8704b27373123f75f4fa84b3d..86602de407fb9b399528e3e9cbd62454
                          SnapshotPixelFormat::BGRA,
                          alpha_mode,
 -                        frame.get_data().to_vec(),
-+                        frame.try_get_data()?.to_vec(),
++                        Arc::unwrap_or_clone(frame.try_get_data()?),
                      ))
                  } else {
                      // XXX(victor): here we only have the GL texture ID.

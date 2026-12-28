@@ -9654,10 +9654,11 @@ dependencies = [
 
 [[package]]
 name = "webrust2-mse"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "euclid",
  "gstreamer",
+ "ipc-channel",
  "rustls",
  "serde",
  "serde_json",

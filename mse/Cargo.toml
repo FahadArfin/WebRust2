@@ -1,6 +1,6 @@
 [package]
 name = "webrust2-mse"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 rust-version = "1.101"
 publish = false
@@ -34,6 +34,8 @@ url = "2.5"
 winit = "0.30.13"
 
 [target.'cfg(windows)'.dependencies]
+# Use process-local channels for the MSE host so AppContainer launches need no named pipes.
+ipc-channel = { version = "=0.23.2", features = ["force-inprocess"] }
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_Performance"] }
 
 [profile.dev]
