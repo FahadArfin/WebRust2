@@ -1763,10 +1763,10 @@ index 0000000000000000000000000000000000000000..42b8161ff186fdd0dd5399c1c61d0141
 +}
 diff --git a/components/media/backends/gstreamer/mse_probe.rs b/components/media/backends/gstreamer/mse_probe.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e8d2090856618ca155f298847b8c9f422edbdd41
+index 0000000000000000000000000000000000000000..60c44e2e3404b09836fb5affa6209dd8ad7eaa74
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse_probe.rs
-@@ -0,0 +1,164 @@
+@@ -0,0 +1,181 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -1816,6 +1816,23 @@ index 0000000000000000000000000000000000000000..e8d2090856618ca155f298847b8c9f42
 +#[cfg(all(windows, feature = "angle-interop"))]
 +pub(crate) fn fixture_upload() -> bool {
 +    FIXTURE_UPLOAD.load(Ordering::Relaxed)
++}
++
++#[cfg(all(windows, feature = "angle-interop"))]
++pub(crate) static DIRECT_UNLOCKS: AtomicU64 = AtomicU64::new(0);
++#[cfg(all(windows, feature = "angle-interop"))]
++pub(crate) static LOCAL_COPIES: AtomicU64 = AtomicU64::new(0);
++#[cfg(all(windows, feature = "angle-interop"))]
++pub(crate) static DIRECT_FALLBACKS: AtomicU64 = AtomicU64::new(0);
++
++#[cfg(all(windows, feature = "angle-interop"))]
++pub(crate) fn angle_observation_enabled() -> bool {
++    ACTIVE.load(Ordering::Relaxed)
++}
++
++#[cfg(all(windows, feature = "angle-interop"))]
++pub fn angle_texture_counts() -> [u64; 3] {
++    [&DIRECT_UNLOCKS, &LOCAL_COPIES, &DIRECT_FALLBACKS].map(|counter| counter.load(Ordering::Relaxed))
 +}
 +
 +pub fn counts() -> [u64; 5] {
@@ -2796,10 +2813,10 @@ index 0000000000000000000000000000000000000000..4dd994aca3112916c935bd8fbb34c188
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/bridge.rs b/components/media/backends/gstreamer/render/interop/angle/bridge.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..49454cf13029819bc01e6f7fafdc2dd09c8fc57f
+index 0000000000000000000000000000000000000000..0b94f8c0702fbb4fa6b8e7fe70d122f1d92cdb68
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/angle/bridge.rs
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,299 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -2908,13 +2925,37 @@ index 0000000000000000000000000000000000000000..49454cf13029819bc01e6f7fafdc2dd0
 +        .then_some(desc)
 +}
 +
-+/// Copies keyed producer frames into a private texture on ANGLE's D3D11 device.
++/// Share one bounded producer texture with ANGLE's D3D11 device.
 +pub(super) struct Bridge {
 +    mutex: ComPtr<IDXGIKeyedMutex>,
 +    shared: ComPtr<ID3D11Texture2D>,
-+    local: ComPtr<ID3D11Texture2D>,
 +    context: ComPtr<ID3D11DeviceContext>,
 +    device: ComPtr<ID3D11Device1>,
++    desc: D3D11_TEXTURE2D_DESC,
++    acquired: bool,
++}
++
++pub(super) struct LocalTexture(ComPtr<ID3D11Texture2D>);
++
++impl LocalTexture {
++    pub(super) fn texture(&self) -> *mut ID3D11Texture2D {
++        self.0.as_ptr()
++    }
++}
++
++#[derive(Clone, Copy)]
++pub(super) enum Frame {
++    Updated,
++    Cached,
++}
++
++impl Frame {
++    fn acquire_key(self) -> u64 {
++        match self {
++            Self::Updated => CONSUMER_KEY,
++            Self::Cached => PRODUCER_KEY,
++        }
++    }
 +}
 +
 +impl Bridge {
@@ -2937,12 +2978,11 @@ index 0000000000000000000000000000000000000000..49454cf13029819bc01e6f7fafdc2dd0
 +            return None;
 +        }
 +
-+        let mut desc = shared_desc(producer_texture)?;
++        let desc = shared_desc(producer_texture)?;
 +        let device = query::<ID3D11Device1>(consumer)?;
 +        let resource = query::<IDXGIResource1>(producer_texture)?;
 +        let mut handle = null_mut();
 +        let mut shared = null_mut();
-+        let mut local = null_mut();
 +        let mut context = null_mut();
 +        // SAFETY: Both devices share an adapter. The checked resource was created with
 +        // the NT-handle and keyed-mutex flags. Successful calls transfer owned handles
@@ -2976,26 +3016,36 @@ index 0000000000000000000000000000000000000000..49454cf13029819bc01e6f7fafdc2dd0
 +            }
 +            let mutex = query::<IDXGIKeyedMutex>(shared.as_ref())?;
 +
-+            desc.MiscFlags = 0;
-+            if device.as_ref().CreateTexture2D(&desc, null(), &mut local) != S_OK {
-+                return None;
-+            }
-+            let local = ComPtr::from_raw(local)?;
 +            device.as_ref().GetImmediateContext(&mut context);
 +            let context = ComPtr::from_raw(context)?;
 +            Some(Self {
 +                mutex,
 +                shared,
-+                local,
 +                context,
 +                device,
++                desc,
++                acquired: false,
 +            })
 +        }
 +    }
 +
-+    /// Borrow the private texture for EGLImage import. Keep the bridge alive while using it.
-+    pub(super) fn texture(&self) -> *mut ID3D11Texture2D {
-+        self.local.as_ptr()
++    /// Borrow the opened texture while the bridge lives. Access requires an acquired key.
++    pub(super) fn shared_texture(&self) -> *mut ID3D11Texture2D {
++        debug_assert!(self.acquired);
++        self.shared.as_ptr()
++    }
++
++    pub(super) fn local_texture(&self) -> Option<LocalTexture> {
++        let mut desc = self.desc;
++        desc.MiscFlags = 0;
++        let mut local = null_mut();
++        // SAFETY: The checked descriptor and output pointer are valid for this live device.
++        unsafe {
++            if self.device.as_ref().CreateTexture2D(&desc, null(), &mut local) != S_OK {
++                return None;
++            }
++            ComPtr::from_raw(local).map(LocalTexture)
++        }
 +    }
 +
 +    pub(super) fn device_is_live(&self) -> bool {
@@ -3003,34 +3053,75 @@ index 0000000000000000000000000000000000000000..49454cf13029819bc01e6f7fafdc2dd0
 +        unsafe { self.device.as_ref().GetDeviceRemovedReason() == S_OK }
 +    }
 +
-+    /// Copy after the producer releases key 1, including before first sampling.
-+    /// Discard this bridge and its producer surface if the transfer fails.
-+    pub(super) fn update(&self) -> bool {
-+        // SAFETY: Both compatible textures belong to this immediate context's device.
-+        // ANGLE operations on that context are ordered with the copy on the render thread.
-+        unsafe {
-+            // Timeout and abandoned waits are non-negative HRESULTs.
-+            if self
-+                .mutex
++    pub(super) fn acquire(&mut self, frame: Frame) -> bool {
++        if self.acquired || !self.device_is_live() {
++            return false;
++        }
++        // SAFETY: The bridge owns the mutex. Only S_OK transfers ownership.
++        self.acquired = unsafe {
++            self.mutex
 +                .as_ref()
-+                .AcquireSync(CONSUMER_KEY, ACQUIRE_TIMEOUT_MS)
-+                != S_OK
-+            {
-+                return false;
-+            }
++                .AcquireSync(frame.acquire_key(), ACQUIRE_TIMEOUT_MS)
++                == S_OK
++        };
++        self.acquired
++    }
++
++    /// All commands that sample the shared resource must be submitted before release.
++    pub(super) fn release(&mut self) -> bool {
++        if !std::mem::take(&mut self.acquired) {
++            return false;
++        }
++        // SAFETY: This bridge acquired the mutex. A failed release retires both resources.
++        unsafe { self.mutex.as_ref().ReleaseSync(PRODUCER_KEY) == S_OK && self.device_is_live() }
++    }
++
++    pub(super) fn copy_to(&mut self, local: &LocalTexture) -> bool {
++        if !self.acquired {
++            return false;
++        }
++        // SAFETY: Both compatible textures belong to this immediate context's device.
++        // Only this module supplies textures allocated by this bridge. ANGLE and the
++        // copy are ordered on this render thread, and the shared source is acquired.
++        unsafe {
 +            self.context
 +                .as_ref()
-+                .CopyResource(self.local.as_ptr().cast(), self.shared.as_ptr().cast());
-+            self.mutex.as_ref().ReleaseSync(PRODUCER_KEY) == S_OK && self.device_is_live()
++                .CopyResource(local.texture().cast(), self.shared.as_ptr().cast());
 +        }
++        self.release()
++    }
++}
++
++impl Drop for Bridge {
++    fn drop(&mut self) {
++        // The texture owner drops first. No producer can reuse a surface
++        // while the owning LockedTexture is being dropped.
++        if self.acquired {
++            // SAFETY: This immediate context remains owned and is accessed
++            // only on the render thread. Submit outstanding work before release.
++            unsafe { self.context.as_ref().Flush() };
++            let _ = self.release();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{CONSUMER_KEY, Frame, PRODUCER_KEY};
++
++    #[test]
++    fn same_frame_reacquires_the_key_returned_to_the_producer() {
++        assert_eq!(Frame::Updated.acquire_key(), CONSUMER_KEY);
++        assert_eq!(Frame::Cached.acquire_key(), PRODUCER_KEY);
++        assert_ne!(Frame::Updated.acquire_key(), Frame::Cached.acquire_key());
 +    }
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/image.rs b/components/media/backends/gstreamer/render/interop/angle/image.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3ee8f53728646ef12ffcc257a570deb49e4bebb7
+index 0000000000000000000000000000000000000000..7394bb6221fd2e9723c3c8fd2287be9e2c10d857
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/angle/image.rs
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,343 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -3070,6 +3161,7 @@ index 0000000000000000000000000000000000000000..3ee8f53728646ef12ffcc257a570deb4
 +
 +#[derive(Clone, Copy)]
 +struct Egl {
++    module: HMODULE,
 +    current_display: unsafe extern "system" fn() -> Handle,
 +    current_context: unsafe extern "system" fn() -> Handle,
 +    get_error: unsafe extern "system" fn() -> i32,
@@ -3107,6 +3199,8 @@ index 0000000000000000000000000000000000000000..3ee8f53728646ef12ffcc257a570deb4
 +    }};
 +}
 +
++pub(super) mod pbuffer;
++
 +// ANGLE owns the queried strings. Inspect each one before making another call.
 +unsafe fn has_extension(extensions: *const c_char, name: &[u8]) -> bool {
 +    !extensions.is_null()
@@ -3120,6 +3214,7 @@ index 0000000000000000000000000000000000000000..3ee8f53728646ef12ffcc257a570deb4
 +    fn load(module: HMODULE) -> Option<Self> {
 +        let address = |name| exported_address(module, name);
 +        Some(Self {
++            module,
 +            current_display: function!(address(c"eglGetCurrentDisplay")),
 +            current_context: function!(address(c"eglGetCurrentContext")),
 +            get_error: function!(address(c"eglGetError")),
@@ -3134,10 +3229,11 @@ index 0000000000000000000000000000000000000000..3ee8f53728646ef12ffcc257a570deb4
 +        (!address.is_null()).then_some(address)
 +    }
 +
-+    fn report_error(&self, operation: &str) {
++    fn report_error(&self, operation: &str) -> i32 {
 +        // SAFETY: eglGetError reads this thread's EGL error state.
 +        let error = unsafe { (self.get_error)() };
 +        log::debug!("ANGLE {operation} failed with EGL error {error:#x}");
++        error
 +    }
 +
 +    fn query_device(&self, display: Handle) -> Option<NonNull<ID3D11Device>> {
@@ -3369,32 +3465,313 @@ index 0000000000000000000000000000000000000000..3ee8f53728646ef12ffcc257a570deb4
 +        }
 +    }
 +}
-diff --git a/components/media/backends/gstreamer/render/interop/angle/mod.rs b/components/media/backends/gstreamer/render/interop/angle/mod.rs
+diff --git a/components/media/backends/gstreamer/render/interop/angle/image/pbuffer.rs b/components/media/backends/gstreamer/render/interop/angle/image/pbuffer.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..e3d03f21d527595540692a618e4da2f935aacdc7
+index 0000000000000000000000000000000000000000..058a954839d72effd86bf024438b2a3dcf0130c0
 --- /dev/null
-+++ b/components/media/backends/gstreamer/render/interop/angle/mod.rs
-@@ -0,0 +1,83 @@
++++ b/components/media/backends/gstreamer/render/interop/angle/image/pbuffer.rs
+@@ -0,0 +1,257 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 +
-+//! Share only a keyed, GPU-only copy. The compositor consumes it into its
-+//! own device-local texture, so no mutex is held while a frame is drawn.
++//! Bind the opened keyed texture through an ANGLE pbuffer. The bundled
++//! D3D11 backend invalidates cached SRV bindings on eglReleaseTexImage.
++
++use std::ffi::c_void;
++use std::mem;
++use std::ptr::{NonNull, null_mut};
++
++use winapi::um::d3d11::ID3D11Texture2D;
++
++use super::{
++    Context, EGL_EXTENSIONS, EGL_NONE, EGL_TRUE, GL_CLAMP_TO_EDGE, GL_LINEAR, GL_TEXTURE_2D,
++    GL_TEXTURE_BINDING_2D, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S,
++    GL_TEXTURE_WRAP_T, Handle, exported_address, has_extension,
++};
++
++const EGL_ALPHA_SIZE: i32 = 0x3021;
++const EGL_BLUE_SIZE: i32 = 0x3022;
++const EGL_GREEN_SIZE: i32 = 0x3023;
++const EGL_RED_SIZE: i32 = 0x3024;
++const EGL_DEPTH_SIZE: i32 = 0x3025;
++const EGL_STENCIL_SIZE: i32 = 0x3026;
++const EGL_SAMPLES: i32 = 0x3031;
++const EGL_SURFACE_TYPE: i32 = 0x3033;
++const EGL_BIND_TO_TEXTURE_RGBA: i32 = 0x303A;
++const EGL_RENDERABLE_TYPE: i32 = 0x3040;
++const EGL_OPENGL_ES2_BIT: i32 = 0x0004;
++const EGL_PBUFFER_BIT: i32 = 0x0001;
++const EGL_BAD_MATCH: i32 = 0x3009;
++const EGL_BAD_PARAMETER: i32 = 0x300C;
++const EGL_TEXTURE_RGBA: i32 = 0x305E;
++const EGL_TEXTURE_2D: i32 = 0x305F;
++const EGL_TEXTURE_FORMAT: i32 = 0x3080;
++const EGL_TEXTURE_TARGET: i32 = 0x3081;
++const EGL_BACK_BUFFER: i32 = 0x3084;
++const EGL_D3D_TEXTURE_ANGLE: u32 = 0x33A3;
++
++const CONFIG_COMPONENTS: [(i32, i32); 7] = [
++    (EGL_RED_SIZE, 8),
++    (EGL_GREEN_SIZE, 8),
++    (EGL_BLUE_SIZE, 8),
++    (EGL_ALPHA_SIZE, 8),
++    (EGL_DEPTH_SIZE, 0),
++    (EGL_STENCIL_SIZE, 0),
++    (EGL_SAMPLES, 0),
++];
++
++type ChooseConfig = unsafe extern "system" fn(Handle, *const i32, *mut Handle, i32, *mut i32) -> u32;
++type GetConfigAttrib = unsafe extern "system" fn(Handle, Handle, i32, *mut i32) -> u32;
++type CreatePbuffer = unsafe extern "system" fn(Handle, u32, Handle, Handle, *const i32) -> Handle;
++type DestroySurface = unsafe extern "system" fn(Handle, Handle) -> u32;
++type BindTexImage = unsafe extern "system" fn(Handle, Handle, i32) -> u32;
++
++pub(in super::super) struct Pbuffer {
++    context: Context,
++    surface: NonNull<std::ffi::c_void>,
++    id: u32,
++    destroy: DestroySurface,
++    bind: BindTexImage,
++    release: BindTexImage,
++    bound: bool,
++    poisoned: bool,
++}
++
++impl Pbuffer {
++    /// # Safety
++    /// The bridge holds the key for this BGRA D3D11 texture from the current
++    /// context's device. Keep the bridge alive for this pbuffer's lifetime.
++    pub(in super::super) unsafe fn new(
++        context: Context,
++        texture: *mut ID3D11Texture2D,
++    ) -> Option<Self> {
++        if !context.is_current() {
++            return None;
++        }
++        let display = context.display.as_ptr();
++        // SAFETY: The display is current and owns this extension string.
++        let supported = unsafe {
++            has_extension(
++                (context.egl.query_string)(display, EGL_EXTENSIONS),
++                b"EGL_ANGLE_d3d_texture_client_buffer",
++            )
++        };
++        if !supported {
++            return None;
++        }
++        let address = |name| exported_address(context.egl.module, name);
++        let choose: ChooseConfig = function!(address(c"eglChooseConfig"));
++        let get_attrib: GetConfigAttrib = function!(address(c"eglGetConfigAttrib"));
++        let create: CreatePbuffer = function!(address(c"eglCreatePbufferFromClientBuffer"));
++        let destroy: DestroySurface = function!(address(c"eglDestroySurface"));
++        let bind: BindTexImage = function!(address(c"eglBindTexImage"));
++        let release: BindTexImage = function!(address(c"eglReleaseTexImage"));
++
++        #[rustfmt::skip]
++        let config_attributes = [
++            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
++            EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
++            EGL_BIND_TO_TEXTURE_RGBA, EGL_TRUE,
++            EGL_RED_SIZE, 8,
++            EGL_GREEN_SIZE, 8,
++            EGL_BLUE_SIZE, 8,
++            EGL_ALPHA_SIZE, 8,
++            EGL_NONE,
++        ];
++        let mut configs = [null_mut(); 64];
++        let mut count = 0;
++        // SAFETY: The list terminates with EGL_NONE and both outputs are sized.
++        if unsafe {
++            choose(
++                display,
++                config_attributes.as_ptr(),
++                configs.as_mut_ptr(),
++                configs.len() as i32,
++                &mut count,
++            )
++        } == 0
++        {
++            context.egl.report_error("eglChooseConfig");
++            return None;
++        }
++        let config = configs
++            .get(..usize::try_from(count).ok()?)?
++            .iter()
++            .copied()
++            .find(|&config| {
++                !config.is_null()
++                    && CONFIG_COMPONENTS.iter().all(|&(attribute, required)| {
++                        let mut value = 0;
++                        // SAFETY: This config came from the current display's enumeration.
++                        let ok = unsafe { get_attrib(display, config, attribute, &mut value) };
++                        ok != 0 && value == required
++                    })
++            })?;
++
++        let attributes = [
++            EGL_TEXTURE_FORMAT,
++            EGL_TEXTURE_RGBA,
++            EGL_TEXTURE_TARGET,
++            EGL_TEXTURE_2D,
++            EGL_NONE,
++        ];
++        // SAFETY: Validated texture, live config, and EGL_NONE-terminated attributes.
++        let surface = unsafe {
++            create(
++                display,
++                EGL_D3D_TEXTURE_ANGLE,
++                texture.cast(),
++                config,
++                attributes.as_ptr(),
++            )
++        };
++        let Some(surface) = NonNull::new(surface) else {
++            context.egl.report_error("eglCreatePbufferFromClientBuffer");
++            return None;
++        };
++        let mut pbuffer = Self {
++            context,
++            surface,
++            id: 0,
++            destroy,
++            bind,
++            release,
++            bound: false,
++            poisoned: false,
++        };
++        let gl = &context.gl;
++        let mut previous = 0;
++        // SAFETY: The original GLES context is current. Each query has one output.
++        unsafe {
++            (gl.get_integer)(GL_TEXTURE_BINDING_2D, &mut previous);
++            (gl.gen_textures)(1, &mut pbuffer.id);
++            if pbuffer.id != 0 {
++                (gl.bind_texture)(GL_TEXTURE_2D, pbuffer.id);
++                (gl.texture_parameter)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++                (gl.texture_parameter)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++                (gl.texture_parameter)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++                (gl.texture_parameter)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++                (gl.bind_texture)(GL_TEXTURE_2D, previous as u32);
++            }
++        }
++        (gl.succeeded("configure pbuffer texture") && pbuffer.id != 0).then_some(pbuffer)
++    }
++
++    pub(in super::super) fn id(&self) -> u32 {
++        self.id
++    }
++
++    pub(in super::super) fn bind(&mut self) -> bool {
++        if self.bound || self.poisoned || !self.context.is_current() {
++            return false;
++        }
++        let gl = &self.context.gl;
++        let mut previous = 0;
++        // SAFETY: The owning context is current and the shared texture is acquired.
++        unsafe {
++            (gl.get_integer)(GL_TEXTURE_BINDING_2D, &mut previous);
++            (gl.bind_texture)(GL_TEXTURE_2D, self.id);
++        }
++        if gl.succeeded("bind pbuffer texture name") {
++            // SAFETY: The current context has the owned 2D texture bound
++            // and is holding the pbuffer's keyed native resource.
++            self.bound = unsafe {
++                (self.bind)(self.context.display.as_ptr(), self.surface.as_ptr(), EGL_BACK_BUFFER)
++            } != 0;
++            if !self.bound {
++                // An internal EGL failure can leave a partially attached texture.
++                // Retire these EGL objects with the context in this case.
++                let error = self.context.egl.report_error("eglBindTexImage");
++                self.poisoned = !matches!(error, EGL_BAD_MATCH | EGL_BAD_PARAMETER);
++            }
++        }
++        // SAFETY: Restore the texture binding on the same current context.
++        unsafe { (gl.bind_texture)(GL_TEXTURE_2D, previous as u32) };
++        gl.succeeded("restore texture binding") && self.bound
++    }
++
++    pub(in super::super) fn detach(&mut self) -> bool {
++        if !self.bound {
++            return !self.poisoned;
++        }
++        if !self.context.is_current() {
++            return false;
++        }
++        // SAFETY: The pbuffer is bound in its original context. Detach while keyed.
++        let released = unsafe {
++            (self.release)(self.context.display.as_ptr(), self.surface.as_ptr(), EGL_BACK_BUFFER)
++        } != 0;
++        if !released {
++            self.poisoned = true;
++            self.context.egl.report_error("eglReleaseTexImage");
++        }
++        self.bound = false;
++        released
++    }
++}
++
++impl Drop for Pbuffer {
++    fn drop(&mut self) {
++        if !self.context.is_current() || !self.detach() {
++            log::debug!("Retired ANGLE pbuffer with its EGL context");
++            return;
++        }
++        // SAFETY: This current context owns the detached texture and its pbuffer.
++        unsafe {
++            if self.id != 0 {
++                (self.context.gl.delete_textures)(1, &self.id);
++            }
++            if (self.destroy)(self.context.display.as_ptr(), self.surface.as_ptr()) == 0 {
++                self.context.egl.report_error("eglDestroySurface");
++            }
++        }
++    }
++}
+diff --git a/components/media/backends/gstreamer/render/interop/angle/mod.rs b/components/media/backends/gstreamer/render/interop/angle/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cd50c476134d411ece958a9ddd374d4e1e005680
+--- /dev/null
++++ b/components/media/backends/gstreamer/render/interop/angle/mod.rs
+@@ -0,0 +1,206 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Share a keyed, GPU-only producer copy with the compositor. The default
++//! path copies into a private EGLImage. The opt-in pbuffer path samples the
++//! opened texture while keyed and detaches it before returning the key.
 +mod bridge;
 +mod image;
 +
++use std::ffi::OsStr;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++
 +use super::surface::Surface;
 +use crate::mse_probe;
++use bridge::{Bridge, Frame, LocalTexture};
++use image::pbuffer::Pbuffer;
++use image::{Context, Image};
 +
-+// Drop the EGL image before its backing texture, then the shared source.
++static DIRECT_REQUESTED: OnceLock<bool> = OnceLock::new();
++static DIRECT_DISABLED: AtomicBool = AtomicBool::new(false);
++use crate::mse_probe::{DIRECT_FALLBACKS, DIRECT_UNLOCKS, LOCAL_COPIES};
++
++enum Texture {
++    Direct(Pbuffer),
++    Copied(Image, LocalTexture),
++}
++
++// Drop the EGL binding before its backing texture, then the shared source.
 +// All operations including cleanup run on the compositor's GL thread.
 +pub(super) struct LockedTexture {
-+    image: image::Image,
-+    bridge: bridge::Bridge,
++    texture: Texture,
++    bridge: Bridge,
 +    surface: Surface,
-+    context: image::Context,
++    context: Context,
 +    locked: bool,
++    retired: bool,
 +}
 +
 +fn failed<T>(reason: &'static str) -> Option<T> {
@@ -3402,60 +3779,165 @@ index 0000000000000000000000000000000000000000..e3d03f21d527595540692a618e4da2f9
 +    None
 +}
 +
-+pub(super) fn lock(surface: Surface) -> Option<LockedTexture> {
-+    let context = image::Context::current().or_else(|| failed("angle-context"))?;
-+    // SAFETY: The current display owns the device. The surface and current
-+    // context stay live throughout bridge creation and EGL image import.
-+    let bridge = unsafe { bridge::Bridge::new(&surface, context.device()) }
-+        .or_else(|| failed("angle-bridge"))?;
-+    if !bridge.update() {
++fn direct_requested() -> bool {
++    *DIRECT_REQUESTED.get_or_init(|| {
++        std::env::var_os("WEBRUST2_ANGLE_DIRECT").as_deref() == Some(OsStr::new("1"))
++    })
++}
++
++fn record_count(counter: &AtomicU64, name: &str) {
++    if mse_probe::angle_observation_enabled() {
++        let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
++        if direct_requested() && (count == 1 || count % 120 == 0) {
++            log::info!("WebRust2 ANGLE {name}={count}");
++        }
++    }
++}
++
++fn disable_direct(reason: &str) {
++    DIRECT_DISABLED.store(true, Ordering::Relaxed);
++    record_count(&DIRECT_FALLBACKS, "direct_fallbacks");
++    log::info!("WebRust2 ANGLE direct texture path retired after {reason}");
++}
++
++fn copied_texture(
++    context: Context,
++    bridge: &mut Bridge,
++    acquire: Option<Frame>,
++) -> Option<Texture> {
++    let local = bridge.local_texture().or_else(|| failed("angle-local-texture"))?;
++    if acquire.is_some_and(|frame| !bridge.acquire(frame)) || !bridge.copy_to(&local) {
 +        return failed("angle-copy");
 +    }
-+    // SAFETY: The bridge owns the initialized texture on this display's
-+    // device and outlives the image via the field declaration order.
-+    let image = unsafe { context.import(bridge.texture()) }.or_else(|| failed("angle-image"))?;
++    record_count(&LOCAL_COPIES, "local_copies");
++    // SAFETY: The initialized texture is on this context's device and is kept
++    // alive until after the EGLImage is dropped.
++    let image = unsafe { context.import(local.texture()) }.or_else(|| failed("angle-image"))?;
++    Some(Texture::Copied(image, local))
++}
++
++pub(super) fn lock(surface: Surface) -> Option<LockedTexture> {
++    let context = Context::current().or_else(|| failed("angle-context"))?;
++    // SAFETY: The current display owns the device. The surface and current
++    // context stay live throughout bridge creation and EGL image import.
++    let mut bridge = unsafe { Bridge::new(&surface, context.device()) }
++        .or_else(|| failed("angle-bridge"))?;
++    let texture = if direct_requested() && !DIRECT_DISABLED.load(Ordering::Relaxed) {
++        if !bridge.acquire(Frame::Updated) {
++            disable_direct("key acquisition");
++            return failed("angle-direct-acquire");
++        }
++        // SAFETY: This ANGLE device owns the opened texture and the consumer
++        // key is held. The pbuffer is dropped before the bridge and surface.
++        match unsafe { Pbuffer::new(context, bridge.shared_texture()) } {
++            Some(mut pbuffer) => {
++                if pbuffer.bind() {
++                    Texture::Direct(pbuffer)
++                } else {
++                    disable_direct("texture binding");
++                    if !pbuffer.detach() {
++                        return failed("angle-direct-binding");
++                    }
++                    copied_texture(context, &mut bridge, None)?
++                }
++            },
++            None => {
++                disable_direct("pbuffer setup");
++                copied_texture(context, &mut bridge, None)?
++            },
++        }
++    } else {
++        copied_texture(context, &mut bridge, Some(Frame::Updated))?
++    };
 +    Some(LockedTexture {
-+        image,
++        texture,
 +        bridge,
 +        surface,
 +        context,
 +        locked: true,
++        retired: false,
 +    })
 +}
 +
 +impl LockedTexture {
 +    pub(super) fn id(&self) -> u32 {
-+        self.image.id()
++        match &self.texture {
++            Texture::Direct(pbuffer) => pbuffer.id(),
++            Texture::Copied(image, _) => image.id(),
++        }
 +    }
 +
 +    pub(super) fn reusable(&self) -> Option<&Surface> {
-+        (!self.locked && self.context.is_current()).then_some(&self.surface)
++        (!self.locked && !self.retired && self.context.is_current()).then_some(&self.surface)
 +    }
 +
 +    pub(super) fn unlock(&mut self) -> bool {
 +        if !self.locked || !self.context.flush() {
 +            return false;
 +        }
++        if let Texture::Direct(pbuffer) = &mut self.texture {
++            // eglReleaseTexImage invalidates ANGLE's cached SRV bindings.
++            // DXGI then unbinds the native view as it releases the key.
++            if !pbuffer.detach() || !self.bridge.release() {
++                disable_direct("texture release");
++                return false;
++            }
++            record_count(&DIRECT_UNLOCKS, "direct_unlocks");
++        }
 +        self.locked = false;
 +        true
 +    }
 +
 +    pub(super) fn relock(&mut self) -> bool {
-+        if self.locked || !self.context.is_current() || !self.bridge.update() {
-+            mse_probe::record_transfer_error("angle-refresh");
-+            return false;
-+        }
-+        self.locked = true;
-+        true
++        self.relock_frame(Frame::Updated)
 +    }
 +
-+    /// Sample the same private texture again without changing either GPU resource.
++    /// Sample the same frame again. Only a direct binding reacquires the key.
 +    pub(super) fn relock_cached(&mut self) -> bool {
++        self.relock_frame(Frame::Cached)
++    }
++
++    fn relock_frame(&mut self, frame: Frame) -> bool {
 +        if self.reusable().is_none() || !self.bridge.device_is_live() {
 +            return false;
 +        }
-+        self.locked = true;
-+        true
++        let ready = match (&mut self.texture, frame) {
++            (Texture::Copied(..), Frame::Cached) => true,
++            (Texture::Copied(_, local), Frame::Updated) => {
++                let copied = self.bridge.acquire(frame) && self.bridge.copy_to(local);
++                if copied {
++                    record_count(&LOCAL_COPIES, "local_copies");
++                }
++                copied
++            },
++            (Texture::Direct(pbuffer), _) => {
++                if !self.bridge.acquire(frame) {
++                    disable_direct("key acquisition");
++                    false
++                } else if !DIRECT_DISABLED.load(Ordering::Relaxed) && pbuffer.bind() {
++                    true
++                } else if !pbuffer.detach() {
++                    disable_direct("texture binding");
++                    false
++                } else {
++                    if !DIRECT_DISABLED.load(Ordering::Relaxed) {
++                        disable_direct("texture binding");
++                    }
++                    if let Some(copied) = copied_texture(self.context, &mut self.bridge, None) {
++                        self.texture = copied;
++                        true
++                    } else {
++                        false
++                    }
++                }
++            },
++        };
++        self.locked = ready;
++        self.retired = !ready;
++        if !ready {
++            mse_probe::record_transfer_error("angle-refresh");
++        }
++        ready
 +    }
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/gles_upload.rs b/components/media/backends/gstreamer/render/interop/gles_upload.rs
@@ -4835,10 +5317,10 @@ index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..b45fe3fb4ead273465cc041a6491eb21
          }
 diff --git a/components/media/media-thread/native_video.rs b/components/media/media-thread/native_video.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8503b2fa828e60ef847eb1beab5db23b667ec10f
+index 0000000000000000000000000000000000000000..9c3a0184412e0fb1c0480b87e4090aa68d34c39a
 --- /dev/null
 +++ b/components/media/media-thread/native_video.rs
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,393 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -4930,7 +5412,7 @@ index 0000000000000000000000000000000000000000..8503b2fa828e60ef847eb1beab5db23b
 +    texture: Box<dyn NativeVideoLock>,
 +    // Retain the registration until the matching unlock, even if the page
 +    // navigates or swaps dimensions while WebRender is drawing.
-+    _slot: Arc<Slot>,
++    slot: Arc<Slot>,
 +    size: Size2D<i32>,
 +    generation: u64,
 +    depth: u32,
@@ -4938,10 +5420,21 @@ index 0000000000000000000000000000000000000000..8503b2fa828e60ef847eb1beab5db23b
 +
 +struct IdleTexture {
 +    id: u64,
++    slot: Weak<Slot>,
 +    size: Size2D<i32>,
 +    generation: u64,
 +    native: Box<dyn std::any::Any>,
 +}
++
++impl IdleTexture {
++    fn is_current(&self) -> bool {
++        self.slot
++            .upgrade()
++            .is_some_and(|slot| slot.frame.lock().unwrap().generation == self.generation)
++    }
++}
++
++const MAX_IDLE_TEXTURES: usize = 3;
 +
 +struct Handler {
 +    registry: Arc<Registry>,
@@ -4952,6 +5445,33 @@ index 0000000000000000000000000000000000000000..8503b2fa828e60ef847eb1beab5db23b
 +}
 +
 +impl Handler {
++    fn eviction_index(&self) -> usize {
++        self.idle
++            .iter()
++            .position(|item| !item.is_current())
++            .unwrap_or(0)
++    }
++
++    fn take_idle(&mut self, id: u64, size: Size2D<i32>) -> Option<IdleTexture> {
++        let index = self
++            .idle
++            .iter()
++            .rposition(|item| item.id == id && item.size == size)
++            .or_else(|| {
++                self.idle
++                    .iter()
++                    .rposition(|item| item.size == size && !item.is_current())
++            })
++            .or_else(|| {
++                // A full cache can reuse the entry it would evict on insertion.
++                // Otherwise, keep each live generation available to its slot.
++                (self.idle.len() == MAX_IDLE_TEXTURES)
++                    .then(|| self.eviction_index())
++                    .filter(|&index| self.idle[index].size == size)
++            })?;
++        Some(self.idle.remove(index))
++    }
++
 +    fn acquire(&mut self, id: u64) -> Option<(u32, Size2D<i32>)> {
 +        if let Some(locked) = self.locked.get_mut(&id) {
 +            locked.depth = locked.depth.checked_add(1)?;
@@ -4960,22 +5480,19 @@ index 0000000000000000000000000000000000000000..8503b2fa828e60ef847eb1beab5db23b
 +        let slot = self.registry.frames.lock().unwrap().get(&id)?.upgrade()?;
 +        let FrameSnapshot { frame, generation } = slot.frame.lock().unwrap().clone();
 +        let size = Size2D::new(frame.get_width(), frame.get_height());
-+        let idle = self
-+            .idle
-+            .iter()
-+            .rposition(|item| item.id == id && item.size == size)
-+            .or_else(|| self.idle.iter().rposition(|item| item.size == size))
-+            .map(|index| self.idle.remove(index));
 +        // The external image ID stays stable as new frames arrive. Capture its
 +        // generation with the sample and preserve it through the matching unlock.
-+        let reuse = idle.map(|item| (item.native, item.id == id && item.generation == generation));
-+        let texture = frame.native_surface()?.lock(reuse)?;
++        let surface = frame.native_surface()?;
++        let reuse = self
++            .take_idle(id, size)
++            .map(|item| (item.native, item.id == id && item.generation == generation));
++        let texture = surface.lock(reuse)?;
 +        let name = texture.name();
 +        self.locked.insert(
 +            id,
 +            Locked {
 +                texture,
-+                _slot: slot,
++                slot,
 +                size,
 +                generation,
 +                depth: 1,
@@ -5004,11 +5521,13 @@ index 0000000000000000000000000000000000000000..8503b2fa828e60ef847eb1beab5db23b
 +                if let Some(finished) = self.locked.remove(&id)
 +                    && let Some(native) = finished.texture.recycle()
 +                {
-+                    if self.idle.len() >= 3 {
-+                        self.idle.remove(0);
++                    if self.idle.len() == MAX_IDLE_TEXTURES {
++                        let index = self.eviction_index();
++                        self.idle.remove(index);
 +                    }
 +                    self.idle.push(IdleTexture {
 +                        id,
++                        slot: Arc::downgrade(&finished.slot),
 +                        size: finished.size,
 +                        generation: finished.generation,
 +                        native,
@@ -5028,9 +5547,172 @@ index 0000000000000000000000000000000000000000..8503b2fa828e60ef847eb1beab5db23b
 +    let handler = Box::new(Handler {
 +        registry,
 +        locked: HashMap::new(),
-+        idle: Vec::with_capacity(3),
++        idle: Vec::with_capacity(MAX_IDLE_TEXTURES),
 +    });
 +    handlers.set_handler(handler, WebRenderImageHandlerType::Media);
++}
++
++#[cfg(test)]
++mod tests {
++    use std::any::Any;
++
++    use servo_media::player::video::NativeVideoSurface;
++
++    use super::*;
++
++    struct TestTexture(u32);
++
++    impl NativeVideoLock for TestTexture {
++        fn name(&self) -> u32 {
++            self.0
++        }
++
++        fn recycle(self: Box<Self>) -> Option<Box<dyn Any>> {
++            Some(self)
++        }
++    }
++
++    type Reuse = Option<(u32, bool)>;
++
++    struct TestSurface {
++        color: u32,
++        reuse: Arc<Mutex<Reuse>>,
++    }
++
++    impl NativeVideoSurface for TestSurface {
++        fn lock(&self, idle: Option<(Box<dyn Any>, bool)>) -> Option<Box<dyn NativeVideoLock>> {
++            let reuse = idle.map(|(native, same_frame)| {
++                let texture = native.downcast::<TestTexture>().ok().unwrap();
++                if same_frame {
++                    assert_eq!(texture.0, self.color);
++                }
++                (texture.0, same_frame)
++            });
++            *self.reuse.lock().unwrap() = reuse;
++            Some(Box::new(TestTexture(self.color)))
++        }
++
++        fn readback(&self) -> Option<Arc<Vec<u8>>> {
++            panic!("a native texture lock must not read back the frame")
++        }
++    }
++
++    struct Fixture {
++        handler: Handler,
++        reuse: Arc<Mutex<Reuse>>,
++    }
++
++    impl Fixture {
++        fn new() -> Self {
++            Self {
++                handler: Handler {
++                    registry: Arc::new(Registry {
++                        ids: WebRenderExternalImageIdManager::default(),
++                        frames: Mutex::new(HashMap::new()),
++                    }),
++                    locked: HashMap::new(),
++                    idle: Vec::new(),
++                },
++                reuse: Arc::default(),
++            }
++        }
++
++        fn frame(&self, size: Size2D<i32>, color: u32) -> VideoFrame {
++            VideoFrame::from_native(
++                size.width,
++                size.height,
++                Arc::new(TestSurface {
++                    color,
++                    reuse: self.reuse.clone(),
++                }),
++            )
++        }
++
++        fn image(&self, size: Size2D<i32>, color: u32) -> NativeVideoImage {
++            let registry = self.handler.registry.clone();
++            let id = registry
++                .ids
++                .clone()
++                .next_id(WebRenderImageHandlerType::Media);
++            let slot = Arc::new(Slot {
++                id,
++                registry,
++                frame: Mutex::new(FrameSnapshot {
++                    frame: self.frame(size, color),
++                    generation: 0,
++                }),
++            });
++            slot.registry
++                .frames
++                .lock()
++                .unwrap()
++                .insert(id.0, Arc::downgrade(&slot));
++            NativeVideoImage(slot)
++        }
++
++        fn draw(&mut self, image: &NativeVideoImage, size: Size2D<i32>, color: u32, reuse: Reuse) {
++            let id = image.id().0;
++            assert_eq!(self.handler.acquire(id), Some((color, size)));
++            assert_eq!(*self.reuse.lock().unwrap(), reuse);
++            self.handler.unlock(id);
++            assert!(self.handler.idle.len() <= MAX_IDLE_TEXTURES);
++        }
++    }
++
++    #[test]
++    fn idle_textures_follow_slots_across_redraws_and_replacements() {
++        let mut fixture = Fixture::new();
++        let size = Size2D::new(160, 90);
++        let first = fixture.image(size, 1);
++        let second = fixture.image(size, 2);
++
++        fixture.draw(&first, size, 1, None);
++        fixture.draw(&second, size, 2, None);
++        for _ in 0..2 {
++            fixture.draw(&first, size, 1, Some((1, true)));
++            fixture.draw(&second, size, 2, Some((2, true)));
++        }
++
++        first.replace(&fixture.frame(size, 3));
++        fixture.draw(&first, size, 3, Some((1, false)));
++        let larger = Size2D::new(320, 180);
++        let resized = fixture.image(larger, 4);
++        fixture.draw(&resized, larger, 4, None);
++        fixture.draw(&first, size, 3, Some((3, true)));
++
++        // Retiring a slot releases its cached storage for a same-size newcomer.
++        drop(first);
++        let replacement = fixture.image(size, 5);
++        fixture.draw(&replacement, size, 5, Some((3, false)));
++        fixture.draw(&second, size, 2, Some((2, true)));
++
++        // A new generation disqualifies the old texture for cached redraws.
++        second.replace(&fixture.frame(size, 6));
++        let newcomer = fixture.image(size, 7);
++        fixture.draw(&newcomer, size, 7, Some((2, false)));
++        fixture.draw(&resized, larger, 4, Some((4, true)));
++        fixture.draw(&replacement, size, 5, Some((5, true)));
++    }
++
++    #[test]
++    fn a_full_idle_cache_recycles_its_oldest_compatible_victim() {
++        let mut fixture = Fixture::new();
++        let size = Size2D::new(160, 90);
++        let [first, second, third, fourth] = [1, 2, 3, 4].map(|color| fixture.image(size, color));
++
++        fixture.draw(&first, size, 1, None);
++        fixture.draw(&second, size, 2, None);
++        fixture.draw(&third, size, 3, None);
++        fixture.draw(&fourth, size, 4, Some((1, false)));
++        fixture.draw(&second, size, 2, Some((2, true)));
++        fixture.draw(&third, size, 3, Some((3, true)));
++        fixture.draw(&first, size, 1, Some((4, false)));
++        let larger = Size2D::new(320, 180);
++        let resized = fixture.image(larger, 5);
++        fixture.draw(&resized, larger, 5, None);
++        fixture.draw(&third, size, 3, Some((3, true)));
++        assert_eq!(fixture.handler.idle.len(), MAX_IDLE_TEXTURES);
++    }
 +}
 diff --git a/components/media/player/lib.rs b/components/media/player/lib.rs
 index 10eac6468648e2303f134bd8a90558b2994fcaf1..00f459403e836eb525f54712d201796837da24cf 100644
@@ -6163,7 +6845,7 @@ index c0678eb9877bc8bb9d7ddc49cbe610dc1a6453d2..2bdb24ccc36ce3c575c1e9a33804628a
                      return true;
                  }
 diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
-index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e569bde7e8 100644
+index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..0f65be6ee1db6b5d1f34b73e1e2e3c43ebe16da6 100644
 --- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
 +++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
 @@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
@@ -6835,7 +7517,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
          {
              current_fetch_context.cancel(CancelReason::Backoff);
          }
-@@ -2893,12 +3043,19 @@ impl HTMLMediaElement {
+@@ -2893,12 +3043,22 @@ impl HTMLMediaElement {
              return;
          }
  
@@ -6854,12 +7536,15 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
 +            && let Some(video) = self.downcast::<HTMLVideoElement>()
 +            && video.get_video_width().is_some_and(|width| width > 0)
 +        {
-+            note_video_playback_for_startup_gc();
++            note_video_playback_for_startup_gc(
++                #[cfg(windows)]
++                || (position - previous_position) / self.playback_rate.get(),
++            );
 +        }
          // https://html.spec.whatwg.org/multipage/#playing-the-media-resource
          // > When the current playback position of a media element changes (e.g. due to playback or seeking),
          // > the user agent must run the time marches on steps.
-@@ -3334,8 +3491,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3334,8 +3494,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
          // Step 2. Set element's muted state to value.
          self.muted_state.set(Some(value));
  
@@ -6870,7 +7555,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
          {
              warn!("Could not set mute state: {error:?}");
          }
-@@ -3522,9 +3679,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3522,9 +3682,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
          // change the playback speed.
          self.playback_rate.set(*value);
  
@@ -6883,7 +7568,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
          {
              warn!("Could not set the playback rate: {error:?}");
          }
-@@ -3538,6 +3695,13 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3538,6 +3698,13 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-duration>
      fn Duration(&self) -> f64 {
@@ -6897,7 +7582,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
          self.duration.get()
      }
  
-@@ -3573,8 +3737,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3573,8 +3740,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-ended>
      fn Ended(&self) -> bool {
@@ -6908,7 +7593,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
      }
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-fastseek>
-@@ -3687,8 +3851,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3687,8 +3854,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
  
          self.volume.set(*value);
  
@@ -6919,7 +7604,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
          {
              warn!("Could not set the volume: {error:?}");
          }
-@@ -3813,11 +3977,11 @@ pub(crate) enum MediaElementMicrotask {
+@@ -3813,11 +3980,11 @@ pub(crate) enum MediaElementMicrotask {
  impl MicrotaskRunnable for MediaElementMicrotask {
      fn handler(&self, cx: &mut JSContext) {
          let mut realm = match self {
@@ -6936,7 +7621,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
                  enter_auto_realm(cx, &**elem)
              },
          };
-@@ -4095,8 +4259,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4095,8 +4262,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
              current_fetch_context.set_origin_clean(cors_status == CorsStatus::Safe);
          }
  
@@ -6947,7 +7632,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
          {
              // For range requests we get the size of the media asset from the Content-Range
              // header. Otherwise, we get it from the Content-Length header.
-@@ -4109,8 +4273,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4109,8 +4276,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
              };
  
              // We only set the expected input size if it changes.
@@ -6958,7 +7643,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
              {
                  self.expected_content_length = Some(content_length);
              }
-@@ -4129,8 +4293,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4129,8 +4296,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
              warn!("Could not set player seekable {:?}", e);
          }
  
@@ -6969,7 +7654,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
                  .player
                  .borrow()
                  .as_ref()
-@@ -4227,8 +4391,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4227,8 +4394,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
                  // start and stop positions without the total size of the stream is not
                  // possible. As fallback the media player perform seek with BYTES format
                  // and initiate seek request via "seek-data" callback with required offset.
@@ -6980,7 +7665,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
                          .player
                          .borrow()
                          .as_ref()
-@@ -4299,8 +4463,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4299,8 +4466,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
  
          // Whether the current fetch request was cancelled due to a network or decoding error, or
          // was aborted by the user.
@@ -6991,7 +7676,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..561c189635a80b0a63bb60ebc49105e5
          {
              return false;
          }
-@@ -4396,9 +4560,66 @@ impl HTMLMediaElementEventHandler {
+@@ -4396,9 +4563,66 @@ impl HTMLMediaElementEventHandler {
          }
  
          match event {
@@ -8671,21 +9356,38 @@ index be6202515a837f0e2d99a6d43ef68fc63181e78c..abd4a1d33b2eb461dc19f9e0a06ef73b
          });
  
          reports_chan.send(ProcessReports::new(reports));
+diff --git a/components/script/lib.rs b/components/script/lib.rs
+index d5903710b60cff3664b7a3f2b093b3ee8e33e9ca..41466a500ffe1d1cca24918d43f5aba612c8afce 100644
+--- a/components/script/lib.rs
++++ b/components/script/lib.rs
+@@ -50,6 +50,10 @@ mod window_named_properties;
+ mod xpath;
+ 
+ pub use event_loop::script_thread::ScriptThread;
++#[cfg(windows)]
++pub use runtime::script_runtime::{
++    observe_startup_playback_for_heap_optimization, take_startup_playback_heap_optimization,
++};
+ pub(crate) use script_bindings::DomTypes;
+ pub(crate) use script_bindings::reflector::{DomObject, MutDomObject, Reflector};
+ 
 diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
-index df0f992f4e599b915b1371467c0a3ff9586497bc..2e6ed6843d1a1f5f16e0a836c642a8ef42e3364b 100644
+index df0f992f4e599b915b1371467c0a3ff9586497bc..86f0bcd4bd05bae1791c510ccd0e6f43cffb70c5 100644
 --- a/components/script/runtime/script_runtime.rs
 +++ b/components/script/runtime/script_runtime.rs
-@@ -16,7 +16,8 @@ use std::ops::{Deref, DerefMut};
+@@ -16,7 +16,10 @@ use std::ops::{Deref, DerefMut};
  use std::os::raw::c_void;
  use std::ptr::NonNull;
  use std::rc::{Rc, Weak};
 -use std::time::Instant;
++#[cfg(windows)]
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 +use std::sync::{Mutex, OnceLock};
 +use std::time::{Duration, Instant};
  use std::{os, ptr};
  
  use background_hang_monitor_api::ScriptHangAnnotation;
-@@ -41,10 +42,11 @@ use js::realm::CurrentRealm;
+@@ -41,10 +44,11 @@ use js::realm::CurrentRealm;
  pub(crate) use js::rust::ThreadSafeJSContext;
  use js::rust::wrappers2::{
      CollectServoSizes, ContextOptionsRef, DispatchableRun, InitConsumeStreamCallback,
@@ -8701,7 +9403,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..2e6ed6843d1a1f5f16e0a836c642a8ef
      SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch,
  };
  use js::rust::{
-@@ -545,6 +547,25 @@ struct RuntimeCallbackData {
+@@ -545,6 +549,79 @@ struct RuntimeCallbackData {
      script_thread: Option<Weak<ScriptThread>>,
  }
  
@@ -8715,8 +9417,62 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..2e6ed6843d1a1f5f16e0a836c642a8ef
 +const STARTUP_GC_MIN_RUNTIME_AGE: Duration = Duration::from_secs(2);
 +const STARTUP_GC_SPACING: Duration = Duration::from_millis(500);
 +
-+pub(crate) fn note_video_playback_for_startup_gc() {
++#[cfg(windows)]
++static OBSERVE_HEAP_OPTIMIZATION_PLAYBACK: AtomicBool = AtomicBool::new(false);
++#[cfg(windows)]
++static PLAYED_WALL_MS: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++static LAST_PLAYBACK_UPDATE_MS: AtomicU64 = AtomicU64::new(0);
++// Zero means no observed collection has finished or a collection is in progress.
++#[cfg(windows)]
++static LAST_HEAP_OPTIMIZATION_GC_MS: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++const HEAP_OPTIMIZATION_PLAYBACK_MS: u64 = 8_000;
++#[cfg(windows)]
++const HEAP_OPTIMIZATION_RECENT_PROGRESS_MS: u64 = 2_000;
++#[cfg(windows)]
++const HEAP_OPTIMIZATION_GC_QUIET_MS: u64 = 1_000;
++
++#[cfg(windows)]
++/// Record progress for the focused player's optional post-startup heap experiment.
++pub fn observe_startup_playback_for_heap_optimization() {
++    OBSERVE_HEAP_OPTIMIZATION_PLAYBACK.store(true, Ordering::Relaxed);
++}
++
++pub(crate) fn note_video_playback_for_startup_gc(
++    #[cfg(windows)] progress_seconds: impl FnOnce() -> f64,
++) {
 +    FIRST_VIDEO_PLAYBACK.get_or_init(Instant::now);
++    #[cfg(windows)]
++    if OBSERVE_HEAP_OPTIMIZATION_PLAYBACK.load(Ordering::Relaxed)
++        && let Some(started) = FIRST_VIDEO_PLAYBACK.get()
++    {
++        let progress_seconds = progress_seconds();
++        let elapsed_ms = started.elapsed().as_millis() as u64;
++        // Normal position notices are 500 ms apart. Leave out large timeline
++        // discontinuities such as the initial position of a live stream.
++        if (0.0..=2.0).contains(&progress_seconds) {
++            PLAYED_WALL_MS.fetch_add((progress_seconds * 1_000.0) as u64, Ordering::Relaxed);
++            LAST_PLAYBACK_UPDATE_MS.fetch_max(elapsed_ms, Ordering::Relaxed);
++        }
++    }
++}
++
++#[cfg(windows)]
++/// Claim the one opportunity after sustained playback and a finished shrinking GC.
++pub fn take_startup_playback_heap_optimization() -> bool {
++    let Some(started) = FIRST_VIDEO_PLAYBACK.get() else {
++        return false;
++    };
++    let latest = LAST_PLAYBACK_UPDATE_MS.load(Ordering::Relaxed);
++    let last_gc = LAST_HEAP_OPTIMIZATION_GC_MS.load(Ordering::Acquire);
++    let age_ms = started.elapsed().as_millis() as u64;
++    age_ms >= HEAP_OPTIMIZATION_PLAYBACK_MS
++        && PLAYED_WALL_MS.load(Ordering::Relaxed) >= HEAP_OPTIMIZATION_PLAYBACK_MS
++        && age_ms.saturating_sub(latest) <= HEAP_OPTIMIZATION_RECENT_PROGRESS_MS
++        && last_gc != 0
++        && age_ms.saturating_sub(last_gc) >= HEAP_OPTIMIZATION_GC_QUIET_MS
++        && OBSERVE_HEAP_OPTIMIZATION_PLAYBACK.swap(false, Ordering::Relaxed)
 +}
 +
 +struct StartupGc {
@@ -8727,7 +9483,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..2e6ed6843d1a1f5f16e0a836c642a8ef
  #[derive(JSTraceable, MallocSizeOf)]
  pub(crate) struct Runtime {
      #[ignore_malloc_size_of = "Type from mozjs"]
-@@ -552,9 +573,61 @@ pub(crate) struct Runtime {
+@@ -552,9 +629,75 @@ pub(crate) struct Runtime {
      job_queue: JobQueue,
      /// The data that is set on the SpiderMonkey runtime callbacks as a pointer.
      runtime_callback_data: Box<RuntimeCallbackData>,
@@ -8773,12 +9529,26 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..2e6ed6843d1a1f5f16e0a836c642a8ef
 +            if IsIncrementalGCInProgress(cx) {
 +                return;
 +            }
++            #[cfg(windows)]
++            let observe_heap_optimization =
++                OBSERVE_HEAP_OPTIMIZATION_PLAYBACK.load(Ordering::Relaxed);
++            #[cfg(windows)]
++            if observe_heap_optimization {
++                LAST_HEAP_OPTIMIZATION_GC_MS.store(0, Ordering::Release);
++            }
 +            let start = Instant::now();
 +            PrepareForFullGC(cx);
 +            NonIncrementalGC(cx, GCOptions::Shrink, GCReason::API);
 +            let finished = Instant::now();
 +            startup_gc.elapsed.set(Some(finished.duration_since(start)));
 +            *last_collection = Some(finished);
++            #[cfg(windows)]
++            if observe_heap_optimization {
++                LAST_HEAP_OPTIMIZATION_GC_MS.store(
++                    finished.duration_since(*playback_started).as_millis() as u64,
++                    Ordering::Release,
++                );
++            }
 +        }
 +    }
 +
@@ -8789,7 +9559,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..2e6ed6843d1a1f5f16e0a836c642a8ef
      /// Create a new runtime, optionally with the given [`SendableTaskSource`] for networking.
      ///
      /// # Safety
-@@ -850,6 +923,14 @@ impl Runtime {
+@@ -850,6 +993,14 @@ impl Runtime {
              if let Some(val) = in_range(pref!(js_mem_gc_malloc_threshold_base_mb), 0, 10_000) {
                  JS_SetGCParameter(cx, JSGCParamKey::JSGC_MALLOC_THRESHOLD_BASE, val as u32);
              }
@@ -8804,7 +9574,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..2e6ed6843d1a1f5f16e0a836c642a8ef
              if let Some(val) = in_range(pref!(js_mem_gc_urgent_threshold_mb), 0, 10_000) {
                  JS_SetGCParameter(cx, JSGCParamKey::JSGC_URGENT_THRESHOLD_MB, val as u32);
              }
-@@ -858,6 +939,10 @@ impl Runtime {
+@@ -858,6 +1009,10 @@ impl Runtime {
              rt: runtime,
              job_queue,
              runtime_callback_data: unsafe { Box::from_raw(runtime_callback_data) },
@@ -8815,7 +9585,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..2e6ed6843d1a1f5f16e0a836c642a8ef
          }
      }
  
-@@ -1119,9 +1204,20 @@ pub(crate) fn compute_size(
+@@ -1119,9 +1274,20 @@ pub(crate) fn compute_size(
  pub(crate) fn get_reports(
      cx: &mut JSContext,
      path_seg: String,
@@ -8836,7 +9606,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..2e6ed6843d1a1f5f16e0a836c642a8ef
      MALLOC_SIZE_OF_OPS.with(|ops_tls| ops_tls.set(ops));
      ALREADY_COMPUTED_OBJECTS.with(|objects| {
          *objects.borrow_mut() = already_computed_objects;
-@@ -1176,6 +1272,24 @@ pub(crate) fn get_reports(
+@@ -1176,6 +1342,24 @@ pub(crate) fn get_reports(
          sizes.0.clear();
      });
  
@@ -9039,7 +9809,7 @@ index 0000000000000000000000000000000000000000..f48ba995760282e5063f0551f100e660
 +  readonly attribute unsigned long droppedVideoFrames;
 +};
 diff --git a/components/servo/lib.rs b/components/servo/lib.rs
-index 71e2d2f133fb188350127ac907b8c1efda24eead..20ae504686bfea05de0d0b7a7ee59ef4c77805de 100644
+index 71e2d2f133fb188350127ac907b8c1efda24eead..5251b3c2838466cfd02fcf2fd1bd83e7b4ca0d67 100644
 --- a/components/servo/lib.rs
 +++ b/components/servo/lib.rs
 @@ -75,6 +75,7 @@ pub use keyboard_types::{
@@ -9050,6 +9820,18 @@ index 71e2d2f133fb188350127ac907b8c1efda24eead..20ae504686bfea05de0d0b7a7ee59ef4
  pub use net::image_cache::should_panic_hook_suppress_termination;
  pub use net_traits::CookieSource;
  // This API should probably not be exposed in this way. Instead there should be a fully
+@@ -91,6 +92,11 @@ pub use profile_traits;
+ // This should be replaced with an API on ServoBuilder.
+ // See <https://github.com/servo/servo/issues/40950>.
+ pub use resources;
++#[cfg(windows)]
++#[doc(hidden)]
++pub use script::{
++    observe_startup_playback_for_heap_optimization, take_startup_playback_heap_optimization,
++};
+ pub use servo_base::generic_channel::GenericSender;
+ pub use servo_base::id::WebViewId;
+ pub use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption, Opts, OutputOptions};
 diff --git a/components/servo/servo.rs b/components/servo/servo.rs
 index 702b156d6644e3f5067a4664a9a1f843d4ebd1ce..e39410fbb64b82b40a67eb434a58c496997ef4d3 100644
 --- a/components/servo/servo.rs

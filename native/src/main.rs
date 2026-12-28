@@ -12,6 +12,8 @@ mod mse_args;
 #[cfg(feature = "mse")]
 mod probe;
 #[cfg(all(windows, feature = "mse"))]
+mod process_heap;
+#[cfg(all(windows, feature = "mse"))]
 mod usage;
 #[cfg(all(windows, feature = "mse"))]
 mod usage_title;
@@ -131,6 +133,8 @@ fn main() -> Result<(), Failure> {
 enum Signal {
     Pump,
     Close,
+    #[cfg(all(windows, feature = "mse"))]
+    HeapOptimization(serde_json::Value),
 }
 
 #[derive(Clone)]
@@ -212,6 +216,8 @@ struct Page {
     occluded: bool,
     #[cfg(all(windows, feature = "mse"))]
     usage: usage_title::Display,
+    #[cfg(all(windows, feature = "mse"))]
+    heap_optimization_pending: bool,
     #[cfg(feature = "mse")]
     embed: Option<servo::UrlRequest>,
 }
@@ -268,6 +274,16 @@ impl Page {
             .map_err(|e| format!("Failed to activate OpenGL: {e:?}"))?;
         #[cfg(feature = "mse")]
         let compact_js = compact_playback(launch.lightweight);
+        #[cfg(feature = "mse")]
+        let startup_gc = startup_gc(launch.lightweight);
+        #[cfg(all(windows, feature = "mse"))]
+        let heap_optimization_pending = startup_gc
+            && std::env::var_os("WEBRUST2_OPTIMIZE_HEAP").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
+        #[cfg(all(windows, feature = "mse"))]
+        if heap_optimization_pending {
+            servo::observe_startup_playback_for_heap_optimization();
+        }
         let preferences = Preferences {
             // The official YouTube embed follows an initial blank document.
             // Keep only the active pipeline for that single-purpose window.
@@ -314,7 +330,7 @@ impl Page {
             #[cfg(feature = "mse")]
             js_mem_gc_empty_chunk_count_min: 0,
             #[cfg(feature = "mse")]
-            js_mem_gc_shrink_after_playback: startup_gc(launch.lightweight),
+            js_mem_gc_shrink_after_playback: startup_gc,
             #[cfg(feature = "mse")]
             js_mem_gc_malloc_threshold_base_mb: if compact_js { 12 } else { 24 },
             network_local_directory_listing_enabled: false,
@@ -399,6 +415,8 @@ impl Page {
             occluded: false,
             #[cfg(all(windows, feature = "mse"))]
             usage: usage_title::Display::default(),
+            #[cfg(all(windows, feature = "mse"))]
+            heap_optimization_pending,
             #[cfg(feature = "mse")]
             embed,
         };
@@ -406,6 +424,31 @@ impl Page {
         page.update_surface(page.delegate.window.inner_size());
         page.servo.spin_event_loop();
         Ok(page)
+    }
+
+    #[cfg(all(windows, feature = "mse"))]
+    fn maybe_optimize_process_heap(&mut self) {
+        if !self.heap_optimization_pending || !servo::take_startup_playback_heap_optimization() {
+            return;
+        }
+        self.heap_optimization_pending = false;
+        let proxy = self.delegate.proxy.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("webrust2-heap-optimize".into())
+            .spawn(move || {
+                let _ = proxy.send_event(Signal::HeapOptimization(process_heap::optimize()));
+            })
+        {
+            let _ = self
+                .delegate
+                .proxy
+                .send_event(Signal::HeapOptimization(serde_json::json!({
+                    "event": "heapOptimization",
+                    "status": "thread_unavailable",
+                    "apiSuccess": null,
+                    "win32Error": error.raw_os_error(),
+                })));
+        }
     }
 
     fn update_surface(&self, size: PhysicalSize<u32>) {
@@ -515,6 +558,18 @@ impl ApplicationHandler<Signal> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, signal: Signal) {
         match signal {
             Signal::Close => event_loop.exit(),
+            #[cfg(all(windows, feature = "mse"))]
+            Signal::HeapOptimization(event) => {
+                if let Some(probe) = &mut self.probe {
+                    if let Err(error) = probe.heap_optimization(event) {
+                        self.error = Some(error.into());
+                        event_loop.exit();
+                    }
+                } else {
+                    use std::io::Write;
+                    let _ = writeln!(std::io::stderr().lock(), "{event}");
+                }
+            }
             Signal::Pump => {
                 // Re-arm before draining so work arriving mid-drain can wake us again.
                 if let Some(page) = &self.page {
@@ -541,6 +596,8 @@ impl ApplicationHandler<Signal> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(page) = &mut self.page else { return };
         page.servo.spin_event_loop();
+        #[cfg(all(windows, feature = "mse"))]
+        page.maybe_optimize_process_heap();
         #[cfg(feature = "mse")]
         if page.view.load_status() == servo::LoadStatus::Complete
             && let Some(request) = page.embed.take()

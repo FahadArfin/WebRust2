@@ -249,6 +249,14 @@ impl Probe {
                             registration_failures,
                             unlock_failures,
                         ] = servo_media_gstreamer::mse_probe::texture_counts();
+                        #[cfg(feature = "angle")]
+                        {
+                            let [direct, local, fallbacks] =
+                                servo_media_gstreamer::mse_probe::angle_texture_counts();
+                            line["nativeBuffers"]["angleDirectUnlocks"] = json!(direct);
+                            line["nativeBuffers"]["angleLocalCopies"] = json!(local);
+                            line["nativeBuffers"]["angleDirectFallbacks"] = json!(fallbacks);
+                        }
                         line["nativeBuffers"]["createdTextures"] = json!(created);
                         line["nativeBuffers"]["reusedTextures"] = json!(reused);
                         line["nativeBuffers"]["sameFrameHits"] =
@@ -302,6 +310,12 @@ impl Probe {
         } else {
             self.next.min(deadline)
         }))
+    }
+
+    #[cfg(windows)]
+    pub fn heap_optimization(&mut self, mut event: serde_json::Value) -> io::Result<()> {
+        event["elapsedMs"] = json!(self.start.elapsed().as_millis() as u64);
+        writeln!(self.report, "{event}")
     }
 
     fn error(&mut self, elapsed: u64, code: &'static str) -> io::Result<()> {
