@@ -17,6 +17,10 @@ The setup helper downloads Servo once and verifies the pinned SHA-256 before ext
 
 For a standalone session, run **WebRust2/webrust2.exe https://example.org/**. The host accepts one HTTPS address or numeric HTTP loopback address. No file, data, or browser flags are passed through. To remove the optional backend, close its windows and remove its WebRust2 folder.
 
+## Direct Rust embedding
+
+The [native developer build](native/README.md) links the Servo crate directly into a small Rust window. The [native workflow](https://github.com/FahadArfin/WebRust2/actions/workflows/native.yml) compiles this path separately. It uses OpenGL, has limited input handling and omits the GStreamer media backend. The Astra 0.1.12 preview uses the official runtime path above. Do not substitute the developer executable for the pinned host.
+
 ## Build and verify
 
 Use Windows x64, the MSVC toolchain, Rust 1.101 and PowerShell 7.
