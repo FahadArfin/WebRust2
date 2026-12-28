@@ -15,6 +15,21 @@ Use the [Windows installation instructions](package/INSTALL.md). Run these comma
 
 YouTube receives the [desktop app identity](https://developers.google.com/youtube/terms/required-minimum-functionality) only on the official initial embed request. Twitch receives its [player iframe](https://dev.twitch.tv/docs/embed/video-and-clips/) inside an ephemeral loopback document. A bounded local listener serves this one document on 127.0.0.1 and closes with the host. Only validated YouTube video and Twitch channel or recording URLs enter lightweight mode. Without that switch, the standalone host opens the public page directly.
 
+### Native video timing report in 0.1.14
+
+Set `WEBRUST2_D3D11_VIDEO_TIMING=1` in the Windows player process and run the [playback probe](#measurements). The start record reports `videoTiming`. Each successful sample with timing enabled drains a process-wide `nativeVideoTiming` object. The intervals follow successful samples and can vary in length. The sink keeps its last observation across an interval boundary to measure the next gap.
+
+| Fields | What they measure |
+| --- | --- |
+| `sinkSamples`, `wallGapPairs`, `wallGapTotalUs`, `wallGapMaxUs` | D3D11 samples pulled from the media sink and elapsed monotonic time between consecutive arrivals without a timestamp discontinuity. |
+| `ptsGapPairs`, `ptsGapTotalUs`, `ptsGapMaxUs`, `ptsDiscontinuities` | Positive differences in segment running-time presentation timestamps and discontinuities flagged by GStreamer or detected when timestamps regress. Equal or missing timestamps can still contribute to the wall-time gaps. |
+| `bunchedPairs` | Valid PTS pairs whose arrival gap is less than half their timestamp gap. |
+| `publications`, `replacedBeforeAcquire` | Texture generations published and replaced before a successful first acquisition. A replacement can count while a lock is in flight. |
+| `firstLockAttempts`, `firstLockFailures`, `firstLockSuccesses` | WebRender lock outcomes for timed generations awaiting first acquisition. A failed lock can be retried. |
+| `publishToLockTotalUs`, `publishToLockMaxUs`, `lockTotalUs`, `lockMaxUs` | Time from publication to the lock attempt and time spent in the lock. Divide totals by `firstLockAttempts` for averages. |
+
+Timing is off by default and leaves repaint scheduling and texture storage unchanged. It records aggregate timings and counts. Compare matched advancing playback windows, with the same provider, rendition, and graphics settings, alongside private working set, commit, and GPU usage. These measurements help locate delays along the delivery path. Physical presentation and the amount of system RAM saved require separate measurements.
+
 ### Native video paint timing in 0.1.13
 
 For a comparison with the 0.1.12 experiment, set both `WEBRUST2_D3D11_VIDEO_REPAINT=1` and `WEBRUST2_D3D11_VIDEO_PAINT_CADENCE=1` for the standalone player process. The probe reports `videoRepaint` and `videoPaintCadence`. Both options default to off.

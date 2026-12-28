@@ -115,6 +115,9 @@ impl Probe {
         let video_repaint = cfg!(windows)
             && std::env::var_os("WEBRUST2_D3D11_VIDEO_REPAINT").as_deref()
                 == Some(std::ffi::OsStr::new("1"));
+        let video_timing = cfg!(windows)
+            && std::env::var_os("WEBRUST2_D3D11_VIDEO_TIMING").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
         writeln!(
             report,
             "{}",
@@ -137,6 +140,7 @@ impl Probe {
                 "videoPaintCadence": video_repaint
                     && std::env::var_os("WEBRUST2_D3D11_VIDEO_PAINT_CADENCE").as_deref()
                         == Some(std::ffi::OsStr::new("1")),
+                "videoTiming": video_timing,
             })
         )?;
         servo_media_gstreamer::mse_probe::enable();
@@ -292,6 +296,49 @@ impl Probe {
                         "repeated": repeated,
                         "hostPaints": self.host_paints,
                     });
+                    #[cfg(windows)]
+                    if let Some(timing) = servo::native_video_timing_sample() {
+                        let [
+                            sink_samples,
+                            wall_gap_pairs,
+                            wall_gap_total_us,
+                            wall_gap_max_us,
+                            pts_gap_pairs,
+                            pts_gap_total_us,
+                            pts_gap_max_us,
+                            bunched_pairs,
+                            publications,
+                            replaced_before_acquire,
+                            first_lock_attempts,
+                            first_lock_failures,
+                            first_lock_successes,
+                            publish_to_lock_total_us,
+                            publish_to_lock_max_us,
+                            lock_total_us,
+                            lock_max_us,
+                            pts_discontinuities,
+                        ] = timing;
+                        line["nativeVideoTiming"] = json!({
+                            "sinkSamples": sink_samples,
+                            "wallGapPairs": wall_gap_pairs,
+                            "wallGapTotalUs": wall_gap_total_us,
+                            "wallGapMaxUs": wall_gap_max_us,
+                            "ptsGapPairs": pts_gap_pairs,
+                            "ptsGapTotalUs": pts_gap_total_us,
+                            "ptsGapMaxUs": pts_gap_max_us,
+                            "bunchedPairs": bunched_pairs,
+                            "publications": publications,
+                            "replacedBeforeAcquire": replaced_before_acquire,
+                            "firstLockAttempts": first_lock_attempts,
+                            "firstLockFailures": first_lock_failures,
+                            "firstLockSuccesses": first_lock_successes,
+                            "publishToLockTotalUs": publish_to_lock_total_us,
+                            "publishToLockMaxUs": publish_to_lock_max_us,
+                            "lockTotalUs": lock_total_us,
+                            "lockMaxUs": lock_max_us,
+                            "ptsDiscontinuities": pts_discontinuities,
+                        });
+                    }
                     line["nativeBuffers"] = json!({
                         "d3d11Avc": avc, "d3d11Vp9": vp9, "d3d11Av1": av1,
                         "otherVideo": other, "d3d11Convert": converted

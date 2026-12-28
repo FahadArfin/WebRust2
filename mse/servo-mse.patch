@@ -2195,10 +2195,10 @@ index 0000000000000000000000000000000000000000..9e10972d428dab8122524284ff19f477
 +    });
 +}
 diff --git a/components/media/backends/gstreamer/player.rs b/components/media/backends/gstreamer/player.rs
-index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6da55be9af 100644
+index ada73d585e2884a4c788e8d145c33673cd6a19c0..38ca6bc00ba1b48f3e3b2966f76b5dbfa1cebb41 100644
 --- a/components/media/backends/gstreamer/player.rs
 +++ b/components/media/backends/gstreamer/player.rs
-@@ -23,6 +23,7 @@ use servo_media::MediaInstanceError;
+@@ -23,6 +23,7 @@
  use servo_media_player::audio::AudioRenderer;
  use servo_media_player::context::PlayerGLContext;
  use servo_media_player::metadata::Metadata;
@@ -2206,7 +2206,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
  use servo_media_player::video::VideoFrameRenderer;
  use servo_media_player::{
      PlaybackState, Player, PlayerError, PlayerEvent, SeekLock, SeekLockMsg, StreamType,
-@@ -33,6 +34,7 @@ use servo_media_traits::{BackendMsg, ClientContextId, MediaInstance};
+@@ -33,6 +34,7 @@
  use super::BACKEND_BASE_TIME;
  use crate::media_stream::GStreamerMediaStream;
  use crate::media_stream_source::{ServoMediaStreamSrc, register_servo_media_stream_src};
@@ -2214,7 +2214,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
  use crate::render::GStreamerRender;
  use crate::source::{ServoSrc, register_servo_src};
  
-@@ -138,6 +140,8 @@ struct PlayerInner {
+@@ -138,6 +140,8 @@
      #[ignore_malloc_size_of = "External Type"]
      signal_adapter: gstreamer_play::PlaySignalAdapter,
      source: Option<PlayerSource>,
@@ -2223,7 +2223,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
      #[ignore_malloc_size_of = "External Type"]
      video_sink: gstreamer_app::AppSink,
      input_size: u64,
-@@ -148,6 +152,7 @@ struct PlayerInner {
+@@ -148,6 +152,7 @@
      can_resume: Cell<bool>,
      playback_rate: Cell<f64>,
      muted: Cell<bool>,
@@ -2231,7 +2231,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
      volume: Cell<f64>,
      stream_type: StreamType,
      last_metadata: Option<Metadata>,
-@@ -183,6 +188,7 @@ impl PlayerInner {
+@@ -183,6 +188,7 @@
      }
  
      pub fn set_mute(&mut self, muted: bool) -> Result<(), PlayerError> {
@@ -2239,7 +2239,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
          if self.muted.get() == muted {
              return Ok(());
          }
-@@ -197,7 +203,7 @@ impl PlayerInner {
+@@ -197,7 +203,7 @@
      }
  
      pub fn set_playback_rate(&mut self, playback_rate: f64) -> Result<(), PlayerError> {
@@ -2248,7 +2248,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
              return Err(PlayerError::NonSeekableStream);
          }
  
-@@ -234,6 +240,9 @@ impl PlayerInner {
+@@ -234,6 +240,9 @@
  
      pub fn stop(&mut self) -> Result<(), PlayerError> {
          self.player.stop();
@@ -2258,7 +2258,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
          self.paused.set(true);
          self.can_resume.set(false);
          self.last_metadata = None;
-@@ -277,20 +286,30 @@ impl PlayerInner {
+@@ -277,20 +286,30 @@
      }
  
      pub fn seek(&mut self, time: f64) -> Result<(), PlayerError> {
@@ -2295,7 +2295,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
          Ok(())
      }
  
-@@ -326,6 +345,13 @@ impl PlayerInner {
+@@ -326,6 +345,13 @@
      }
  
      pub fn buffered(&self) -> Vec<Range<f64>> {
@@ -2309,7 +2309,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
          let mut buffered_ranges = vec![];
  
          let Some(duration) = self
-@@ -345,14 +371,14 @@ impl PlayerInner {
+@@ -345,14 +371,14 @@
                      start.unwrap()
                  } else {
                      gstreamer::format::Percent::from_percent(0)
@@ -2328,7 +2328,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
                  buffered_ranges.push(Range { start, end });
              }
          }
-@@ -361,10 +387,17 @@ impl PlayerInner {
+@@ -361,10 +387,17 @@
      }
  
      pub fn seekable(&self) -> Vec<Range<f64>> {
@@ -2349,7 +2349,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
          {
              return vec![Range {
                  start: 0.0,
-@@ -554,11 +587,32 @@ impl GStreamerPlayer {
+@@ -554,11 +587,32 @@
          let player = gstreamer_play::Play::default();
          let signal_adapter = gstreamer_play::PlaySignalAdapter::new_sync_emit(&player);
          let pipeline = player.pipeline();
@@ -2385,7 +2385,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
          {
              // Set player to perform progressive downloading. This will make the
              // player store the downloaded media in a local temporary file for
-@@ -589,7 +643,14 @@ impl GStreamerPlayer {
+@@ -589,7 +643,14 @@
          }
  
          // Set max size for the player buffer.
@@ -2401,7 +2401,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
  
          // Set player position interval update to 0.5 seconds.
          let mut config = player.config();
-@@ -650,7 +711,14 @@ impl GStreamerPlayer {
+@@ -650,7 +711,14 @@
              );
          }
  
@@ -2417,7 +2417,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
  
          // There's a known bug in gstreamer that may cause a wrong transition
          // to the ready state while setting the uri property:
-@@ -660,6 +728,7 @@ impl GStreamerPlayer {
+@@ -660,6 +728,7 @@
          // The estimated version for the fix is 1.14.5 / 1.15.1.
          // https://github.com/servo/servo/issues/22010#issuecomment-432599657
          let uri = match self.stream_type {
@@ -2425,7 +2425,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
              StreamType::Stream => {
                  register_servo_media_stream_src().map_err(|error| {
                      PlayerError::Backend(format!(
-@@ -686,6 +755,7 @@ impl GStreamerPlayer {
+@@ -686,6 +755,7 @@
              player,
              signal_adapter: signal_adapter.clone(),
              source: None,
@@ -2433,7 +2433,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
              video_sink,
              input_size: 0,
              seekable: true,
-@@ -693,7 +763,8 @@ impl GStreamerPlayer {
+@@ -693,7 +763,8 @@
              paused: Cell::new(DEFAULT_PAUSED),
              can_resume: Cell::new(DEFAULT_CAN_RESUME),
              playback_rate: Cell::new(DEFAULT_PLAYBACK_RATE),
@@ -2443,7 +2443,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
              volume: Cell::new(DEFAULT_VOLUME),
              stream_type: self.stream_type,
              last_metadata: None,
-@@ -785,8 +856,8 @@ impl GStreamerPlayer {
+@@ -785,8 +856,8 @@
              }
  
              let new_duration = metadata.duration;
@@ -2454,7 +2454,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
                      .last_metadata
                      .as_ref()
                      .is_some_and(|last_metadata| last_metadata.duration != new_duration);
-@@ -834,8 +905,8 @@ impl GStreamerPlayer {
+@@ -834,8 +905,8 @@
                  return;
              };
              let mut inner = inner_clone.lock().unwrap();
@@ -2465,10 +2465,79 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
              {
                  metadata.duration = duration;
                  gstreamer::info!(
-@@ -899,6 +970,14 @@ impl GStreamerPlayer {
-             );
-         };
+@@ -876,28 +947,62 @@
+             };
  
+             // Set video_sink callbacks.
+-            inner.lock().unwrap().video_sink.set_callbacks(
+-                gstreamer_app::AppSinkCallbacks::builder()
+-                    .new_preroll({
+-                        let render_sample = render_sample.clone();
+-                        move |video_sink| {
+-                            render_sample(
+-                                video_sink
+-                                    .pull_preroll()
+-                                    .map_err(|_| gstreamer::FlowError::Eos)?,
+-                            )
+-                        }
+-                    })
+-                    .new_sample(move |video_sink| {
+-                        render_sample(
+-                            video_sink
+-                                .pull_sample()
+-                                .map_err(|_| gstreamer::FlowError::Eos)?,
++            let callbacks = gstreamer_app::AppSinkCallbacks::builder().new_preroll({
++                let render_sample = render_sample.clone();
++                move |video_sink| {
++                    render_sample(
++                        video_sink
++                            .pull_preroll()
++                            .map_err(|_| gstreamer::FlowError::Eos)?,
++                    )
++                }
++            });
++            let on_sample = {
++                let render_sample = render_sample.clone();
++                move |video_sink: &gstreamer_app::AppSink| {
++                    render_sample(
++                        video_sink
++                            .pull_sample()
++                            .map_err(|_| gstreamer::FlowError::Eos)?,
++                    )
++                }
++            };
++            #[cfg(windows)]
++            let callbacks = if servo_media_player::video_timing::enabled() {
++                let mut cadence = servo_media_player::video_timing::SourceCadence::default();
++                callbacks.new_sample(move |video_sink| {
++                    let sample = video_sink
++                        .pull_sample()
++                        .map_err(|_| gstreamer::FlowError::Eos)?;
++                    let arrived = std::time::Instant::now();
++                    let (pts, discontinuity) = sample.buffer().map_or((None, false), |buffer| {
++                        let pts = buffer.pts().and_then(|pts| {
++                            sample.segment()?.downcast_ref::<gstreamer::ClockTime>()?
++                                .to_running_time(pts)
++                        });
++                        (
++                            pts.map(gstreamer::ClockTime::useconds),
++                            buffer.flags().contains(gstreamer::BufferFlags::DISCONT),
+                         )
+-                    })
+-                    .build(),
+-            );
++                    });
++                    let _timing = cadence.begin_sample(arrived, pts, discontinuity);
++                    render_sample(sample)
++                })
++            } else {
++                callbacks.new_sample(on_sample)
++            };
++            #[cfg(not(windows))]
++            let callbacks = callbacks.new_sample(on_sample);
++            inner.lock().unwrap().video_sink.set_callbacks(callbacks.build());
+         };
++
 +        if self.stream_type == StreamType::MediaSource {
 +            // Preroll needs the first JS append, which itself depends on sourceopen.
 +            // Start source setup asynchronously and release the script thread.
@@ -2476,11 +2545,10 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
 +            player.pause();
 +            return Ok(());
 +        }
-+
+ 
          let (receiver, error_handler_id) = {
              let weak_inner = Arc::downgrade(inner);
-             let inner = inner.lock().unwrap();
-@@ -916,6 +995,7 @@ impl GStreamerPlayer {
+@@ -916,6 +1021,7 @@
                  let inner_clone = weak_inner.upgrade()?;
                  let mut inner = inner_clone.lock().unwrap();
                  let source = match inner.stream_type {
@@ -2488,7 +2556,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
                      StreamType::Seekable => {
                          let servosrc = source
                              .dynamic_cast::<ServoSrc>()
-@@ -1066,6 +1146,31 @@ macro_rules! inner_player_proxy {
+@@ -1066,6 +1172,31 @@
  }
  
  impl Player for GStreamerPlayer {
@@ -2520,7 +2588,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
      inner_player_proxy!(play, ());
      inner_player_proxy!(pause, ());
      inner_player_proxy_getter!(paused, bool, DEFAULT_PAUSED);
-@@ -1128,7 +1233,9 @@ impl MediaInstance for GStreamerPlayer {
+@@ -1128,7 +1259,9 @@
  
  impl Drop for GStreamerPlayer {
      fn drop(&mut self) {
@@ -6099,10 +6167,10 @@ index 790c6192674e0ff1e991a12ddcafc9f513f0640e..ea72b7374869fbef82192f7d7522dcb7
              },
              StreamType::Seekable => (),
 diff --git a/components/media/media-thread/lib.rs b/components/media/media-thread/lib.rs
-index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..9b67afd67d93bce468d9c6cc5982dd4a159e016d 100644
+index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..9fa7a4cd28b46b74e568356372759885903e9ad9 100644
 --- a/components/media/media-thread/lib.rs
 +++ b/components/media/media-thread/lib.rs
-@@ -6,6 +6,18 @@
+@@ -6,6 +6,26 @@
  #![allow(clippy::type_complexity)]
  
  mod media_thread;
@@ -6112,6 +6180,14 @@ index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..9b67afd67d93bce468d9c6cc5982dd4a
 +pub use native_video::{
 +    NativeVideoImage, native_video_frame_counts, native_video_frame_needs_acquire,
 +};
++#[cfg(windows)]
++pub use servo_media::player::video_timing::native_video_timing_sample;
++
++/// There is no D3D11 timing probe outside Windows.
++#[cfg(not(windows))]
++pub fn native_video_timing_sample() -> Option<[u64; 18]> {
++    None
++}
 +
 +/// Return zero counts on platforms without the Windows native video path.
 +#[cfg(not(windows))]
@@ -6121,7 +6197,7 @@ index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..9b67afd67d93bce468d9c6cc5982dd4a
  
  use std::sync::Mutex;
  
-@@ -144,6 +156,11 @@
+@@ -144,6 +164,11 @@
      }
  
      pub fn initialize_image_handler(external_image_handlers: &mut WebRenderExternalImageHandlers) {
@@ -6135,10 +6211,10 @@ index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..9b67afd67d93bce468d9c6cc5982dd4a
          }
 diff --git a/components/media/media-thread/native_video.rs b/components/media/media-thread/native_video.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2e4420a64de2eacd4235db0e15d7fe2ed3d3598e
+index 0000000000000000000000000000000000000000..1615e1d548a1b07646fa552a3db9ae9077ef47de
 --- /dev/null
 +++ b/components/media/media-thread/native_video.rs
-@@ -0,0 +1,487 @@
+@@ -0,0 +1,504 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -6149,6 +6225,7 @@ index 0000000000000000000000000000000000000000..2e4420a64de2eacd4235db0e15d7fe2e
 +use std::collections::HashMap;
 +use std::sync::atomic::{AtomicU64, Ordering};
 +use std::sync::{Arc, Mutex, OnceLock, Weak};
++use std::time::Instant;
 +
 +use euclid::default::Size2D;
 +use paint_api::{
@@ -6156,6 +6233,7 @@ index 0000000000000000000000000000000000000000..2e4420a64de2eacd4235db0e15d7fe2e
 +    WebRenderExternalImageIdManager, WebRenderImageHandlerType,
 +};
 +use servo_media::player::video::{NativeVideoLock, VideoFrame};
++use servo_media::player::video_timing;
 +use webrender_api::ExternalImageId;
 +
 +// This path is confined to the single-process, single-window media host.
@@ -6205,6 +6283,8 @@ index 0000000000000000000000000000000000000000..2e4420a64de2eacd4235db0e15d7fe2e
 +    id: ExternalImageId,
 +    registry: Arc<Registry>,
 +    frame: Mutex<FrameSnapshot>,
++    // Present only in a timing probe. It retains a scalar, never a video buffer.
++    timing: Option<Mutex<Option<Instant>>>,
 +}
 +
 +#[derive(Clone)]
@@ -6243,6 +6323,7 @@ index 0000000000000000000000000000000000000000..2e4420a64de2eacd4235db0e15d7fe2e
 +                generation: 0,
 +                acquired: false,
 +            }),
++            timing: video_timing::enabled().then(|| Mutex::new(video_timing::publish(false))),
 +        });
 +        FrameCounts::increment(&slot.registry.counts.published);
 +        slot.registry
@@ -6257,6 +6338,10 @@ index 0000000000000000000000000000000000000000..2e4420a64de2eacd4235db0e15d7fe2e
 +        // Release the previous GStreamer sample after dropping the slot lock.
 +        let old = {
 +            let mut current = self.0.frame.lock().unwrap();
++            if let Some(timing) = &self.0.timing {
++                let mut published = timing.lock().unwrap();
++                *published = video_timing::publish(published.is_some() && !current.acquired);
++            }
 +            current.generation = current.generation.wrapping_add(1);
 +            current.acquired = false;
 +            FrameCounts::increment(&self.0.registry.counts.published);
@@ -6340,11 +6425,16 @@ index 0000000000000000000000000000000000000000..2e4420a64de2eacd4235db0e15d7fe2e
 +            return Some((locked.texture.name(), locked.size));
 +        }
 +        let slot = self.registry.frames.lock().unwrap().get(&id)?.upgrade()?;
++        let (snapshot, published) = {
++            let current = slot.frame.lock().unwrap();
++            let published = slot.timing.as_ref().and_then(|time| *time.lock().unwrap());
++            (current.clone(), published)
++        };
 +        let FrameSnapshot {
 +            frame,
 +            generation,
 +            acquired,
-+        } = slot.frame.lock().unwrap().clone();
++        } = snapshot;
 +        let size = Size2D::new(frame.get_width(), frame.get_height());
 +        // The external image ID stays stable as new frames arrive. Capture its
 +        // generation with the sample and preserve it through the matching unlock.
@@ -6352,7 +6442,10 @@ index 0000000000000000000000000000000000000000..2e4420a64de2eacd4235db0e15d7fe2e
 +        let reuse = self
 +            .take_idle(id, size)
 +            .map(|item| (item.native, item.id == id && item.generation == generation));
-+        let texture = surface.lock(reuse)?;
++        let texture = match (published, acquired) {
++            (Some(published), false) => video_timing::measure_first_lock(published, || surface.lock(reuse)),
++            _ => surface.lock(reuse),
++        }?;
 +        if acquired {
 +            FrameCounts::increment(&self.registry.counts.repeated);
 +        } else {
@@ -6627,18 +6720,21 @@ index 0000000000000000000000000000000000000000..2e4420a64de2eacd4235db0e15d7fe2e
 +    }
 +}
 diff --git a/components/media/player/lib.rs b/components/media/player/lib.rs
-index 10eac6468648e2303f134bd8a90558b2994fcaf1..00f459403e836eb525f54712d201796837da24cf 100644
+index 10eac6468648e2303f134bd8a90558b2994fcaf1..2a867cbe0ad7e3f65d40e45ffaddedececf4c0dd 100644
 --- a/components/media/player/lib.rs
 +++ b/components/media/player/lib.rs
-@@ -11,6 +11,7 @@ extern crate servo_media_traits;
+@@ -11,7 +11,10 @@
  pub mod audio;
  pub mod context;
  pub mod metadata;
 +pub mod mse;
  pub mod video;
++#[cfg(windows)]
++pub mod video_timing;
  
  use malloc_size_of::MallocSizeOf;
-@@ -67,6 +68,12 @@ impl SeekLock {
+ use malloc_size_of_derive::MallocSizeOf;
+@@ -67,6 +70,12 @@
  
  #[derive(Clone, Debug, Deserialize, Serialize)]
  pub enum PlayerEvent {
@@ -6651,7 +6747,7 @@ index 10eac6468648e2303f134bd8a90558b2994fcaf1..00f459403e836eb525f54712d2017968
      EndOfStream,
      /// The player has enough data. The client should stop pushing data into.
      EnoughData,
-@@ -92,6 +99,8 @@ pub enum PlayerEvent {
+@@ -92,6 +101,8 @@
  
  #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize, MallocSizeOf)]
  pub enum StreamType {
@@ -6660,7 +6756,7 @@ index 10eac6468648e2303f134bd8a90558b2994fcaf1..00f459403e836eb525f54712d2017968
      /// No seeking is supported in the stream, such as a live stream.
      Stream,
      /// The stream is seekable.
-@@ -99,6 +108,17 @@ pub enum StreamType {
+@@ -99,6 +110,17 @@
  }
  
  pub trait Player: Send + MediaInstance + MallocSizeOf {
@@ -6895,6 +6991,189 @@ index 9fe31023fef2d0a45564df475dd58c84412bce10..e55ce2965aefedbbd445c96e06f088ce
          })
      }
  
+diff --git a/components/media/player/video_timing.rs b/components/media/player/video_timing.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1de73d91a901346b26f819196c1b799e1d2b18c
+--- /dev/null
++++ b/components/media/player/video_timing.rs
+@@ -0,0 +1,177 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Opt-in, scalar timing from clock-paced appsink delivery to native video locks.
++
++use std::cell::Cell;
++use std::ffi::OsStr;
++use std::sync::{Mutex, OnceLock};
++use std::time::{Duration, Instant};
++
++#[derive(Default)]
++struct Distribution {
++    count: u64,
++    total: u64,
++    max: u64,
++}
++
++impl Distribution {
++    fn add(&mut self, microseconds: u64) {
++        increment(&mut self.count);
++        self.total = self.total.saturating_add(microseconds);
++        self.max = self.max.max(microseconds);
++    }
++}
++
++#[derive(Default)]
++struct Aggregate {
++    sink_samples: u64,
++    wall_gap: Distribution,
++    pts_gap: Distribution,
++    bunched_pairs: u64,
++    publications: u64,
++    replaced_before_acquire: u64,
++    first_lock_failures: u64,
++    first_lock_successes: u64,
++    publish_to_lock: Distribution,
++    lock_time: Distribution,
++    pts_discontinuities: u64,
++}
++
++static AGGREGATE: OnceLock<Mutex<Aggregate>> = OnceLock::new();
++
++thread_local! {
++    static IN_SAMPLE: Cell<bool> = const { Cell::new(false) };
++}
++
++pub fn enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        std::env::var_os("WEBRUST2_D3D11_VIDEO_TIMING").as_deref() == Some(OsStr::new("1"))
++    })
++}
++
++fn aggregate() -> &'static Mutex<Aggregate> {
++    AGGREGATE.get_or_init(Mutex::default)
++}
++
++fn increment(value: &mut u64) {
++    *value = value.saturating_add(1);
++}
++
++fn microseconds(duration: Duration) -> u64 {
++    u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
++}
++
++#[derive(Default)]
++pub struct SourceCadence {
++    previous: Option<(Instant, Option<u64>)>,
++}
++
++pub struct SampleScope(bool);
++
++impl Drop for SampleScope {
++    fn drop(&mut self) {
++        IN_SAMPLE.set(self.0);
++    }
++}
++
++impl SourceCadence {
++    pub fn begin_sample(
++        &mut self,
++        arrived: Instant,
++        pts: Option<u64>,
++        discontinuity: bool,
++    ) -> SampleScope {
++        let previous = self.previous.replace((arrived, pts));
++        let mut sample = aggregate().lock().unwrap();
++        increment(&mut sample.sink_samples);
++        if let Some((previous_arrival, previous_pts)) = previous {
++            let pts_pair = pts.zip(previous_pts);
++            if discontinuity || pts_pair.is_some_and(|(new, old)| new < old) {
++                increment(&mut sample.pts_discontinuities);
++            } else {
++                let wall_gap = microseconds(arrived.saturating_duration_since(previous_arrival));
++                sample.wall_gap.add(wall_gap);
++                if let Some((new, old)) = pts_pair.filter(|(new, old)| new > old) {
++                    let pts_gap = new - old;
++                    sample.pts_gap.add(pts_gap);
++                    if wall_gap.saturating_mul(2) < pts_gap {
++                        increment(&mut sample.bunched_pairs);
++                    }
++                }
++            }
++        }
++        SampleScope(IN_SAMPLE.replace(true))
++    }
++}
++
++pub fn publish(replaced_before_acquire: bool) -> Option<Instant> {
++    // Preroll has a separate sink callback. Only count publications made
++    // synchronously from a clock-paced sample.
++    let published = IN_SAMPLE.get().then(Instant::now);
++    if published.is_some() || replaced_before_acquire {
++        let mut sample = aggregate().lock().unwrap();
++        if published.is_some() {
++            increment(&mut sample.publications);
++        }
++        if replaced_before_acquire {
++            increment(&mut sample.replaced_before_acquire);
++        }
++    }
++    published
++}
++
++pub fn measure_first_lock<T>(
++    published: Instant,
++    lock: impl FnOnce() -> Option<T>,
++) -> Option<T> {
++    let started = Instant::now();
++    let result = lock();
++    let ended = Instant::now();
++
++    let mut sample = aggregate().lock().unwrap();
++    sample.publish_to_lock.add(microseconds(started.saturating_duration_since(published)));
++    sample.lock_time.add(microseconds(ended.saturating_duration_since(started)));
++    if result.is_some() {
++        increment(&mut sample.first_lock_successes);
++    } else {
++        increment(&mut sample.first_lock_failures);
++    }
++    result
++}
++
++/// Drain the bounded timing aggregate for the preceding sample interval.
++///
++/// The order is sink samples, wall-gap count/total/max, PTS-gap
++/// count/total/max, bunched pairs, publications, replacements before
++/// successful acquisition, first-lock attempts/failures/successes,
++/// publication-to-lock total/max, lock total/max, and PTS discontinuities.
++/// All durations use microseconds. A replacement can occur during a lock.
++pub fn native_video_timing_sample() -> Option<[u64; 18]> {
++    if !enabled() {
++        return None;
++    }
++    let sample = std::mem::take(&mut *aggregate().lock().unwrap());
++    Some([
++        sample.sink_samples,
++        sample.wall_gap.count,
++        sample.wall_gap.total,
++        sample.wall_gap.max,
++        sample.pts_gap.count,
++        sample.pts_gap.total,
++        sample.pts_gap.max,
++        sample.bunched_pairs,
++        sample.publications,
++        sample.replaced_before_acquire,
++        sample.lock_time.count,
++        sample.first_lock_failures,
++        sample.first_lock_successes,
++        sample.publish_to_lock.total,
++        sample.publish_to_lock.max,
++        sample.lock_time.total,
++        sample.lock_time.max,
++        sample.pts_discontinuities,
++    ])
++}
 diff --git a/components/media/servo-media/lib.rs b/components/media/servo-media/lib.rs
 index b0833ada8610314a2efe7998fbfb7186480ea1d7..0dcd0db01dff5e0d80d46cf4d7e53b64804cc8af 100644
 --- a/components/media/servo-media/lib.rs
@@ -11917,14 +12196,14 @@ index 0000000000000000000000000000000000000000..f48ba995760282e5063f0551f100e660
 +  readonly attribute unsigned long droppedVideoFrames;
 +};
 diff --git a/components/servo/lib.rs b/components/servo/lib.rs
-index 71e2d2f133fb188350127ac907b8c1efda24eead..f0a11bb87ed23042207df5f14adc86d4a79280dd 100644
+index 71e2d2f133fb188350127ac907b8c1efda24eead..f015651700317608aefdd01bbc45f34190858d35 100644
 --- a/components/servo/lib.rs
 +++ b/components/servo/lib.rs
 @@ -74,6 +74,10 @@
  };
  pub use media::{
      GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
-+    native_video_frame_counts,
++    native_video_frame_counts, native_video_timing_sample,
 +};
 +pub use net::http_loader::{
 +    discarded_oversized_replays, skipped_media_replay_counts, uncached_stream_counts,
