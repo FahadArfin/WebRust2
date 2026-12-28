@@ -15,8 +15,11 @@ pub static mut NvOptimusEnablement: u32 = 1;
 #[unsafe(no_mangle)]
 pub static mut AmdPowerXpressRequestHighPerformance: u32 = 1;
 
+use std::cell::Cell;
 use std::error::Error;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use euclid::Scale;
@@ -26,7 +29,7 @@ use servo::{
 };
 use url::Url;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -65,7 +68,10 @@ enum Signal {
 }
 
 #[derive(Clone)]
-struct Wake(EventLoopProxy<Signal>);
+struct Wake {
+    proxy: EventLoopProxy<Signal>,
+    pending: Arc<AtomicBool>,
+}
 
 impl EventLoopWaker for Wake {
     fn clone_box(&self) -> Box<dyn EventLoopWaker> {
@@ -73,19 +79,32 @@ impl EventLoopWaker for Wake {
     }
 
     fn wake(&self) {
-        let _ = self.0.send_event(Signal::Pump);
+        // Multiple network and paint threads may wake the same UI batch.
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            let _ = self.proxy.send_event(Signal::Pump);
+        }
     }
 }
 
 // The delegate has no back-reference to the view that owns it.
 struct Delegate {
-    window: Rc<Window>,
+    window: Window,
     proxy: EventLoopProxy<Signal>,
+    visible: Cell<bool>,
+    redraw_pending: Cell<bool>,
+}
+
+impl Delegate {
+    fn redraw(&self) {
+        if self.visible.get() && !self.redraw_pending.replace(true) {
+            self.window.request_redraw();
+        }
+    }
 }
 
 impl WebViewDelegate for Delegate {
     fn notify_new_frame_ready(&self, _: WebView) {
-        self.window.request_redraw();
+        self.redraw();
     }
 
     fn request_navigation(&self, _: WebView, request: NavigationRequest) {
@@ -106,9 +125,10 @@ struct Page {
     view: WebView,
     servo: Servo,
     context: Rc<WindowRenderingContext>,
-    window: Rc<Window>,
+    delegate: Rc<Delegate>,
+    wake_pending: Arc<AtomicBool>,
     input: input::Input,
-    minimized: bool,
+    occluded: bool,
 }
 
 impl Page {
@@ -120,12 +140,14 @@ impl Page {
         let attributes = Window::default_attributes()
             .with_title("WebRust2 • Experimental Servo")
             .with_inner_size(LogicalSize::new(1100, 760));
-        let window = Rc::new(event_loop.create_window(attributes)?);
+        let window = event_loop.create_window(attributes)?;
+        // Servo rejects empty surfaces. A window launched minimized may have no client area yet.
+        let size = window.inner_size();
         let context = Rc::new(
             WindowRenderingContext::new(
                 event_loop.display_handle()?,
                 window.window_handle()?,
-                window.inner_size(),
+                PhysicalSize::new(size.width.max(1), size.height.max(1)),
             )
             .map_err(|e| format!("Failed to create the OpenGL rendering context: {e:?}"))?,
         );
@@ -134,7 +156,8 @@ impl Page {
             .map_err(|e| format!("Failed to activate OpenGL: {e:?}"))?;
         let preferences = Preferences {
             session_history_max_length: 1,
-            network_http_cache_size: 512,
+            // Servo 0.9 measures the HTTP cache using UnitWeighter.
+            network_http_cache_size: 256,
             network_local_directory_listing_enabled: false,
             layout_threads: 2,
             thread_pool_workers_max: 2,
@@ -143,54 +166,91 @@ impl Page {
             thread_pool_webrender_workers_max: 2,
             ..Preferences::default()
         };
+        let wake_pending = Arc::new(AtomicBool::new(false));
         let servo = ServoBuilder::default()
             .preferences(preferences)
-            .event_loop_waker(Box::new(Wake(proxy.clone())))
-            .build();
-        let view = WebViewBuilder::new(&servo, context.clone())
-            .url(url)
-            .hidpi_scale_factor(Scale::new(window.scale_factor() as f32))
-            .delegate(Rc::new(Delegate {
-                window: window.clone(),
-                proxy,
+            .event_loop_waker(Box::new(Wake {
+                proxy: proxy.clone(),
+                pending: wake_pending.clone(),
             }))
             .build();
-        view.show();
-        servo.spin_event_loop();
-        Ok(Self {
+        let delegate = Rc::new(Delegate {
+            window,
+            proxy,
+            visible: Cell::new(true),
+            redraw_pending: Cell::new(false),
+        });
+        let view = WebViewBuilder::new(&servo, context.clone())
+            .url(url)
+            .hidpi_scale_factor(Scale::new(delegate.window.scale_factor() as f32))
+            .delegate(delegate.clone())
+            .build();
+        let page = Self {
             view,
             servo,
             context,
-            window,
+            delegate,
+            wake_pending,
             input: input::Input::default(),
-            minimized: false,
-        })
+            occluded: false,
+        };
+        page.view.show();
+        page.update_surface(page.delegate.window.inner_size());
+        page.servo.spin_event_loop();
+        Ok(page)
+    }
+
+    fn update_surface(&self, size: PhysicalSize<u32>) {
+        // A minimized Win32 window can retain nonzero dimensions. Check IsIconic
+        // through winit on lifecycle events, never on every animation tick.
+        let visible = !self.occluded
+            && size.width != 0
+            && size.height != 0
+            && self.delegate.window.is_minimized() != Some(true);
+        let was_visible = self.delegate.visible.replace(visible);
+        if !visible {
+            if was_visible {
+                self.delegate.redraw_pending.set(false);
+                self.view.hide();
+            }
+            return;
+        }
+
+        let resized = self.context.size() != size;
+        if resized {
+            self.view.resize(size);
+        }
+        if !was_visible {
+            self.view.show();
+        }
+        if resized || !was_visible {
+            self.delegate.redraw();
+        }
     }
 
     fn handle(&mut self, event: WindowEvent) {
         match event {
-            WindowEvent::RedrawRequested if !self.minimized => {
-                self.view.paint();
-                self.window.pre_present_notify();
-                self.context.present();
-            }
-            WindowEvent::Resized(size) => {
-                self.minimized = size.width == 0 || size.height == 0;
-                if self.minimized {
-                    self.view.hide();
-                } else {
-                    self.view.resize(size);
-                    self.view.show();
-                    self.window.request_redraw();
+            WindowEvent::RedrawRequested => {
+                self.delegate.redraw_pending.set(false);
+                if self.delegate.visible.get() {
+                    self.view.paint();
+                    self.delegate.window.pre_present_notify();
+                    self.context.present();
                 }
+            }
+            WindowEvent::Resized(size) => self.update_surface(size),
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                self.update_surface(self.delegate.window.inner_size());
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.view
                     .set_hidpi_scale_factor(Scale::new(scale_factor as f32));
-                self.window.request_redraw();
+                self.delegate.redraw();
             }
             WindowEvent::Focused(focused) => {
                 self.view.set_focused(focused);
+                self.update_surface(self.delegate.window.inner_size());
                 if !focused {
                     self.input = input::Input::default();
                 }
@@ -225,10 +285,15 @@ impl ApplicationHandler<Signal> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, signal: Signal) {
-        if matches!(signal, Signal::Close) {
-            event_loop.exit();
+        match signal {
+            Signal::Close => event_loop.exit(),
+            Signal::Pump => {
+                // Re-arm before draining so work arriving mid-drain can wake us again.
+                if let Some(page) = &self.page {
+                    page.wake_pending.swap(false, Ordering::AcqRel);
+                }
+            }
         }
-        // A Pump wakes the loop. Drain Servo once per batch in about_to_wait.
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -245,7 +310,7 @@ impl ApplicationHandler<Signal> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(page) = &self.page else { return };
         page.servo.spin_event_loop();
-        event_loop.set_control_flow(if !page.minimized && page.view.animating() {
+        event_loop.set_control_flow(if page.delegate.visible.get() && page.view.animating() {
             ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16))
         } else {
             ControlFlow::Wait
