@@ -102,6 +102,7 @@ async function runCase(name, files) {
     if (name === 'lifecycle') test = lifecycle;
     if (name === 'negative') test = negative;
     if (name === 'back-buffer' || name === 'back-buffer-control') test = backBuffer;
+    if (name === 'append-memory') test = appendMemory;
     return { updates, evidence: await test(t, name) };
   } catch (error) {
     note('failure context', {

@@ -6,6 +6,8 @@ From WebRust2, run:
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --staging
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --angle-direct
   python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --angle-copy
+  python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --wgl-direct
+  python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --wgl-redraw
 """
 
 import argparse
@@ -33,25 +35,31 @@ CHANNEL_TOLERANCE = 40
 NATIVE_COUNTERS = ("d3d11Avc", "d3d11Convert", "d3d11Interop")
 
 
-def frame(center):
+def dimensions(wgl_mode):
+    # A direct import exposes the entire texture and requires a visible extent
+    # that matches the converter allocation. Keep the padded control intact.
+    return (160, 96) if wgl_mode == "direct" else (WIDTH, HEIGHT)
+
+
+def frame(center, width=WIDTH, height=HEIGHT):
     rows = []
-    for y in range(HEIGHT):
-        left, right = CORNERS[:2] if y < HEIGHT // 2 else CORNERS[2:]
-        row = bytearray(bytes(left) * (WIDTH // 2) + bytes(right) * (WIDTH // 2))
-        if HEIGHT // 2 - 8 <= y < HEIGHT // 2 + 8:
-            row[(WIDTH // 2 - 16) * 3:(WIDTH // 2 + 16) * 3] = bytes(center) * 32
+    for y in range(height):
+        left, right = CORNERS[:2] if y < height // 2 else CORNERS[2:]
+        row = bytearray(bytes(left) * (width // 2) + bytes(right) * (width // 2))
+        if height // 2 - 8 <= y < height // 2 + 8:
+            row[(width // 2 - 16) * 3:(width // 2 + 16) * 3] = bytes(center) * 32
         rows.append(row)
     return b"".join(rows)
 
 
-def generate(directory, ffmpeg):
+def generate(directory, ffmpeg, width=WIDTH, height=HEIGHT):
     raw = directory / "source.rgb"
     container = directory / "source.mp4"
-    light, dark = (frame(center) for center in CENTER_COLORS)
+    light, dark = (frame(center, width, height) for center in CENTER_COLORS)
     # Alternate every ten frames for five seconds, across several probe samples.
     raw.write_bytes((light * 10 + dark * 10) * 3)
     _encode(ffmpeg, [
-        "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{WIDTH}x{HEIGHT}",
+        "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{width}x{height}",
         "-framerate", str(RATE), "-i", str(raw),
         "-vf", "scale=out_color_matrix=bt601:out_range=tv",
         "-colorspace", "smpte170m", "-color_range", "tv", *_AVC,
@@ -62,14 +70,19 @@ def generate(directory, ffmpeg):
     return fixture, {name: (directory / name).read_bytes() for name in names}
 
 
-def test_page(fixture):
+def test_page(fixture, redraw=False):
     harness = (HERE / "harness.js").read_text(encoding="utf-8")
+    animation = """
+  video { animation: fixture-redraw 183ms linear infinite alternate; }
+  @keyframes fixture-redraw { to { transform: translateX(1px); } }
+""" if redraw else ""
     return """<!doctype html>
 <meta charset="utf-8">
 <title>WebRust2 presentation fixture</title>
 <style>
   html, body { margin: 0; padding: 0; overflow: hidden; background: #000; }
   video { display: block; border: 0; width: 100vw; height: 100vh; object-fit: fill; }
+""" + animation + """
 </style>
 <video muted autoplay playsinline></video>
 <script>
@@ -147,10 +160,10 @@ def pixel_phase(event):
     return next((phase for phase, color in enumerate(CENTER_COLORS) if matches_color(pixels[4], color)), None)
 
 
-def active_native_sample(event):
+def active_native_sample(event, size=(WIDTH, HEIGHT)):
     video = event.get("video")
     return isinstance(video, dict) and (
-        (video.get("width"), video.get("height")) == (WIDTH, HEIGHT)
+        (video.get("width"), video.get("height")) == size
         and video.get("blobSource") is True
         and video.get("muted") is True
         and video.get("paused") is False
@@ -226,9 +239,48 @@ def angle_progress(samples, mode):
     return "pass"
 
 
+def wgl_progress(samples, mode):
+    path = ("wglDirectImports", "producerCopies", "sameFrameHits")
+    errors = ("failedTransfers", "failedUnlocks", "failedRegistrations",
+              "surfaceReadbacks", "interopFallbacks")
+    allocations = ("createdTextures", "reusedTextures")
+    checked = (*NATIVE_COUNTERS, *path, *errors, *allocations)
+    observed = [sample.get("nativeBuffers") for sample in samples]
+    if len(observed) < 2 or any(
+        not isinstance(row, dict)
+        or any(type(row.get(key)) is not int or row[key] < 0 for key in checked)
+        for row in observed
+    ):
+        return "missing-wgl-counters"
+    if any("angleLocalCopies" in row or "angleDirectUnlocks" in row for row in observed):
+        return "unexpected-angle-path"
+    if any(row[key] for row in observed for key in errors):
+        return "interop-error"
+    if any(second[key] < first[key] for first, second in zip(observed, observed[1:]) for key in checked):
+        return "reset-wgl-counters"
+    if mode == "direct":
+        forbidden = ("producerCopies", "sameFrameHits", *allocations)
+        advancing = (*NATIVE_COUNTERS, "wglDirectImports")
+    else:
+        forbidden = ("wglDirectImports",)
+        advancing = (*NATIVE_COUNTERS, "producerCopies", "sameFrameHits")
+    if any(row[key] for row in observed for key in forbidden):
+        return "unexpected-wgl-path"
+    # The WGL paint and probe reads run on the same host event loop. Each
+    # successful WGL lock must account for exactly one of these paths.
+    if any(row["d3d11Interop"] != sum(row[key] for key in path) for row in observed):
+        return "inconsistent-wgl-counters"
+    first, latest = observed[0], observed[-1]
+    if not all(latest[key] > first[key] for key in advancing):
+        return "stalled-wgl-counters"
+    return "pass"
+
+
 def verdict(report):
+    wgl_mode = report.get("wglMode")
+    size = dimensions(wgl_mode)
     if not any(
-        event.get("type") == "playing" and (event.get("width"), event.get("height")) == (WIDTH, HEIGHT)
+        event.get("type") == "playing" and (event.get("width"), event.get("height")) == size
         for event in report["pageEvents"]
     ):
         return "missing-playback"
@@ -247,9 +299,13 @@ def verdict(report):
     if report["stagingControl"]:
         return staging_progress(report["nativeSamples"])
     samples = report["nativeSamples"]
+    if wgl_mode == "direct":
+        return wgl_progress(samples, wgl_mode)
     native = native_progress(samples, report["cpuControl"])
     if native == "pass" and report["angleMode"]:
         return angle_progress(samples, report["angleMode"])
+    if native == "pass" and wgl_mode == "redraw":
+        return wgl_progress(samples, wgl_mode)
     return native
 
 
@@ -257,16 +313,20 @@ def collect(process, queue, probe_path, report, timeout):
     deadline = monotonic() + timeout
     offset = 0
     status = "missing-playback"
+    size = dimensions(report.get("wglMode"))
     while (remaining := deadline - monotonic()) > 0:
         for offset, event in probe_events(probe_path, offset):
             if event.get("event") == "pixels":
                 report["pixelSamples"].append(event)
-            elif event.get("event") == "sample" and active_native_sample(event):
+            elif event.get("event") == "sample" and active_native_sample(event, size):
                 report["nativeSamples"].append(event)
             elif event.get("event") == "error":
                 report["probeErrors"].append(event)
         status = verdict(report)
-        if status in ("pass", "unexpected-interop", "unexpected-angle-path", "reset-angle-counters"):
+        if status in (
+            "pass", "unexpected-interop", "unexpected-angle-path", "reset-angle-counters",
+            "unexpected-wgl-path", "reset-wgl-counters", "inconsistent-wgl-counters",
+        ):
             return status
         code = process.poll()
         if code is not None:
@@ -291,14 +351,15 @@ def run(args, report):
     with TemporaryDirectory(prefix="webrust2-presentation-") as tmp:
         directory = Path(tmp).resolve()
         probe_path = directory / "probe.jsonl"
-        fixture, media = generate(directory, args.ffmpeg)
+        fixture, media = generate(directory, args.ffmpeg, *dimensions(args.wgl_mode))
         queue = Queue(maxsize=32)
-        with serve(test_page(fixture), media, queue) as url:
+        with serve(test_page(fixture, redraw=args.wgl_mode == "redraw"), media, queue) as url:
             command = [str(args.exe.resolve()), "--probe", "--muted", "--report", str(probe_path), url]
             env = {
                 "WEBRUST2_FIXTURE_PIXELS": "1",
                 "WEBRUST2_D3D11_INTEROP": "0" if args.cpu else "1",
                 "WEBRUST2_FIXTURE_UPLOAD": "1" if args.staging else "0",
+                "WEBRUST2_WGL_DIRECT": "1" if args.wgl_mode == "direct" else "0",
             }
             with (args.host_log.open("xb") if args.host_log else TemporaryFile()) as log:
                 with patch.dict(os.environ, env):
@@ -325,6 +386,14 @@ def main():
         "--angle-copy", dest="angle_mode", action="store_const", const="copy",
         help="Require the explicitly selected copied ANGLE path",
     )
+    controls.add_argument(
+        "--wgl-direct", dest="wgl_mode", action="store_const", const="direct",
+        help="Require direct converter texture sampling on a WGL host",
+    )
+    controls.add_argument(
+        "--wgl-redraw", dest="wgl_mode", action="store_const", const="redraw",
+        help="Require copy-free same-frame redraws on the copied WGL path",
+    )
     parser.add_argument("--timeout", type=float, default=8, help="Host timeout in seconds")
     parser.add_argument("--json", type=Path, help="Also save the result to this file")
     parser.add_argument("--host-log", type=Path, help="New local file for host stdout/stderr")
@@ -335,6 +404,7 @@ def main():
     start = monotonic()
     report = {
         "cpuControl": args.cpu, "stagingControl": args.staging, "angleMode": args.angle_mode,
+        "wglMode": args.wgl_mode,
         "pageEvents": [], "pixelSamples": [], "nativeSamples": [], "probeErrors": [],
     }
     try:

@@ -65,6 +65,193 @@ index f8c07efc688c3d42db6ee6286b2dcdedbe319e33..fa89f78668285cd960d6cf62288eb680
 +
  [lints]
  workspace = true
+diff --git a/components/media/backends/gstreamer/append_memory.rs b/components/media/backends/gstreamer/append_memory.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e69a70aae3bbbd72a2fefc951e4955f8c80e8c1
+--- /dev/null
++++ b/components/media/backends/gstreamer/append_memory.rs
+@@ -0,0 +1,181 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Track the compressed append input held by GStreamer, including shared slices.
++
++use std::mem;
++use std::sync::LazyLock;
++use std::sync::atomic::{AtomicUsize, Ordering};
++
++const MIB: usize = 1024 * 1024;
++static APPEND_MEMORY: LazyLock<AppendMemory> = LazyLock::new(|| {
++    let limit = std::env::var("WEBRUST2_MSE_APPEND_MEMORY_MIB")
++        .ok()
++        .and_then(|mib| mib.parse::<usize>().ok())
++        .filter(|mib| (1..=256).contains(mib))
++        .map(|mib| mib * MIB);
++    AppendMemory::new(limit)
++});
++
++/// Process-wide Rust append allocations transferred to GstMemory.
++pub struct AppendMemorySnapshot {
++    pub retained_bytes: usize,
++    pub peak_retained_bytes: usize,
++    pub limit_bytes: Option<usize>,
++    pub rejected_appends: usize,
++}
++
++pub fn append_memory_snapshot() -> AppendMemorySnapshot {
++    APPEND_MEMORY.snapshot()
++}
++
++pub(crate) fn retain(bytes: Vec<u8>) -> Option<impl AsMut<[u8]> + Send + 'static> {
++    APPEND_MEMORY.admit(bytes)
++}
++
++struct AppendMemory {
++    limit_bytes: Option<usize>,
++    retained_bytes: AtomicUsize,
++    peak_retained_bytes: AtomicUsize,
++    rejected_appends: AtomicUsize,
++}
++
++impl AppendMemory {
++    const fn new(limit_bytes: Option<usize>) -> Self {
++        Self {
++            limit_bytes,
++            retained_bytes: AtomicUsize::new(0),
++            peak_retained_bytes: AtomicUsize::new(0),
++            rejected_appends: AtomicUsize::new(0),
++        }
++    }
++
++    fn admit(&self, bytes: Vec<u8>) -> Option<RetainedAppend<'_>> {
++        let capacity = bytes.capacity();
++        let limit = self.limit_bytes.unwrap_or(usize::MAX);
++        let Ok(previous) =
++            self.retained_bytes
++                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
++                    used.checked_add(capacity).filter(|next| *next <= limit)
++                })
++        else {
++            self.rejected_appends.fetch_add(1, Ordering::Relaxed);
++            return None;
++        };
++        self.peak_retained_bytes
++            .fetch_max(previous + capacity, Ordering::Relaxed);
++        Some(RetainedAppend {
++            bytes,
++            accounting: self,
++        })
++    }
++
++    fn snapshot(&self) -> AppendMemorySnapshot {
++        let retained = self.retained_bytes.load(Ordering::Relaxed);
++        AppendMemorySnapshot {
++            retained_bytes: retained,
++            peak_retained_bytes: self
++                .peak_retained_bytes
++                .load(Ordering::Relaxed)
++                .max(retained),
++            limit_bytes: self.limit_bytes,
++            rejected_appends: self.rejected_appends.load(Ordering::Relaxed),
++        }
++    }
++}
++
++struct RetainedAppend<'a> {
++    bytes: Vec<u8>,
++    accounting: &'a AppendMemory,
++}
++
++impl AsMut<[u8]> for RetainedAppend<'_> {
++    fn as_mut(&mut self) -> &mut [u8] {
++        self.bytes.as_mut_slice()
++    }
++}
++
++impl Drop for RetainedAppend<'_> {
++    fn drop(&mut self) {
++        // The Rust GstAllocator drops the wrapper after its final memory
++        // reference, including children of a shared subregion, has gone away.
++        let capacity = self.bytes.capacity();
++        drop(mem::take(&mut self.bytes));
++        self.accounting
++            .retained_bytes
++            .fetch_sub(capacity, Ordering::Relaxed);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn quota_counts_capacity_and_releases_it_for_retry() {
++        let mut bytes = Vec::with_capacity(1024);
++        bytes.push(1);
++        let capacity = bytes.capacity();
++        let memory = AppendMemory::new(Some(capacity));
++
++        let held = memory.admit(bytes).unwrap();
++        assert_eq!(memory.snapshot().retained_bytes, capacity);
++        assert!(memory.admit(vec![2]).is_none());
++        assert_eq!(memory.snapshot().rejected_appends, 1);
++
++        drop(held);
++        assert_eq!(memory.snapshot().retained_bytes, 0);
++        assert!(memory.admit(vec![2]).is_some());
++        assert_eq!(memory.snapshot().peak_retained_bytes, capacity);
++    }
++
++    #[test]
++    fn gstreamer_subregion_keeps_backing_capacity_until_final_release() {
++        static MEMORY: AppendMemory = AppendMemory::new(Some(4));
++        gstreamer::init().unwrap();
++        let bytes = vec![17, 19, 23, 29];
++        let buffer = gstreamer::Buffer::from_mut_slice(MEMORY.admit(bytes).unwrap());
++        let region = buffer.peek_memory(0).share(1..3);
++        drop(buffer);
++
++        assert_eq!(MEMORY.snapshot().retained_bytes, 4);
++        assert!(MEMORY.admit(vec![2]).is_none());
++        assert_eq!(region.map_readable().unwrap().as_slice(), &[19, 23]);
++        drop(region);
++        assert_eq!(MEMORY.snapshot().retained_bytes, 0);
++        assert!(MEMORY.admit(vec![2]).is_some());
++    }
++
++    #[test]
++    fn a_nested_gst_slice_retains_the_charge_while_a_detached_copy_does_not() {
++        static BUDGET: AppendMemory = AppendMemory::new(Some(128));
++        gstreamer::init().unwrap();
++        let mut bytes = vec![0; 128];
++        bytes.truncate(6);
++        bytes.copy_from_slice(&[0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc]);
++        let original = gstreamer::Buffer::from_mut_slice(BUDGET.admit(bytes).unwrap());
++        let first = original.peek_memory(0).share(2..6);
++        let nested = first.share(1..2);
++        let detached = nested.copy_range(..);
++        assert!(detached.parent().is_none());
++        assert_eq!(nested.map_readable().unwrap().as_slice(), &[0x78]);
++        drop(original);
++        drop(first);
++
++        assert_eq!(BUDGET.snapshot().retained_bytes, 128);
++        assert!(BUDGET.admit(vec![1]).is_none());
++        assert_eq!(BUDGET.snapshot().rejected_appends, 1);
++        assert_eq!(nested.map_readable().unwrap().as_slice(), &[0x78]);
++        drop(nested);
++
++        let released = BUDGET.snapshot();
++        assert_eq!(released.retained_bytes, 0);
++        assert_eq!(released.peak_retained_bytes, 128);
++        assert_eq!(detached.map_readable().unwrap().as_slice(), &[0x78]);
++        let replacement = BUDGET.admit(vec![0xff; 128]).unwrap();
++        assert_eq!(BUDGET.snapshot().retained_bytes, 128);
++        drop(replacement);
++        assert_eq!(BUDGET.snapshot().retained_bytes, 0);
++    }
++}
 diff --git a/components/media/backends/gstreamer/audio_sink.rs b/components/media/backends/gstreamer/audio_sink.rs
 index 8a5c43a40df0cab049bee642c4a232a5df5d0271..94c19112ee247e33dc2d0d635e7241b5c6f3ff68 100644
 --- a/components/media/backends/gstreamer/audio_sink.rs
@@ -92,10 +279,18 @@ index 8a5c43a40df0cab049bee642c4a232a5df5d0271..94c19112ee247e33dc2d0d635e7241b5
              .add_many([&appsrc, &resample, &convert, &sink])
              .map_err(|error| AudioSinkError::Backend(error.to_string()))?;
 diff --git a/components/media/backends/gstreamer/lib.rs b/components/media/backends/gstreamer/lib.rs
-index e72c84e89cfe9f115dc77d776b0ae29728c94c59..555e6e2fe135f7c8c8e0a127d64d9b934e329a53 100644
+index e72c84e89cfe9f115dc77d776b0ae29728c94c59..64b71c167eb322e6f538ea25ffd360fdc895c7ba 100644
 --- a/components/media/backends/gstreamer/lib.rs
 +++ b/components/media/backends/gstreamer/lib.rs
-@@ -10,6 +10,8 @@ mod device_monitor;
+@@ -2,6 +2,7 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
++mod append_memory;
+ pub mod audio_decoder;
+ pub mod audio_sink;
+ pub mod audio_stream_reader;
+@@ -10,12 +11,16 @@ mod device_monitor;
  pub mod media_capture;
  pub mod media_stream;
  mod media_stream_source;
@@ -104,7 +299,15 @@ index e72c84e89cfe9f115dc77d776b0ae29728c94c59..555e6e2fe135f7c8c8e0a127d64d9b93
  pub mod player;
  mod registry_scanner;
  mod render;
-@@ -283,10 +285,24 @@ impl Backend for GStreamerBackend {
+ mod source;
+ pub mod webrtc;
+ 
++pub use append_memory::{AppendMemorySnapshot, append_memory_snapshot};
++
+ use std::collections::HashMap;
+ use std::path::PathBuf;
+ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+@@ -283,10 +288,24 @@ impl Backend for GStreamerBackend {
          media_capture::create_videoinput_stream(set)
      }
  
@@ -132,10 +335,10 @@ index e72c84e89cfe9f115dc77d776b0ae29728c94c59..555e6e2fe135f7c8c8e0a127d64d9b93
              };
 diff --git a/components/media/backends/gstreamer/mse/buffer.rs b/components/media/backends/gstreamer/mse/buffer.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b19e803947c551f680f43eea584e821442b45108
+index 0000000000000000000000000000000000000000..4d38a8c4303e47128371e4dc20121b69cb6eeca3
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse/buffer.rs
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,209 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -154,6 +357,7 @@ index 0000000000000000000000000000000000000000..b19e803947c551f680f43eea584e8214
 +
 +use super::ffi::{Api, api};
 +use super::native::{check_error, clock_time};
++use crate::append_memory;
 +
 +fn buffer_api(buffer: &Object) -> Result<&'static Api, MseError> {
 +    let api = api().ok_or(MseError::NotSupported)?;
@@ -213,6 +417,14 @@ index 0000000000000000000000000000000000000000..b19e803947c551f680f43eea584e8214
 +    let mode = i32::from(options.sequence); // SEGMENTS = 0, SEQUENCE = 1
 +    let object = buffer.as_ptr();
 +
++    // Admit before mutating the parser. A quota failure leaves the existing
++    // source buffer settings and retained playable samples available to retry.
++    let data = if bytes.is_empty() {
++        Buffer::new()
++    } else {
++        Buffer::from_mut_slice(append_memory::retain(bytes).ok_or(MseError::QuotaExceeded)?)
++    };
++
 +    // SAFETY: buffer_api verified the object. The setters borrow it and only
 +    // write to the GError out parameter for the duration of each call.
 +    unsafe {
@@ -245,11 +457,6 @@ index 0000000000000000000000000000000000000000..b19e803947c551f680f43eea584e8214
 +        }
 +    }
 +
-+    let data = if bytes.is_empty() {
-+        Buffer::new()
-+    } else {
-+        Buffer::from_mut_slice(bytes)
-+    };
 +    // SAFETY: append_buffer takes full ownership even on synchronous error.
 +    // GstBuffer owns the Vec until the last reference to its memory is dropped.
 +    checked(|err| unsafe {
@@ -1763,10 +1970,10 @@ index 0000000000000000000000000000000000000000..42b8161ff186fdd0dd5399c1c61d0141
 +}
 diff --git a/components/media/backends/gstreamer/mse_probe.rs b/components/media/backends/gstreamer/mse_probe.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..60c44e2e3404b09836fb5affa6209dd8ad7eaa74
+index 0000000000000000000000000000000000000000..51d681675373999f2681aa9a2e8f48fb1428edf0
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse_probe.rs
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,210 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -1832,7 +2039,8 @@ index 0000000000000000000000000000000000000000..60c44e2e3404b09836fb5affa6209dd8
 +
 +#[cfg(all(windows, feature = "angle-interop"))]
 +pub fn angle_texture_counts() -> [u64; 3] {
-+    [&DIRECT_UNLOCKS, &LOCAL_COPIES, &DIRECT_FALLBACKS].map(|counter| counter.load(Ordering::Relaxed))
++    [&DIRECT_UNLOCKS, &LOCAL_COPIES, &DIRECT_FALLBACKS]
++        .map(|counter| counter.load(Ordering::Relaxed))
 +}
 +
 +pub fn counts() -> [u64; 5] {
@@ -1843,6 +2051,10 @@ index 0000000000000000000000000000000000000000..60c44e2e3404b09836fb5affa6209dd8
 +static INTEROP: AtomicU64 = AtomicU64::new(0);
 +#[cfg(windows)]
 +static SAME_FRAME_HITS: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++static PRODUCER_COPIES: AtomicU64 = AtomicU64::new(0);
++#[cfg(all(windows, not(feature = "angle-interop")))]
++static WGL_DIRECT_IMPORTS: AtomicU64 = AtomicU64::new(0);
 +#[cfg(windows)]
 +static READBACK: AtomicU64 = AtomicU64::new(0);
 +#[cfg(windows)]
@@ -1875,10 +2087,34 @@ index 0000000000000000000000000000000000000000..60c44e2e3404b09836fb5affa6209dd8
 +    SAME_FRAME_HITS.load(Ordering::Relaxed)
 +}
 +
-+#[cfg(all(windows, feature = "angle-interop"))]
++#[cfg(windows)]
 +pub(crate) fn same_frame_hit() {
 +    if ACTIVE.load(Ordering::Relaxed) {
 +        SAME_FRAME_HITS.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++#[cfg(windows)]
++pub fn producer_copies() -> u64 {
++    PRODUCER_COPIES.load(Ordering::Relaxed)
++}
++
++#[cfg(windows)]
++pub(crate) fn producer_copy() {
++    if ACTIVE.load(Ordering::Relaxed) {
++        PRODUCER_COPIES.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++#[cfg(all(windows, not(feature = "angle-interop")))]
++pub fn wgl_direct_imports() -> u64 {
++    WGL_DIRECT_IMPORTS.load(Ordering::Relaxed)
++}
++
++#[cfg(all(windows, not(feature = "angle-interop")))]
++pub(crate) fn wgl_direct_import() {
++    if ACTIVE.load(Ordering::Relaxed) {
++        WGL_DIRECT_IMPORTS.fetch_add(1, Ordering::Relaxed);
 +    }
 +}
 +
@@ -2534,17 +2770,17 @@ index 0000000000000000000000000000000000000000..0eacb19333874555cd883c8488163fc5
 +}
 diff --git a/components/media/backends/gstreamer/render/interop.rs b/components/media/backends/gstreamer/render/interop.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4dd994aca3112916c935bd8fbb34c188df3418dd
+index 0000000000000000000000000000000000000000..3f17ec2ab3908ebffd99c88938cc42f2768ba2c6
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop.rs
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,309 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 +
 +//! Keep the GStreamer BGRA sample device-resident until WebRender requests it.
-+//! A GPU copy isolates the converter's pool from compositor ownership. Failure
-+//! disables new imports for the rest of this one-window media session.
++//! Use an owned GPU copy by default. WGL can also sample a compatible converter
++//! buffer directly while the registration retains that buffer.
 +
 +#[cfg(feature = "angle-interop")]
 +mod angle;
@@ -2568,6 +2804,8 @@ index 0000000000000000000000000000000000000000..4dd994aca3112916c935bd8fbb34c188
 +#[cfg(feature = "angle-interop")]
 +use std::path::Path;
 +use std::sync::Arc;
++#[cfg(not(feature = "angle-interop"))]
++use std::sync::OnceLock;
 +use std::sync::atomic::{AtomicBool, Ordering};
 +
 +use gstreamer_video::ffi::GstVideoFrame;
@@ -2582,6 +2820,15 @@ index 0000000000000000000000000000000000000000..4dd994aca3112916c935bd8fbb34c188
 +use crate::mse_probe;
 +
 +static DISABLED: AtomicBool = AtomicBool::new(false);
++#[cfg(not(feature = "angle-interop"))]
++static WGL_DIRECT_REQUESTED: OnceLock<bool> = OnceLock::new();
++#[cfg(not(feature = "angle-interop"))]
++static WGL_DIRECT_FAILED: AtomicBool = AtomicBool::new(false);
++
++#[cfg(not(feature = "angle-interop"))]
++fn retire_wgl_direct() {
++    WGL_DIRECT_FAILED.store(true, Ordering::Release);
++}
 +
 +#[cfg(feature = "angle-interop")]
 +fn loaded_angle_module(path: &Path) -> Option<HMODULE> {
@@ -2622,6 +2869,12 @@ index 0000000000000000000000000000000000000000..4dd994aca3112916c935bd8fbb34c188
 +        if !self.unlock() {
 +            mse_probe::UNLOCK_FAILED.fetch_add(1, Ordering::Relaxed);
 +            DISABLED.store(true, Ordering::Release);
++            return None;
++        }
++        #[cfg(not(feature = "angle-interop"))]
++        if self.is_borrowed() {
++            // Drop the WGL registration before returning the GstBuffer to the
++            // converter pool. Only owned copies can enter the idle cache.
 +            return None;
 +        }
 +        Some(self)
@@ -2671,6 +2924,23 @@ index 0000000000000000000000000000000000000000..4dd994aca3112916c935bd8fbb34c188
 +}
 +
 +impl Sample {
++    #[cfg(not(feature = "angle-interop"))]
++    fn direct_wgl(&self, width: u32, height: u32) -> Option<Box<platform::LockedTexture>> {
++        let requested = *WGL_DIRECT_REQUESTED.get_or_init(|| {
++            std::env::var_os("WEBRUST2_WGL_DIRECT").as_deref() == Some(OsStr::new("1"))
++        });
++        if !requested || WGL_DIRECT_FAILED.load(Ordering::Acquire) {
++            return None;
++        }
++        let surface = surface::borrow_converter(&self.buffer, width, height)?;
++        let Some(texture) = platform::lock(surface) else {
++            retire_wgl_direct();
++            return None;
++        };
++        mse_probe::wgl_direct_import();
++        Some(Box::new(texture))
++    }
++
 +    fn with_mapped_bgra<T>(
 +        &self,
 +        use_plane: impl FnOnce(MappedBgra<'_>) -> Option<T>,
@@ -2728,7 +2998,6 @@ index 0000000000000000000000000000000000000000..4dd994aca3112916c935bd8fbb34c188
 +            let (recycled, same_frame) = idle.map_or((None, false), |(value, same_frame)| {
 +                (value.downcast::<platform::LockedTexture>().ok(), same_frame)
 +            });
-+            #[cfg(feature = "angle-interop")]
 +            let recycled = match (recycled, same_frame) {
 +                (Some(mut texture), true) => {
 +                    if texture.relock_cached() {
@@ -2736,12 +3005,15 @@ index 0000000000000000000000000000000000000000..4dd994aca3112916c935bd8fbb34c188
 +                        mse_probe::imported();
 +                        return Some(texture);
 +                    }
-+                    Some(texture)
++                    None
 +                },
 +                (texture, _) => texture,
 +            };
 +            #[cfg(not(feature = "angle-interop"))]
-+            let _ = same_frame;
++            if let Some(texture) = self.direct_wgl(w, h) {
++                mse_probe::imported();
++                return Some(texture);
++            }
 +            let existing = recycled
 +                .as_deref()
 +                .and_then(platform::LockedTexture::reusable);
@@ -4287,10 +4559,10 @@ index 0000000000000000000000000000000000000000..c72e68a037e87adcd2dd96ee1c6e0f71
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/surface.rs b/components/media/backends/gstreamer/render/interop/surface.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..3b19cac9fc4a291cc469832774c9f0da1daeae47
+index 0000000000000000000000000000000000000000..760ac81069428070988cf317ead7e899e6287225
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/surface.rs
-@@ -0,0 +1,432 @@
+@@ -0,0 +1,520 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -4399,6 +4671,10 @@ index 0000000000000000000000000000000000000000..3b19cac9fc4a291cc469832774c9f0da
 +    texture: NonNull<ID3D11Texture2D>,
 +    size: (u32, u32),
 +    device: NonNull<ID3D11Device>,
++    // A referenced GstBuffer prevents the converter pool from reissuing its
++    // texture while WGL owns the registration, even after the native map ends.
++    #[cfg(not(feature = "angle-interop"))]
++    converter_buffer: Option<gst::Buffer>,
 +}
 +
 +impl Surface {
@@ -4461,6 +4737,11 @@ index 0000000000000000000000000000000000000000..3b19cac9fc4a291cc469832774c9f0da
 +    pub(super) fn texture(&self) -> *mut c_void {
 +        self.texture.as_ptr().cast()
 +    }
++
++    #[cfg(not(feature = "angle-interop"))]
++    pub(super) fn is_borrowed(&self) -> bool {
++        self.converter_buffer.is_some()
++    }
 +}
 +
 +impl Drop for Surface {
@@ -4490,12 +4771,21 @@ index 0000000000000000000000000000000000000000..3b19cac9fc4a291cc469832774c9f0da
 +    Fresh(Surface),
 +}
 +
-+pub(super) fn copy(
++struct Source {
++    texture: NonNull<ID3D11Resource>,
++    device: NonNull<ID3D11Device>,
++    context: NonNull<ID3D11DeviceContext>,
++    subresource: u32,
++    #[cfg(not(feature = "angle-interop"))]
++    desc: D3D11_TEXTURE2D_DESC,
++}
++
++fn with_source<T>(
 +    buffer: &gst::BufferRef,
 +    width: u32,
 +    height: u32,
-+    reusable: Option<&Surface>,
-+) -> Result<Transfer, &'static str> {
++    use_source: impl FnOnce(Source) -> Result<T, &'static str>,
++) -> Result<T, &'static str> {
 +    if width == 0 || height == 0 || buffer.n_memory() != 1 {
 +        return Err("dimensions");
 +    }
@@ -4639,6 +4929,72 @@ index 0000000000000000000000000000000000000000..3b19cac9fc4a291cc469832774c9f0da
 +        return Err("native-handle");
 +    }
 +
++    use_source(Source {
++        texture: source,
++        device,
++        context,
++        subresource,
++        #[cfg(not(feature = "angle-interop"))]
++        desc: source_desc,
++    })
++}
++
++#[cfg(not(feature = "angle-interop"))]
++pub(super) fn borrow_converter(buffer: &gst::Buffer, width: u32, height: u32) -> Option<Surface> {
++    with_source(buffer, width, height, |source| {
++        // WGL binds a whole texture, so an array, mip chain, or padding
++        // outside the visible dimensions requires the existing cropped copy.
++        if source.subresource != 0
++            || source.desc.MipLevels != 1
++            || source.desc.ArraySize != 1
++            || (source.desc.Width, source.desc.Height) != (width, height)
++            || source.desc.BindFlags & D3D11_BIND_SHADER_RESOURCE == 0
++        {
++            return Err("wgl-direct-descriptor");
++        }
++        let texture = source.texture.cast::<ID3D11Texture2D>();
++        // SAFETY: with_source verified both interfaces and holds their owning
++        // memory live. The owned references survive the native map. The cloned
++        // GstBuffer also prevents the pool from handing out the same storage.
++        unsafe {
++            texture.as_ref().AddRef();
++            source.device.as_ref().AddRef();
++        }
++        Ok(Surface {
++            texture,
++            size: (width, height),
++            device: source.device,
++            converter_buffer: Some(buffer.clone()),
++        })
++    })
++    .ok()
++}
++
++pub(super) fn copy(
++    buffer: &gst::BufferRef,
++    width: u32,
++    height: u32,
++    reusable: Option<&Surface>,
++) -> Result<Transfer, &'static str> {
++    with_source(buffer, width, height, |source| {
++        copy_source(source, width, height, reusable)
++    })
++}
++
++fn copy_source(
++    source: Source,
++    width: u32,
++    height: u32,
++    reusable: Option<&Surface>,
++) -> Result<Transfer, &'static str> {
++    let Source {
++        texture: source,
++        device,
++        context,
++        subresource,
++        ..
++    } = source;
++
 +    let desc = D3D11_TEXTURE2D_DESC {
 +        Width: width,
 +        Height: height,
@@ -4683,7 +5039,8 @@ index 0000000000000000000000000000000000000000..3b19cac9fc4a291cc469832774c9f0da
 +                    source.as_ptr(),
 +                    subresource,
 +                    &source_box,
-+                )
++                );
++                super::mse_probe::producer_copy();
 +            })?;
 +            return (device.as_ref().GetDeviceRemovedReason() >= 0)
 +                .then_some(Transfer::Updated)
@@ -4705,6 +5062,8 @@ index 0000000000000000000000000000000000000000..3b19cac9fc4a291cc469832774c9f0da
 +            texture,
 +            device,
 +            size: (width, height),
++            #[cfg(not(feature = "angle-interop"))]
++            converter_buffer: None,
 +        };
 +        surface.write(|| {
 +            context.as_ref().CopySubresourceRegion(
@@ -4716,7 +5075,8 @@ index 0000000000000000000000000000000000000000..3b19cac9fc4a291cc469832774c9f0da
 +                source.as_ptr(),
 +                subresource,
 +                &source_box,
-+            )
++            );
++            super::mse_probe::producer_copy();
 +        })?;
 +        (device.as_ref().GetDeviceRemovedReason() >= 0)
 +            .then_some(Transfer::Fresh(surface))
@@ -4955,10 +5315,10 @@ index 0000000000000000000000000000000000000000..e4d0c8cac2f194fe3c247c9968edf89d
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/wgl.rs b/components/media/backends/gstreamer/render/interop/wgl.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d7d7c2ab1eca749945f3354145244df8822707b0
+index 0000000000000000000000000000000000000000..8a2658de20ac499b86a264437f62146a5af6b563
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/wgl.rs
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,332 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -5171,6 +5531,10 @@ index 0000000000000000000000000000000000000000..d7d7c2ab1eca749945f3354145244df8
 +        self.id
 +    }
 +
++    pub(super) fn is_borrowed(&self) -> bool {
++        self.surface.is_borrowed()
++    }
++
 +    pub(super) fn reusable(&self) -> Option<&Surface> {
 +        // SAFETY: Query the current thread only. The associated WGL container
 +        // holds its device and resource alive while unlocked.
@@ -5201,6 +5565,12 @@ index 0000000000000000000000000000000000000000..d7d7c2ab1eca749945f3354145244df8
 +        // and the caller submitted its D3D writes before returning it to WGL.
 +        self.locked = unsafe { (self.interop.lock_objects)(self.device, 1, &mut object) } != 0;
 +        self.locked
++    }
++
++    /// The handler supplies this texture only for the same slot and frame
++    /// generation. WGL can take back its lock without another D3D11 write.
++    pub(super) fn relock_cached(&mut self) -> bool {
++        self.relock()
 +    }
 +
 +    fn configure_sampling(&self) -> bool {
@@ -5272,8 +5642,12 @@ index 0000000000000000000000000000000000000000..d7d7c2ab1eca749945f3354145244df8
 +    fn drop(&mut self) {
 +        if self.release() {
 +            // SAFETY: This is the sole owner of the Surface and its WGL handles
-+            // have been released. Keep its COM references if cleanup fails.
++            // have been released. Keep its COM and optional converter buffer
++            // references if cleanup fails, since driver ownership is uncertain.
 +            unsafe { ManuallyDrop::drop(&mut self.surface) };
++        } else if self.is_borrowed() {
++            // One lost registration must not retain a new pool buffer per frame.
++            super::retire_wgl_direct();
 +        }
 +    }
 +}
@@ -6871,6 +7245,93 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..efc6b160bd4c8998dd53b161b325a37b
              })
              .map_err(move |error| {
                  if let std::io::ErrorKind::InvalidData = error.kind() {
+diff --git a/components/paint/paint.rs b/components/paint/paint.rs
+index d8c298c7c93b8ae6d719e17ab782cc8444861251..988ef64844abe0b0994f98ca44fdf314dd64ec8a 100644
+--- a/components/paint/paint.rs
++++ b/components/paint/paint.rs
+@@ -621,23 +621,30 @@ impl Paint {
+             memory_report += painter.borrow().report_memory();
+         }
+ 
+-        let mut reports = vec![
+-            Report {
+-                path: path!["webrender", "fonts"],
+-                kind: ReportKind::ExplicitJemallocHeapSize,
+-                size: memory_report.fonts,
+-            },
+-            Report {
+-                path: path!["webrender", "images"],
+-                kind: ReportKind::ExplicitJemallocHeapSize,
+-                size: memory_report.images,
+-            },
+-            Report {
+-                path: path!["webrender", "display-list"],
+-                kind: ReportKind::ExplicitJemallocHeapSize,
+-                size: memory_report.display_list,
+-            },
+-        ];
++        // Texture storage and upload PBOs are GPU allocations. The texture
++        // cache metadata below is the backend's CPU-side LRU bookkeeping.
++        // Render-task arrays overlap the frame allocator, so report only the
++        // allocator reservation for active frames.
++        let mut reports: Vec<_> = [
++            ("fonts", memory_report.fonts),
++            ("images", memory_report.images),
++            ("display-list", memory_report.display_list),
++            ("clip-stores", memory_report.clip_stores),
++            ("hit-testers", memory_report.hit_testers),
++            (
++                "texture-cache-metadata",
++                memory_report.texture_cache_structures,
++            ),
++            ("frame-allocator", memory_report.frame_allocator),
++            ("upload-staging", memory_report.upload_staging_memory),
++        ]
++        .into_iter()
++        .map(|(name, size)| Report {
++            path: path!["webrender", name],
++            kind: ReportKind::ExplicitJemallocHeapSize,
++            size,
++        })
++        .collect();
+ 
+         perform_memory_report(|ops| {
+             let scroll_trees_memory_usage = self
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+index 4a4ba11416da9d4bc7405817a45f54de5cd25715..11060c24b84971712fc732f754d59ff6c39fcedc 100644
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -841,8 +841,15 @@ impl Painter {
+     }
+ 
+     pub(crate) fn report_memory(&self) -> MemoryReport {
+-        self.webrender_api
+-            .report_memory(MallocSizeOfOps::new(servo_allocator::usable_size, None))
++        let mut report = self
++            .webrender_api
++            .report_memory(MallocSizeOfOps::new(servo_allocator::usable_size, None));
++        if let Some(renderer) = &self.webrender_renderer {
++            // The backend reports scene and resource bookkeeping. Frame and
++            // upload storage belong to the renderer on this Paint thread.
++            report += renderer.report_memory(std::ptr::null_mut());
++        }
++        report
+     }
+ 
+     pub(crate) fn change_running_animations_state(
+diff --git a/components/script/dom/fetch/response.rs b/components/script/dom/fetch/response.rs
+index e1850c22cefd2d81a0a685469a71fbb18c0f11af..0afcb4d84f76f00d20b8ce6b9c622aef58507f34 100644
+--- a/components/script/dom/fetch/response.rs
++++ b/components/script/dom/fetch/response.rs
+@@ -546,7 +546,7 @@ impl Response {
+ 
+     pub(crate) fn stream_chunk(&self, cx: &mut js::context::JSContext, chunk: Bytes) {
+         if let Some(body) = self.fetch_body_stream.get() {
+-            body.enqueue_native(cx, chunk.to_vec());
++            body.enqueue_native(cx, chunk);
+         }
+     }
+ 
 diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
 index c0678eb9877bc8bb9d7ddc49cbe610dc1a6453d2..2bdb24ccc36ce3c575c1e9a33804628af740f289 100644
 --- a/components/script/dom/globalscope/globalscope.rs
@@ -9240,6 +9701,44 @@ index 0000000000000000000000000000000000000000..94669393d35767948951d8d59219d7a6
 +        SetOnremovesourcebuffer
 +    );
 +}
+diff --git a/components/script/dom/stream/readablestream.rs b/components/script/dom/stream/readablestream.rs
+index 1de403963303e797cf69c6dcb0e4bda46c25bb0c..5348083abb4535a87f3b3c1c0622f209c9c514b9 100644
+--- a/components/script/dom/stream/readablestream.rs
++++ b/components/script/dom/stream/readablestream.rs
+@@ -1156,21 +1156,29 @@ impl ReadableStream {
+     }
+ 
+     /// <https://streams.spec.whatwg.org/#readablestream-enqueue>
+-    pub(crate) fn enqueue_native(&self, cx: &mut JSContext, bytes: Vec<u8>) {
++    pub(crate) fn enqueue_native(
++        &self,
++        cx: &mut JSContext,
++        bytes: impl AsRef<[u8]> + Into<Vec<u8>>,
++    ) {
+         match self.controller.borrow().as_ref() {
+             Some(ControllerType::Default(controller)) => controller
+                 .get()
+                 .expect("Stream should have controller.")
+-                .enqueue_native(cx, bytes),
++                .enqueue_native(cx, bytes.into()),
+             Some(ControllerType::Byte(controller)) => {
+-                if bytes.is_empty() {
++                let payload = bytes.as_ref();
++                if payload.is_empty() {
+                     return;
+                 }
+ 
+                 let controller = controller.get().expect("Stream should have controller.");
+                 rooted!(&in(cx) let mut chunk_object = ptr::null_mut::<JSObject>());
+-                create_buffer_source::<Uint8>(cx, &bytes, chunk_object.handle_mut())
++                create_buffer_source::<Uint8>(cx, payload, chunk_object.handle_mut())
+                     .expect("failed to create buffer source for native byte chunk.");
++                // The typed array now owns its copy. Release the network bytes
++                // before the controller moves the JS buffer or fulfills a read.
++                drop(bytes);
+ 
+                 let chunk = RootedTraceableBox::new(HeapBufferSource::<ArrayBufferViewU8>::new(
+                     chunk_object.handle(),
 diff --git a/components/script/dom/url/url.rs b/components/script/dom/url/url.rs
 index 7af3ab63a6e7762c5e4e3973e0379babd91ae564..bba426eb861de740b4f523004994bf6ea0656c1a 100644
 --- a/components/script/dom/url/url.rs

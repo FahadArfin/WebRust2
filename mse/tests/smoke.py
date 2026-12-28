@@ -20,7 +20,8 @@ SUITES = {
     "all": ["muxed", "lifecycle", "negative", "multi"],
 }
 BACK_BUFFER_WINDOWS = {"back-buffer": 6, "back-buffer-control": 0}
-PLAYBACK = {"muxed", "multi", *WEBM_CODECS, *BACK_BUFFER_WINDOWS}
+APPEND_MEMORY_MIB = 1
+PLAYBACK = {"muxed", "multi", "append-memory", *WEBM_CODECS, *BACK_BUFFER_WINDOWS}
 
 
 def test_page(cases, files):
@@ -28,6 +29,8 @@ def test_page(cases, files):
     sources = ["harness", "playback", "lifecycle", "negative"]
     if BACK_BUFFER_WINDOWS.keys() & set(cases):
         sources.append("back_buffer")
+    if "append-memory" in cases:
+        sources.append("append_memory")
     scripts = "".join(
         "<script>\n" + (HERE / f"{name}.js").read_text(encoding="utf-8") + "\n</script>"
         for name in sources
@@ -57,6 +60,10 @@ def verdict(report):
             continue
         sample = result.get("evidence")
         if not isinstance(sample, dict) or not result.get("updates"):
+            return "missing-evidence"
+        if result["name"] == "append-memory" and sample.get("rejectedBytes") != (
+            APPEND_MEMORY_MIB * 1024 * 1024 + 1
+        ):
             return "missing-evidence"
         if result["name"] in PLAYBACK:
             if not (
@@ -113,7 +120,7 @@ def run(args, report):
         directory = Path(tmp)
         cases = set(report["cases"])
         tracks = cases & {"muxed", *WEBM_CODECS}
-        if cases & {"lifecycle", "negative", "multi", *BACK_BUFFER_WINDOWS}:
+        if cases & {"lifecycle", "negative", "multi", "append-memory", *BACK_BUFFER_WINDOWS}:
             tracks.add("video")
         if "multi" in cases:
             tracks.add("audio")
@@ -131,6 +138,12 @@ def run(args, report):
             raise ValueError("Expected 14 one-second fragments below the native byte quota")
         report.update(backBufferWindowSeconds=back_window, fixtureBytes=fixture_bytes)
         host_env["WEBRUST2_MSE_BACK_SECONDS"] = str(back_window)
+    if args.case == "append-memory":
+        limit = APPEND_MEMORY_MIB * 1024 * 1024
+        if sum(map(len, media.values())) >= limit:
+            raise ValueError("The playback fixture must fit the append memory limit")
+        host_env["WEBRUST2_MSE_APPEND_MEMORY_MIB"] = str(APPEND_MEMORY_MIB)
+        report["appendMemoryLimitBytes"] = limit
     queue = Queue(maxsize=256)
     page = test_page(report["cases"], files)
     with serve(page, media, queue) as url:
@@ -147,7 +160,7 @@ def main():
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable")
     parser.add_argument("--isolated-desktop", action="store_true", help="Windows only")
     parser.add_argument("--case", choices=[*SUITES, *SUITES["all"], *WEBM_CODECS,
-                                          *BACK_BUFFER_WINDOWS], default="smoke")
+                                          *BACK_BUFFER_WINDOWS, "append-memory"], default="smoke")
     parser.add_argument("--timeout", type=float, help="Host timeout in seconds (8 or 25 for eviction)")
     parser.add_argument("--require-frames", action="store_true",
                         help="Require changing canvas pixels or multiple video frame callbacks")

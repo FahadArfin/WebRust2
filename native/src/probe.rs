@@ -231,6 +231,13 @@ impl Probe {
                         "streamedBytes": bytes,
                         "discardedOversizedReplays": servo::discarded_oversized_replays()
                     });
+                    let append = servo_media_gstreamer::append_memory_snapshot();
+                    line["appendMemory"] = json!({
+                        "retainedBytes": append.retained_bytes,
+                        "peakRetainedBytes": append.peak_retained_bytes,
+                        "limitBytes": append.limit_bytes,
+                        "rejectedAppends": append.rejected_appends,
+                    });
                     line["nativeBuffers"] = json!({
                         "d3d11Avc": avc, "d3d11Vp9": vp9, "d3d11Av1": av1,
                         "otherVideo": other, "d3d11Convert": converted
@@ -240,6 +247,8 @@ impl Probe {
                         let [surfaces, copies, fallback] =
                             servo_media_gstreamer::mse_probe::surface_counts();
                         line["nativeBuffers"]["d3d11Interop"] = json!(surfaces);
+                        line["nativeBuffers"]["producerCopies"] =
+                            json!(servo_media_gstreamer::mse_probe::producer_copies());
                         line["nativeBuffers"]["surfaceReadbacks"] = json!(copies);
                         line["nativeBuffers"]["interopFallbacks"] = json!(fallback);
                         line["nativeBuffers"]["paddedMappedUploads"] =
@@ -258,6 +267,11 @@ impl Probe {
                             line["nativeBuffers"]["angleDirectUnlocks"] = json!(direct);
                             line["nativeBuffers"]["angleLocalCopies"] = json!(local);
                             line["nativeBuffers"]["angleDirectFallbacks"] = json!(fallbacks);
+                        }
+                        #[cfg(not(feature = "angle"))]
+                        {
+                            line["nativeBuffers"]["wglDirectImports"] =
+                                json!(servo_media_gstreamer::mse_probe::wgl_direct_imports());
                         }
                         line["nativeBuffers"]["createdTextures"] = json!(created);
                         line["nativeBuffers"]["reusedTextures"] = json!(reused);
