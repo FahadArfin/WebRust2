@@ -1,0 +1,2 @@
+*.patch -text diff whitespace=-blank-at-eol,-space-before-tab
+*.sha256 text eol=lf

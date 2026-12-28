@@ -2,9 +2,9 @@ name: Windows Servo runtime
 on:
   workflow_dispatch:
   push:
-    paths-ignore: ["player/**", ".github/workflows/player.yml", "native/**", ".github/workflows/native.yml", "**.md"]
+    paths-ignore: ["mse/**", "gecko/**", ".github/workflows/mse.yml", ".github/workflows/gecko.yml", "player/**", ".github/workflows/player.yml", "native/**", ".github/workflows/native.yml", "**.md"]
   pull_request:
-    paths-ignore: ["player/**", ".github/workflows/player.yml", "native/**", ".github/workflows/native.yml", "**.md"]
+    paths-ignore: ["mse/**", "gecko/**", ".github/workflows/mse.yml", ".github/workflows/gecko.yml", "player/**", ".github/workflows/player.yml", "native/**", ".github/workflows/native.yml", "**.md"]
 permissions:
   contents: read
 jobs:

@@ -2,7 +2,13 @@
 // Embedding follows the Servo Project Developers' winit_minimal example (v0.9.0).
 
 mod destination;
+#[cfg(feature = "mse")]
+mod gst_setup;
 mod input;
+#[cfg(feature = "mse")]
+mod mse_args;
+#[cfg(feature = "mse")]
+mod probe;
 
 // Export the discrete-GPU hints that surfman checks on hybrid Windows PCs.
 // Windows and the driver still determine which adapter is actually used.
@@ -37,7 +43,8 @@ use winit::window::{Window, WindowId};
 
 type Failure = Box<dyn Error>;
 
-fn main() -> Result<(), Failure> {
+#[cfg(not(feature = "mse"))]
+fn direct_url() -> Url {
     let mut args = std::env::args_os().skip(1);
     let url = match (args.next(), args.next()) {
         (Some(raw), None) => raw.to_str().and_then(destination::parse),
@@ -48,12 +55,35 @@ fn main() -> Result<(), Failure> {
         std::process::exit(2);
     };
 
+    url
+}
+
+fn main() -> Result<(), Failure> {
+    #[cfg(not(feature = "mse"))]
+    let url = direct_url();
+    #[cfg(feature = "mse")]
+    let mse_args::Args { url, muted, report } = mse_args::parse().unwrap_or_else(|message| {
+        eprintln!("{message}\n{}", mse_args::USAGE);
+        std::process::exit(2);
+    });
+    #[cfg(feature = "mse")]
+    gst_setup::configure(muted)?;
+
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| "Failed to install the TLS provider")?;
     let event_loop = EventLoop::<Signal>::with_user_event().build()?;
     let mut app = App {
-        launch: Some((url, event_loop.create_proxy())),
+        launch: Some(Launch {
+            url,
+            proxy: event_loop.create_proxy(),
+            #[cfg(feature = "mse")]
+            muted,
+        }),
+        #[cfg(feature = "mse")]
+        probe: report
+            .map(|file| probe::Probe::new(file, muted))
+            .transpose()?,
         page: None,
         error: None,
     };
@@ -120,6 +150,13 @@ impl WebViewDelegate for Delegate {
     }
 }
 
+struct Launch {
+    url: Url,
+    proxy: EventLoopProxy<Signal>,
+    #[cfg(feature = "mse")]
+    muted: bool,
+}
+
 struct Page {
     // Drop the view and rendering resources while the native window still exists.
     view: WebView,
@@ -132,11 +169,8 @@ struct Page {
 }
 
 impl Page {
-    fn open(
-        event_loop: &ActiveEventLoop,
-        url: Url,
-        proxy: EventLoopProxy<Signal>,
-    ) -> Result<Self, Failure> {
+    fn open(event_loop: &ActiveEventLoop, launch: Launch) -> Result<Self, Failure> {
+        let Launch { url, proxy, .. } = launch;
         let attributes = Window::default_attributes()
             .with_title("WebRust2 • Experimental Servo")
             .with_inner_size(LogicalSize::new(1100, 760));
@@ -180,11 +214,27 @@ impl Page {
             visible: Cell::new(true),
             redraw_pending: Cell::new(false),
         });
-        let view = WebViewBuilder::new(&servo, context.clone())
+        let builder = WebViewBuilder::new(&servo, context.clone())
             .url(url)
             .hidpi_scale_factor(Scale::new(delegate.window.scale_factor() as f32))
-            .delegate(delegate.clone())
-            .build();
+            .delegate(delegate.clone());
+        #[cfg(feature = "mse")]
+        let builder = if launch.muted {
+            // Servo 0.9 has no per-WebView mute method. Keep the DOM state
+            // consistent with the backend mute for newly started media.
+            let content = Rc::new(servo::UserContentManager::new(&servo));
+            content.add_script(Rc::new(servo::UserScript::from(
+                r#"for (const name of ["loadstart", "play"]) {
+                    document.addEventListener(name, event => {
+                        if (event.target instanceof HTMLMediaElement) event.target.muted = true;
+                    }, true);
+                }"#,
+            )));
+            builder.user_content_manager(content)
+        } else {
+            builder
+        };
+        let view = builder.build();
         let page = Self {
             view,
             servo,
@@ -265,17 +315,19 @@ impl Page {
 }
 
 struct App {
-    launch: Option<(Url, EventLoopProxy<Signal>)>,
+    launch: Option<Launch>,
+    #[cfg(feature = "mse")]
+    probe: Option<probe::Probe>,
     page: Option<Page>,
     error: Option<Failure>,
 }
 
 impl ApplicationHandler<Signal> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        let Some((url, proxy)) = self.launch.take() else {
+        let Some(launch) = self.launch.take() else {
             return;
         };
-        match Page::open(event_loop, url, proxy) {
+        match Page::open(event_loop, launch) {
             Ok(page) => self.page = Some(page),
             Err(error) => {
                 self.error = Some(error);
@@ -310,11 +362,22 @@ impl ApplicationHandler<Signal> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(page) = &self.page else { return };
         page.servo.spin_event_loop();
-        event_loop.set_control_flow(if page.delegate.visible.get() && page.view.animating() {
-            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16))
+        let next = (page.delegate.visible.get() && page.view.animating())
+            .then(|| Instant::now() + Duration::from_millis(16));
+        #[cfg(feature = "mse")]
+        let next = if let Some(probe) = &mut self.probe {
+            match probe.poll(&page.view) {
+                Ok(Some(deadline)) => Some(next.map_or(deadline, |tick| tick.min(deadline))),
+                Ok(None) => return event_loop.exit(),
+                Err(error) => {
+                    self.error = Some(error.into());
+                    return event_loop.exit();
+                }
+            }
         } else {
-            ControlFlow::Wait
-        });
+            next
+        };
+        event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {

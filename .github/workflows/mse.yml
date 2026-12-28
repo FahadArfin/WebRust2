@@ -1,0 +1,83 @@
+name: WebRust2 Servo MediaSource
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["mse/**", "native/src/**", "native/build.rs", ".github/workflows/mse.yml"]
+  pull_request:
+    paths: ["mse/**", "native/src/**", "native/build.rs", ".github/workflows/mse.yml"]
+permissions:
+  contents: read
+concurrency:
+  group: mse-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 55
+    env:
+      CARGO_TARGET_DIR: D:\wr2
+      CARGO_BUILD_JOBS: 3
+      CARGO_INCREMENTAL: 0
+      CARGO_TERM_COLOR: never
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    defaults:
+      run:
+        working-directory: mse
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Prepare native dependencies
+        run: |
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+          git config --global core.longpaths true
+          rustup toolchain install 1.101.0 --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup override set 1.101.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./prepare.ps1
+          ./sdk/stage.ps1 -Destination D:\sdk
+      - name: Restore Rust dependencies
+        id: restore
+        uses: actions/cache/restore@3edfce9056124e459a23f683a21433670d47daca
+        with:
+          path: |
+            ~/.cargo/registry
+            D:\wr2
+          key: mse-v1-msvc-${{ hashFiles('mse/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            mse-v1-msvc-${{ hashFiles('mse/Cargo.lock') }}-
+            mse-v1-msvc-
+            msvc-servo-1.101-
+      - name: Compile the patched Servo engine and Rust host
+        id: build
+        run: |
+          ./sdk/activate.ps1 -Destination D:\sdk
+          cargo +1.101.0 build --locked
+      - name: Check host arguments and input handling
+        run: |
+          ./sdk/activate.ps1 -Destination D:\sdk
+          cargo +1.101.0 test --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./runtime.ps1 -Sdk D:\sdk -Destination D:\app
+          Copy-Item D:\wr2\debug\webrust2-mse.exe D:\app\
+          & D:\app\webrust2-mse.exe 'file:///invalid'
+          if ($LASTEXITCODE -ne 2) { throw "Expected URL rejection" }
+          exit 0
+      - name: Archive the developer executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: WebRust2-Servo-MSE-windows-x64
+          path: |
+            D:\wr2\debug\webrust2-mse.exe
+          if-no-files-found: error
+      - name: Save compilation work for the next native build
+        if: "!cancelled() && github.event_name == 'push' && steps.build.outcome != 'skipped' && steps.restore.outputs.cache-hit != 'true'"
+        uses: actions/cache/save@3edfce9056124e459a23f683a21433670d47daca
+        with:
+          path: |
+            ~/.cargo/registry
+            D:\wr2
+          key: ${{ steps.restore.outputs.cache-primary-key }}

@@ -3,6 +3,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 use url::{Host, Url};
 
+#[cfg(not(feature = "mse"))]
 pub const USAGE: &str = "Usage: webrust2-native <HTTPS URL or HTTP loopback IP URL>";
 
 pub fn allowed(url: &Url) -> bool {

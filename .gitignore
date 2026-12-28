@@ -9,3 +9,7 @@
 *.exe
 *.dll
 __pycache__/
+/mse/upstream/
+/mse/target/
+/mse/.stage/
+/gecko/target/

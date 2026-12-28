@@ -1,0 +1,39 @@
+[package]
+name = "webrust2-mse"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+publish = false
+license = "MPL-2.0"
+description = "WebRust2 experimental Servo Media Source Extensions host"
+build = "../native/build.rs"
+
+[workspace]
+exclude = ["upstream"]
+
+[[bin]]
+name = "webrust2-mse"
+path = "../native/src/main.rs"
+
+[features]
+default = ["mse"]
+mse = []
+
+[dependencies]
+gstreamer = "0.25"
+euclid = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+servo = { path = "upstream/components/servo", default-features = false, features = ["aws-lc-rs", "bundled", "harfrust", "js_jit", "media-gstreamer", "brotli-compression-stream", "subtlecrypto"] }
+url = "2.5"
+winit = "0.30.13"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+debug = 0
+strip = "debuginfo"
+opt-level = 2
