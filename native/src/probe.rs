@@ -130,6 +130,9 @@ impl Probe {
                 "compactMediaCache": crate::compact_media_cache(!direct),
                 "discardHistoryDocuments": crate::discard_history_documents(),
                 "startupGc": crate::startup_gc(!direct),
+                "videoRepaint": cfg!(windows)
+                    && std::env::var_os("WEBRUST2_D3D11_VIDEO_REPAINT").as_deref()
+                        == Some(std::ffi::OsStr::new("1")),
             })
         )?;
         servo_media_gstreamer::mse_probe::enable();

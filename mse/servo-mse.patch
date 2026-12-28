@@ -8210,10 +8210,10 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..ebdfb6cfb6f13cf41de82a6ecae22696
              .map_err(move |error| {
                  if let std::io::ErrorKind::InvalidData = error.kind() {
 diff --git a/components/paint/paint.rs b/components/paint/paint.rs
-index d8c298c7c93b8ae6d719e17ab782cc8444861251..988ef64844abe0b0994f98ca44fdf314dd64ec8a 100644
+index d8c298c7c93b8ae6d719e17ab782cc8444861251..317c1092d06db5a3f1756f1073db9a50191d1f5d 100644
 --- a/components/paint/paint.rs
 +++ b/components/paint/paint.rs
-@@ -621,23 +621,30 @@ impl Paint {
+@@ -621,23 +621,30 @@
              memory_report += painter.borrow().report_memory();
          }
  
@@ -8261,11 +8261,54 @@ index d8c298c7c93b8ae6d719e17ab782cc8444861251..988ef64844abe0b0994f98ca44fdf314
  
          perform_memory_report(|ops| {
              let scroll_trees_memory_usage = self
+@@ -791,7 +798,7 @@
+         }
+ 
+         for (painter_id, repaint_needed) in saw_webrender_frame_ready_for_painter.iter() {
+-            if let Some(painter) = self.maybe_painter(*painter_id) {
++            if let Some(mut painter) = self.maybe_painter_mut(*painter_id) {
+                 painter.handle_new_webrender_frame_ready(*repaint_needed);
+             }
+         }
 diff --git a/components/paint/painter.rs b/components/paint/painter.rs
-index 4a4ba11416da9d4bc7405817a45f54de5cd25715..11060c24b84971712fc732f754d59ff6c39fcedc 100644
+index 4a4ba11416da9d4bc7405817a45f54de5cd25715..aa387d51b90057cc4ebb73528688a22faf0c2dbf 100644
 --- a/components/paint/painter.rs
 +++ b/components/paint/painter.rs
-@@ -841,8 +841,15 @@ impl Painter {
+@@ -91,6 +91,8 @@
+ 
+     /// The number of frames pending to receive from WebRender.
+     pub(crate) pending_frames: Cell<usize>,
++    /// A visible native video image changed after the last requested frame.
++    native_video_frame_pending: Cell<bool>,
+ 
+     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
+     refresh_driver: Rc<BaseRefreshDriver>,
+@@ -283,6 +285,7 @@
+             rendering_context,
+             needs_repaint: Cell::default(),
+             pending_frames: Default::default(),
++            native_video_frame_pending: Cell::new(false),
+             screenshot_taker: Default::default(),
+             refresh_driver,
+             animation_refresh_driver_observer,
+@@ -610,6 +613,16 @@
+     pub(crate) fn generate_frame(&self, transaction: &mut Transaction, reason: RenderReasons) {
+         transaction.generate_frame(0, true /* present */, false /* tracked */, reason);
+         self.pending_frames.set(self.pending_frames.get() + 1);
++        // Any subsequent frame sees the native image updates already submitted.
++        self.native_video_frame_pending.set(false);
++    }
++
++    fn should_generate_native_video_frame(&self) -> bool {
++        self.native_video_frame_pending.get()
++            && self.pending_frames.get() == 0
++            && !self.frame_delayer.pending_frame
++            && self.frame_delayer.pending_canvas_images.is_empty()
++            && self.webview_renderers.values().any(|view| !view.hidden())
+     }
+ 
+     pub(crate) fn hit_test_at_point_with_api_and_document(
+@@ -841,8 +854,15 @@
      }
  
      pub(crate) fn report_memory(&self) -> MemoryReport {
@@ -8283,6 +8326,52 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..11060c24b84971712fc732f754d59ff6
      }
  
      pub(crate) fn change_running_animations_state(
+@@ -1185,6 +1205,12 @@
+                     }
+                     txn.update_image(key, desc, data.into(), &DirtyRect::All)
+                 },
++                ImageUpdate::UpdateNativeVideoFrame(view, key, desc, data) => {
++                    txn.update_image(key, desc, data.into(), &DirtyRect::All);
++                    if self.webview_renderer(view).is_some_and(|view| !view.hidden()) {
++                        self.native_video_frame_pending.set(true);
++                    }
++                },
+                 ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
+                     let Some(image) = self.animation_image_cache.get(&image_key) else {
+                         error!("Could not find image key in image cache.");
+@@ -1213,6 +1239,8 @@
+ 
+             self.screenshot_taker
+                 .prepare_screenshot_requests_for_render(&*self);
++        } else if self.should_generate_native_video_frame() {
++            self.generate_frame(&mut txn, RenderReasons::SCENE);
+         }
+ 
+         self.send_transaction(txn);
+@@ -1551,7 +1579,7 @@
+         }
+     }
+ 
+-    pub(crate) fn handle_new_webrender_frame_ready(&self, repaint_needed: bool) {
++    pub(crate) fn handle_new_webrender_frame_ready(&mut self, repaint_needed: bool) {
+         if repaint_needed {
+             self.refresh_cursor()
+         }
+@@ -1566,6 +1594,14 @@
+         if !repaint_needed {
+             self.screenshot_taker
+                 .maybe_trigger_paint_for_screenshot(self);
++        }
++
++        if self.should_generate_native_video_frame() {
++            // If updates arrived during the outstanding frame, request just
++            // one more scene using the latest resource data already submitted.
++            let mut transaction = Transaction::new();
++            self.generate_frame(&mut transaction, RenderReasons::SCENE);
++            self.send_transaction(transaction);
+         }
+     }
+ 
 diff --git a/components/script/dom/fetch/response.rs b/components/script/dom/fetch/response.rs
 index e1850c22cefd2d81a0a685469a71fbb18c0f11af..0afcb4d84f76f00d20b8ce6b9c622aef58507f34 100644
 --- a/components/script/dom/fetch/response.rs
@@ -8478,10 +8567,10 @@ index c0678eb9877bc8bb9d7ddc49cbe610dc1a6453d2..2bdb24ccc36ce3c575c1e9a33804628a
                      return true;
                  }
 diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
-index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc29d08a13 100644
+index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..c27ac0eb2fed0f5df68f57d374fe6271a643d844 100644
 --- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
 +++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
-@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
+@@ -10,6 +10,7 @@
  
  use atomic_refcell::AtomicRefCell;
  use bytes::Bytes;
@@ -8489,7 +8578,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
  use content_security_policy::sandboxing_directive::SandboxingFlagSet;
  use dom_struct::dom_struct;
  use embedder_traits::{MediaPositionState, MediaSessionEvent, MediaSessionPlaybackState};
-@@ -86,6 +87,7 @@ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+@@ -86,6 +87,7 @@
  use crate::dom::mediaerror::MediaError;
  use crate::dom::mediafragmentparser::MediaFragmentParser;
  use crate::dom::medialist::MediaList;
@@ -8497,7 +8586,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
  use crate::dom::mediastream::MediaStream;
  use crate::dom::node::virtualmethods::VirtualMethods;
  use crate::dom::node::{Node, NodeDamage, NodeTraits, UnbindContext};
-@@ -111,6 +113,7 @@ use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_reques
+@@ -111,6 +113,7 @@
  use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
  use crate::realms::enter_auto_realm;
  use crate::runtime::job_queue::MicrotaskRunnable;
@@ -8505,7 +8594,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
  use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
  
  /// A CSS file to style the media controls.
-@@ -188,6 +191,8 @@ pub(crate) struct HTMLMediaElement {
+@@ -188,6 +191,8 @@
      ready_state: Cell<ReadyState>,
      /// <https://html.spec.whatwg.org/multipage/#dom-media-srcobject>
      src_object: DomRefCell<Option<SrcObject>>,
@@ -8514,7 +8603,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
      /// <https://html.spec.whatwg.org/multipage/#dom-media-currentsrc>
      #[no_trace]
      current_src: AtomicRefCell<String>,
-@@ -216,6 +221,7 @@ pub(crate) struct HTMLMediaElement {
+@@ -216,6 +221,7 @@
      #[ignore_malloc_size_of = "servo_media"]
      #[no_trace]
      player: DomRefCell<Option<Arc<Mutex<dyn Player>>>>,
@@ -8522,7 +8611,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
      #[conditional_malloc_size_of]
      #[no_trace]
      video_renderer: Arc<Mutex<MediaFrameRenderer>>,
-@@ -411,6 +417,7 @@ impl HTMLMediaElement {
+@@ -411,6 +417,7 @@
              network_state: Cell::new(NetworkState::Empty),
              ready_state: Cell::new(ReadyState::HaveNothing),
              src_object: Default::default(),
@@ -8530,7 +8619,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
              current_src: Default::default(),
              generation_id: Cell::new(0),
              fired_loadeddata_event: Cell::new(false),
-@@ -428,6 +435,7 @@ impl HTMLMediaElement {
+@@ -428,6 +435,7 @@
              pending_play_promises: Default::default(),
              in_flight_play_promises_queue: Default::default(),
              player: Default::default(),
@@ -8538,7 +8627,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
              video_renderer: Arc::new(Mutex::new(MediaFrameRenderer::new(
                  document.webview_id(),
                  document.window().paint_api().clone(),
-@@ -497,9 +505,9 @@ impl HTMLMediaElement {
+@@ -497,9 +505,9 @@
                      error!("Could not play media: {error:?}");
                  }
              }
@@ -8551,20 +8640,20 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              error!("Could not pause player: {error:?}");
          }
-@@ -517,6 +525,12 @@ impl HTMLMediaElement {
+@@ -515,6 +523,12 @@
+         let document = self.owner_document();
+         if !document.is_active() || document.is_prompting_or_unloading() {
              return false;
-         }
- 
++        }
++
 +        // Even a paused MediaSource can receive more data. Keep it registered
 +        // for cleanup on document unload until the attachment is released.
 +        if self.media_source.get().is_some() {
 +            return true;
-+        }
-+
-         if self.in_error_state() {
-             return false;
          }
-@@ -602,8 +616,8 @@ impl HTMLMediaElement {
+ 
+         if self.in_error_state() {
+@@ -602,8 +616,8 @@
              .filter(|text_track| text_track.Mode() != TextTrackMode::Disabled)
              .flat_map(|text_track| text_track.cues(no_gc))
              .partition(|cue| {
@@ -8575,7 +8664,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
              })
      }
  
-@@ -647,9 +661,9 @@ impl HTMLMediaElement {
+@@ -647,9 +661,9 @@
                  other_cues
                      .iter()
                      .filter(|cue| {
@@ -8588,7 +8677,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
                                  .iter()
                                  .any(|newly_cue| **newly_cue == ****cue)
                      })
-@@ -667,8 +681,8 @@ impl HTMLMediaElement {
+@@ -667,8 +681,8 @@
          // timeupdate event at the element in the past 15 to 250ms and is not still running event
          // handlers for such an event, then the user agent must queue a media element task given the
          // media element to fire an event named timeupdate at the element.
@@ -8599,7 +8688,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              self.queue_media_element_task_to_fire_event(atom!("timeupdate"));
              self.next_timeupdate_event
-@@ -678,9 +692,9 @@ impl HTMLMediaElement {
+@@ -678,9 +692,9 @@
          // Step 7. If all of the cues in current cues have their text track cue active flag set,
          // none of the cues in other cues have their text track cue active flag set, and missed cues
          // is empty, then return.
@@ -8612,7 +8701,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              return;
          }
-@@ -694,10 +708,10 @@ impl HTMLMediaElement {
+@@ -694,10 +708,10 @@
          // playback position during normal playback, and there are cues in other cues that have
          // their text track cue pause-on-exit flag set and that either have their text track cue
          // active flag set or are also in missed cues, then immediately pause the media element.
@@ -8627,7 +8716,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
              })
          {
              self.Pause(cx);
-@@ -847,8 +861,8 @@ impl HTMLMediaElement {
+@@ -847,8 +861,8 @@
          // Generally "ended" and "looping" are exclusive. Here, the loop attribute is ignored to
          // seek back to start in case loop was set after playback ended.
          // <https://github.com/whatwg/html/issues/4487>
@@ -8638,7 +8727,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              self.seek(
                  self.earliest_possible_position(),
-@@ -880,9 +894,9 @@ impl HTMLMediaElement {
+@@ -880,9 +894,9 @@
              // readyState attribute has the value HAVE_FUTURE_DATA or HAVE_ENOUGH_DATA: notify about
              // playing for the element.
              match state {
@@ -8651,7 +8740,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
                      self.queue_media_element_task_to_fire_event(atom!("waiting"));
                  },
                  ReadyState::HaveFutureData | ReadyState::HaveEnoughData => {
-@@ -1078,11 +1092,11 @@ impl HTMLMediaElement {
+@@ -1078,11 +1092,11 @@
                  // > to fire an event named timeupdate at the element,
                  // > and queue a media element task given the media element
                  // > to fire an event named waiting at the element.
@@ -8668,7 +8757,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
                  {
                      self.queue_media_element_task_to_fire_event(atom!("timeupdate"));
                      self.queue_media_element_task_to_fire_event(atom!("waiting"));
-@@ -1269,7 +1283,7 @@ impl HTMLMediaElement {
+@@ -1269,7 +1283,7 @@
      }
  
      /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
@@ -8677,7 +8766,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          self.load_state.set(LoadState::LoadingFromSrcObject);
  
          // Step 9.object.1. Set the currentSrc attribute to the empty string.
-@@ -1284,7 +1298,7 @@ impl HTMLMediaElement {
+@@ -1284,7 +1298,7 @@
      }
  
      /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
@@ -8686,7 +8775,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          self.load_state.set(LoadState::LoadingFromSrcAttribute);
  
          // Step 9.attribute.1. If the src attribute's value is the empty string, then end
-@@ -1318,7 +1332,7 @@ impl HTMLMediaElement {
+@@ -1318,7 +1332,7 @@
      }
  
      /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
@@ -8695,7 +8784,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          self.load_state.set(LoadState::LoadingFromSourceChild);
  
          // Step 9.children.1. Let pointer be a position defined by two adjacent nodes in the media
-@@ -1346,8 +1360,8 @@ impl HTMLMediaElement {
+@@ -1346,8 +1360,8 @@
          // Step 9.children.3. If candidate has a media attribute whose value does not match the
          // environment, then end the synchronous section, and jump down to the failed with elements
          // step below.
@@ -8706,7 +8795,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              self.load_from_source_child_failure_steps(cx, source);
              return;
-@@ -1367,8 +1381,8 @@ impl HTMLMediaElement {
+@@ -1367,8 +1381,8 @@
          // type (including any codecs described by the codecs parameter, for types that define that
          // parameter), represents a type that the user agent knows it cannot render, then end the
          // synchronous section, and jump down to the failed with elements step below.
@@ -8717,7 +8806,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              self.load_from_source_child_failure_steps(cx, source);
              return;
-@@ -1508,6 +1522,10 @@ impl HTMLMediaElement {
+@@ -1508,6 +1522,10 @@
  
      /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
      fn resource_selection_algorithm_failure_steps(&self, cx: &JSContext) {
@@ -8728,7 +8817,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          match self.load_state.get() {
              LoadState::LoadingFromSrcObject => {
                  // Step 9.object.4. Failed with media provider: Reaching this step indicates that
-@@ -1534,7 +1552,50 @@ impl HTMLMediaElement {
+@@ -1534,7 +1552,50 @@
          }
      }
  
@@ -8779,7 +8868,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          if self.resource_url.borrow().is_none() && self.blob_url.borrow().is_none() {
              error!("Missing request url");
              if let Some(seek_lock) = seek_lock {
-@@ -1545,10 +1606,7 @@ impl HTMLMediaElement {
+@@ -1545,10 +1606,7 @@
          }
  
          let document = self.owner_document();
@@ -8791,7 +8880,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          let mut headers = HeaderMap::new();
          if let Ok(range_header_value) = RangeHeader::bytes(offset.unwrap_or(0)..) {
              headers.typed_insert(range_header_value);
-@@ -1622,13 +1680,46 @@ impl HTMLMediaElement {
+@@ -1622,10 +1680,43 @@
      }
  
      /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
@@ -8827,19 +8916,16 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
 +            }
              error!("Create media player error {:?}", e);
              self.resource_selection_algorithm_failure_steps(cx);
-             return;
-         }
- 
-+        if self.media_source.get().is_some() {
-+            self.update_keep_alive();
-+            self.delay_load_event(cx, false);
 +            return;
 +        }
 +
-         // Steps 1-2.
-         // Unapplicable, the `resource` variable already conveys which mode
-         // is in use.
-@@ -1785,17 +1876,17 @@ impl HTMLMediaElement {
++        if self.media_source.get().is_some() {
++            self.update_keep_alive();
++            self.delay_load_event(cx, false);
+             return;
+         }
+ 
+@@ -1785,17 +1876,17 @@
          // > its paused attribute is false, the element has not ended playback,
          // > playback has not stopped due to errors,
          // > and the element is not a blocked media element.
@@ -8864,7 +8950,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
      }
  
      /// <https://html.spec.whatwg.org/multipage/#paused-for-user-interaction>
-@@ -1814,6 +1905,7 @@ impl HTMLMediaElement {
+@@ -1814,6 +1905,7 @@
  
      /// <https://html.spec.whatwg.org/multipage/#media-element-load-algorithm>
      fn media_element_load_algorithm(&self, cx: &mut JSContext) {
@@ -8872,7 +8958,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          // Reset the flag that signals whether loadeddata was ever fired for
          // this invokation of the load algorithm.
          self.fired_loadeddata_event.set(false);
-@@ -1866,8 +1958,7 @@ impl HTMLMediaElement {
+@@ -1866,8 +1958,7 @@
                  current_fetch_context.cancel(CancelReason::Abort);
              }
  
@@ -8882,7 +8968,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
  
              // Step 7.4. Forget the media element's media-resource-specific tracks.
              self.AudioTracks(cx).clear();
-@@ -2071,6 +2162,10 @@ impl HTMLMediaElement {
+@@ -2071,6 +2162,10 @@
          *self.source_children_pointer.borrow_mut() = None;
          self.current_source_child.set(None);
  
@@ -8893,15 +8979,16 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          // Step 1. The user agent should cancel the fetching process.
          if let Some(ref mut current_fetch_context) = *self.current_fetch_context.borrow_mut() {
              current_fetch_context.cancel(CancelReason::Error);
-@@ -2179,12 +2274,20 @@ impl HTMLMediaElement {
+@@ -2179,12 +2274,20 @@
          self.queue_media_element_task_to_fire_event(atom!("seeking"));
  
          // Step 11. Set the current playback position to the new playback position.
 -        self.current_playback_position.set(time);
-+        let previous_position = self.current_playback_position.replace(time);
- 
+-
 -        if let Some(ref player) = *self.player.borrow() &&
 -            let Err(error) = player.lock().unwrap().seek(time)
++        let previous_position = self.current_playback_position.replace(time);
++
 +        if let Some(ref player) = *self.player.borrow()
 +            && let Err(error) = player.lock().unwrap().seek(time)
          {
@@ -8917,7 +9004,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          }
  
          self.current_seek_position.set(time);
-@@ -2231,6 +2334,20 @@ impl HTMLMediaElement {
+@@ -2231,6 +2334,20 @@
          self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
      }
  
@@ -8938,7 +9025,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
      fn player_id(&self) -> Option<usize> {
          self.player
              .borrow()
-@@ -2239,7 +2356,9 @@ impl HTMLMediaElement {
+@@ -2239,7 +2356,9 @@
      }
  
      fn create_media_player(&self, resource: &Resource) -> Result<(), ()> {
@@ -8948,7 +9035,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
              Resource::Object => {
                  if let Some(ref src_object) = *self.src_object.borrow() {
                      match src_object {
-@@ -2320,7 +2439,10 @@ impl HTMLMediaElement {
+@@ -2320,7 +2439,10 @@
                  self.media_type_id(),
                  HTMLMediaElementTypeId::HTMLVideoElement
              );
@@ -8960,7 +9047,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
                  self.Preload() == "auto"
              } else {
                  self.Loop()
-@@ -2329,6 +2451,9 @@ impl HTMLMediaElement {
+@@ -2329,6 +2451,9 @@
                  player_guard.set_download_buffering_enabled(should_enable_download_buffering)
              {
                  warn!("Could not set download buffering: {error:?}");
@@ -8970,10 +9057,11 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
              }
  
              if let Err(error) = player_guard.set_mute(self.is_muted()) {
-@@ -2339,6 +2464,16 @@ impl HTMLMediaElement {
+@@ -2338,6 +2463,16 @@
+             let id = player_guard.get_id();
              if shared_player_id.set(id).is_err() {
                  error!("Error setting player id. Already set?");
-             }
++            }
 +            if let Some(source) = media_source {
 +                // The source stays closed until this player's MediaSourceOpen event arrives.
 +                if !player_guard
@@ -8983,11 +9071,10 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
 +                    let _ = player_guard.stop();
 +                    return Err(());
 +                }
-+            }
+             }
              id
          };
- 
-@@ -2360,12 +2495,15 @@ impl HTMLMediaElement {
+@@ -2360,12 +2495,15 @@
      }
  
      fn reset_media_player(&self, no_gc: &NoGC) {
@@ -9005,7 +9092,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              error!("Could not stop player: {error:?}");
          }
-@@ -2380,16 +2518,16 @@ impl HTMLMediaElement {
+@@ -2380,16 +2518,16 @@
      }
  
      pub(crate) fn set_audio_track(&self, idx: usize, enabled: bool) {
@@ -9026,7 +9113,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              warn!("Could not set video track: {error:?}");
          }
-@@ -2422,8 +2560,8 @@ impl HTMLMediaElement {
+@@ -2422,8 +2560,8 @@
              // direction of playback is forwards, and the media element does not have a loop
              // attribute specified.
              PlaybackDirection::Forwards => {
@@ -9037,7 +9124,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
              },
              // Or: The current playback position is the earliest possible position, and the
              // direction of playback is backwards.
-@@ -2581,8 +2719,8 @@ impl HTMLMediaElement {
+@@ -2581,8 +2719,8 @@
              // enable, then set enable to true, otherwise, set enable to false.
              if let Some(servo_url) = self.resource_url.borrow().as_ref() {
                  let fragment = MediaFragmentParser::from(servo_url);
@@ -9048,7 +9135,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
                  {
                      audio_track_list.set_enabled(audio_track_list.len() - 1, true);
                  }
-@@ -2646,8 +2784,8 @@ impl HTMLMediaElement {
+@@ -2646,8 +2784,8 @@
              // information that would facilitate the selection of specific video tracks to
              // improve the user's experience, then: if this video track is the first such video
              // track, then set enable to true, otherwise, set enable to false.
@@ -9059,7 +9146,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
              {
                  let fragment = MediaFragmentParser::from(servo_url);
                  if let Some(id) = fragment.id() {
-@@ -2707,12 +2845,16 @@ impl HTMLMediaElement {
+@@ -2707,12 +2845,16 @@
          // in principle infinite), update the duration attribute to the value positive Infinity.
          // Note: The user agent will queue a media element task given the media element to fire an
          // event named durationchange at the element at this point.
@@ -9082,7 +9169,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
  
          // Step 5. For video elements, set the videoWidth and videoHeight attributes, and queue a
          // media element task given the media element to fire an event named resize at the media
-@@ -2751,10 +2893,10 @@ impl HTMLMediaElement {
+@@ -2751,10 +2893,10 @@
          // is still false, seek to that time.
          if let Some(servo_url) = self.resource_url.borrow().as_ref() {
              let fragment = MediaFragmentParser::from(servo_url);
@@ -9097,11 +9184,13 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
              {
                  self.seek(
                      initial_playback_position,
-@@ -2782,9 +2924,17 @@ impl HTMLMediaElement {
+@@ -2782,9 +2924,17 @@
      }
  
      fn playback_duration_changed(&self, duration: Option<Duration>) {
 -        let duration = duration.map_or(f64::INFINITY, |duration| duration.as_secs_f64());
+-
+-        if self.duration.get() == duration {
 +        let duration = self
 +            .media_source
 +            .get()
@@ -9110,14 +9199,37 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
 +            .unwrap_or_else(|| duration.map_or(f64::INFINITY, |value| value.as_secs_f64()));
 +        self.update_playback_duration(duration);
 +    }
- 
--        if self.duration.get() == duration {
++
 +    fn update_playback_duration(&self, duration: f64) {
 +        if duration.is_nan() || self.duration.get() == duration {
              return;
          }
  
-@@ -2841,8 +2991,8 @@ impl HTMLMediaElement {
+@@ -2822,16 +2972,19 @@
+             return;
+         }
+ 
+-        if let Some(frame) = self.video_renderer.lock().unwrap().current_frame() {
++        let (frame, layout_damage) = {
++            let mut renderer = self.video_renderer.lock().unwrap();
++            (renderer.current_frame(), renderer.take_frame_layout_damage())
++        };
++        if let Some(frame) = frame {
+             if video_element.set_natural_dimensions(
+                 no_gc,
+                 Some(frame.width as u32),
+                 Some(frame.height as u32),
+             ) {
+                 self.queue_media_element_task_to_fire_event(atom!("resize"));
+-            } else {
+-                // If the natural dimensions have not been changed, the node should be marked as
+-                // damaged to force a repaint with the new frame contents.
++            } else if layout_damage {
++                // A new image key or the legacy path still needs a display-list update.
+                 self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+             }
+         }
+@@ -2841,8 +2994,8 @@
          // The media engine signals that the source needs more data. If we already have a valid
          // fetch request, we do nothing. Otherwise, if we have no request and the previous request
          // was cancelled because we got an EnoughData event, we restart fetching where we left.
@@ -9128,7 +9240,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              // XXX(ferjm) Ideally we should just create a fetch request from
              // where we left. But keeping track of the exact next byte that the
-@@ -2858,8 +3008,8 @@ impl HTMLMediaElement {
+@@ -2858,8 +3011,8 @@
              return;
          }
  
@@ -9139,7 +9251,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
                  let mut data_source = current_fetch_context.data_source().borrow_mut();
                  data_source.set_locked(false);
                  data_source.process_into_player_from_queue(self.player.borrow().as_ref().unwrap())
-@@ -2880,8 +3030,8 @@ impl HTMLMediaElement {
+@@ -2880,8 +3033,8 @@
          // to avoid excessive buffer queueing, so we cancel the ongoing fetch request if we are able
          // to restart it from where we left. Otherwise, we continue the current fetch request,
          // assuming that some frames will be dropped.
@@ -9150,7 +9262,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              current_fetch_context.cancel(CancelReason::Backoff);
          }
-@@ -2893,12 +3043,22 @@ impl HTMLMediaElement {
+@@ -2893,12 +3046,22 @@
              return;
          }
  
@@ -9177,7 +9289,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          // https://html.spec.whatwg.org/multipage/#playing-the-media-resource
          // > When the current playback position of a media element changes (e.g. due to playback or seeking),
          // > the user agent must run the time marches on steps.
-@@ -3334,8 +3494,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3334,8 +3497,8 @@
          // Step 2. Set element's muted state to value.
          self.muted_state.set(Some(value));
  
@@ -9188,7 +9300,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              warn!("Could not set mute state: {error:?}");
          }
-@@ -3522,9 +3682,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3522,9 +3685,9 @@
          // change the playback speed.
          self.playback_rate.set(*value);
  
@@ -9201,7 +9313,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              warn!("Could not set the playback rate: {error:?}");
          }
-@@ -3538,6 +3698,13 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3538,6 +3701,13 @@
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-duration>
      fn Duration(&self) -> f64 {
@@ -9215,7 +9327,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          self.duration.get()
      }
  
-@@ -3573,8 +3740,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3573,8 +3743,8 @@
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-ended>
      fn Ended(&self) -> bool {
@@ -9226,7 +9338,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
      }
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-fastseek>
-@@ -3687,8 +3854,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3687,8 +3857,8 @@
  
          self.volume.set(*value);
  
@@ -9237,7 +9349,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              warn!("Could not set the volume: {error:?}");
          }
-@@ -3813,11 +3980,11 @@ pub(crate) enum MediaElementMicrotask {
+@@ -3813,11 +3983,11 @@
  impl MicrotaskRunnable for MediaElementMicrotask {
      fn handler(&self, cx: &mut JSContext) {
          let mut realm = match self {
@@ -9254,7 +9366,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
                  enter_auto_realm(cx, &**elem)
              },
          };
-@@ -3903,7 +4070,15 @@ impl BufferedDataSource {
+@@ -3903,7 +4073,15 @@
          self.locked.set(locked)
      }
  
@@ -9271,7 +9383,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          debug_assert_ne!(
              self.buffers.back(),
              Some(&DataBuffer::EndOfStream),
-@@ -3911,6 +4086,7 @@ impl BufferedDataSource {
+@@ -3911,6 +4089,7 @@
          );
  
          self.buffers.push_back(buffer);
@@ -9279,7 +9391,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
      }
  
      fn process_into_player_from_queue(
-@@ -3923,28 +4099,35 @@ impl BufferedDataSource {
+@@ -3923,28 +4102,35 @@
          }
  
          while let Some(buffer) = self.buffers.pop_front() {
@@ -9305,8 +9417,8 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          }
  
          Ok(())
-     }
- 
++    }
++
 +    fn write_to_player(
 +        player: &Arc<Mutex<dyn Player>>,
 +        buffer: DataBuffer,
@@ -9320,8 +9432,8 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
 +                warn!("Could not signal EOS to player: {error:?}");
 +            }),
 +        }
-+    }
-+
+     }
+ 
      fn reset(&mut self) {
          self.locked.set(true);
 -        self.buffers.clear();
@@ -9329,7 +9441,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
      }
  }
  
-@@ -4095,8 +4278,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4095,8 +4281,8 @@
              current_fetch_context.set_origin_clean(cors_status == CorsStatus::Safe);
          }
  
@@ -9340,7 +9452,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              // For range requests we get the size of the media asset from the Content-Range
              // header. Otherwise, we get it from the Content-Length header.
-@@ -4109,8 +4292,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4109,8 +4295,8 @@
              };
  
              // We only set the expected input size if it changes.
@@ -9351,7 +9463,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
              {
                  self.expected_content_length = Some(content_length);
              }
-@@ -4129,8 +4312,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4129,8 +4315,8 @@
              warn!("Could not set player seekable {:?}", e);
          }
  
@@ -9362,7 +9474,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
                  .player
                  .borrow()
                  .as_ref()
-@@ -4178,9 +4361,10 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4178,9 +4364,10 @@
  
              if let Err(e) = {
                  let mut data_source = current_fetch_context.data_source().borrow_mut();
@@ -9376,7 +9488,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
              } {
                  // If we are pushing too much data and we know that we can
                  // restart the download later from where we left, we cancel
-@@ -4227,8 +4411,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4227,8 +4414,8 @@
                  // start and stop positions without the total size of the stream is not
                  // possible. As fallback the media player perform seek with BYTES format
                  // and initiate seek request via "seek-data" callback with required offset.
@@ -9387,7 +9499,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
                          .player
                          .borrow()
                          .as_ref()
-@@ -4240,11 +4424,10 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4240,11 +4427,10 @@
                      warn!("Could not set player input size {:?}", e);
                  }
  
@@ -9403,7 +9515,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
              }
  
              // Step 1. Fire an event named progress at the media element.
-@@ -4299,8 +4482,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
+@@ -4299,8 +4485,8 @@
  
          // Whether the current fetch request was cancelled due to a network or decoding error, or
          // was aborted by the user.
@@ -9414,7 +9526,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..4d68b157c5ca7963bd0aed169cb3a2fc
          {
              return false;
          }
-@@ -4396,9 +4579,66 @@ impl HTMLMediaElementEventHandler {
+@@ -4396,9 +4582,66 @@
          }
  
          match event {
@@ -9536,29 +9648,33 @@ index a74ab804123e40c8704b27373123f75f4fa84b3d..022bd0b4fe33f9c734dd53f40ec83122
      make_dimension_uint_getter!(Width, "width");
  
 diff --git a/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs b/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
-index e549e7043f97a412c9f85e0c2c6febe6500bd468..20507ce00744c596699371ee3e4d38090d24b6ac 100644
+index e549e7043f97a412c9f85e0c2c6febe6500bd468..288f034c34b19df60cfab9504a5bb8110c134f5b 100644
 --- a/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
 +++ b/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
-@@ -80,6 +80,9 @@ pub(crate) struct MediaFrameRenderer {
+@@ -80,6 +80,11 @@
      old_frame: Option<ImageKey>,
      very_old_frame: Option<ImageKey>,
      current_frame_holder: Option<FrameHolder>,
 +    #[cfg(windows)]
 +    #[ignore_malloc_size_of = "Native textures owned by the media backend"]
 +    native_images: [Option<media::NativeVideoImage>; 3],
++    #[cfg(windows)]
++    native_layout_change_pending: bool,
      /// <https://html.spec.whatwg.org/multipage/#poster-frame>
      poster_frame: Option<MediaFrame>,
  }
-@@ -100,10 +103,40 @@ impl MediaFrameRenderer {
+@@ -100,12 +105,54 @@
              old_frame: None,
              very_old_frame: None,
              current_frame_holder: None,
 +            #[cfg(windows)]
 +            native_images: [None, None, None],
++            #[cfg(windows)]
++            native_layout_change_pending: false,
              poster_frame: None,
          }
-     }
- 
++    }
++
 +    fn image_data(&self, frame: &VideoFrame) -> SerializableImageData {
 +        #[cfg(windows)]
 +        if let Some(image) = &self.native_images[0] {
@@ -9585,26 +9701,48 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..20507ce00744c596699371ee3e4d3809
 +            .unwrap_or_else(|| {
 +                SerializableImageData::Raw(GenericSharedMemory::from_arc_vec(frame.get_data()))
 +            })
-+    }
-+
+     }
+ 
      pub(crate) fn current_frame(&self) -> Option<MediaFrame> {
          self.current_frame
++    }
++
++    pub(crate) fn take_frame_layout_damage(&mut self) -> bool {
++        #[cfg(windows)]
++        {
++            let key_changed = std::mem::take(&mut self.native_layout_change_pending);
++            key_changed || self.native_images[0].is_none() || !native_video_repaint_enabled()
++        }
++        #[cfg(not(windows))]
++        true
      }
-@@ -182,6 +215,10 @@ impl MediaFrameRenderer {
+ 
+     pub(crate) fn poster_frame(&self) -> Option<MediaFrame> {
+@@ -182,6 +229,11 @@
          }
  
          self.current_frame_holder = None;
 +        #[cfg(windows)]
 +        {
 +            self.native_images = [None, None, None];
++            self.native_layout_change_pending = false;
 +        }
  
          let mut updates = smallvec::smallvec![];
  
-@@ -214,6 +251,16 @@ impl MediaFrameRenderer {
+@@ -214,6 +266,25 @@
      }
  }
  
++#[cfg(windows)]
++fn native_video_repaint_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        std::env::var_os("WEBRUST2_D3D11_VIDEO_REPAINT").as_deref()
++            == Some(std::ffi::OsStr::new("1"))
++    })
++}
++
 +#[cfg(windows)]
 +fn native_image_data(image: &media::NativeVideoImage) -> SerializableImageData {
 +    SerializableImageData::External(ExternalImageData {
@@ -9618,7 +9756,7 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..20507ce00744c596699371ee3e4d3809
  impl Drop for MediaFrameRenderer {
      fn drop(&mut self) {
          self.reset();
-@@ -222,8 +269,8 @@ impl Drop for MediaFrameRenderer {
+@@ -222,8 +293,8 @@
  
  impl VideoFrameRenderer for MediaFrameRenderer {
      fn render(&mut self, frame: VideoFrame) {
@@ -9629,7 +9767,7 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..20507ce00744c596699371ee3e4d3809
          {
              return;
          }
-@@ -236,6 +283,36 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+@@ -236,6 +307,36 @@
              updates.push(ImageUpdate::DeleteImage(old_image_key));
          }
  
@@ -9666,7 +9804,7 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..20507ce00744c596699371ee3e4d3809
          let descriptor = ImageDescriptor::new(
              frame.get_width(),
              frame.get_height(),
-@@ -245,10 +322,21 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+@@ -245,10 +346,29 @@
  
          match &mut self.current_frame {
              Some(current_frame)
@@ -9680,18 +9818,26 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..20507ce00744c596699371ee3e4d3809
 +                #[cfg(windows)]
 +                if let Some(image) = &self.native_images[0] {
 +                    image.replace(&frame);
-+                    updates.push(ImageUpdate::UpdateImage(
-+                        current_frame.image_key,
-+                        descriptor.clone(),
-+                        native_image_data(image),
-+                        None,
-+                    ));
++                    let data = native_image_data(image);
++                    let update = if native_video_repaint_enabled()
++                        && !self.native_layout_change_pending
++                    {
++                        ImageUpdate::UpdateNativeVideoFrame(
++                            self.webview_id,
++                            current_frame.image_key,
++                            descriptor.clone(),
++                            data,
++                        )
++                    } else {
++                        ImageUpdate::UpdateImage(current_frame.image_key, descriptor.clone(), data, None)
++                    };
++                    updates.push(update);
 +                }
 +                if !frame.is_gl_texture() && !frame.is_native() {
                      updates.push(ImageUpdate::UpdateImage(
                          current_frame.image_key,
                          descriptor,
-@@ -281,31 +369,12 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+@@ -281,31 +401,13 @@
                  current_frame.width = frame.get_width();
                  current_frame.height = frame.get_height();
  
@@ -9724,12 +9870,13 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..20507ce00744c596699371ee3e4d3809
 +                {
 +                    self.native_images[1] = self.native_images[0].take();
 +                    self.native_images[0] = new_native;
++                    self.native_layout_change_pending = true;
 +                }
 +                let image_data = self.image_data(&frame);
  
                  self.current_frame_holder
                      .get_or_insert_with(|| FrameHolder::new(frame.clone()))
-@@ -330,30 +399,12 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+@@ -330,30 +432,13 @@
                      height: frame.get_height(),
                  });
  
@@ -9761,6 +9908,7 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..20507ce00744c596699371ee3e4d3809
 +                {
 +                    self.native_images[1] = self.native_images[0].take();
 +                    self.native_images[0] = new_native;
++                    self.native_layout_change_pending = true;
 +                }
 +                let image_data = self.image_data(&frame);
  
@@ -11703,10 +11851,10 @@ index 702b156d6644e3f5067a4664a9a1f843d4ebd1ce..e39410fbb64b82b40a67eb434a58c496
              if cfg!(target_os = "macos") {
                  plugin_dir.push("lib");
 diff --git a/components/shared/paint/lib.rs b/components/shared/paint/lib.rs
-index 7f63ee4bffaef1b855b983233369036c640bfa89..30c5e28f72a5adbb3c0169177eb8780aeb951239 100644
+index 7f63ee4bffaef1b855b983233369036c640bfa89..e97996e2e3ea8e56979d5d7c2bdb5008f1940df3 100644
 --- a/components/shared/paint/lib.rs
 +++ b/components/shared/paint/lib.rs
-@@ -551,6 +551,12 @@ impl PainterSurfmanDetailsMap {
+@@ -551,6 +551,12 @@
  /// This trait is used to notify lock/unlock messages and get the
  /// required info that WR needs.
  pub trait WebRenderExternalImageApi {
@@ -11719,7 +11867,7 @@ index 7f63ee4bffaef1b855b983233369036c640bfa89..30c5e28f72a5adbb3c0169177eb8780a
      fn lock(&mut self, id: u64) -> (ExternalImageSource<'_>, UntypedSize2D<i32>);
      fn unlock(&mut self, id: u64);
  }
-@@ -647,10 +653,14 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
+@@ -647,10 +653,14 @@
          _channel_index: u8,
          _is_composited: bool,
      ) -> ExternalImage<'_> {
@@ -11738,7 +11886,7 @@ index 7f63ee4bffaef1b855b983233369036c640bfa89..30c5e28f72a5adbb3c0169177eb8780a
          match handler_type {
              WebRenderImageHandlerType::WebGl => {
                  let (source, size) = self.webgl_handler.as_mut().unwrap().lock(key.0);
-@@ -664,15 +674,17 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
+@@ -664,15 +674,17 @@
                  }
              },
              WebRenderImageHandlerType::Media => {
@@ -11764,7 +11912,7 @@ index 7f63ee4bffaef1b855b983233369036c640bfa89..30c5e28f72a5adbb3c0169177eb8780a
              },
              WebRenderImageHandlerType::WebGpu => {
                  let (source, size) = self.webgpu_handler.as_mut().unwrap().lock(key.0);
-@@ -687,10 +699,9 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
+@@ -687,10 +699,9 @@
      /// Unlock the external image. The WR should not read the image
      /// content after this call.
      fn unlock(&mut self, key: ExternalImageId, _channel_index: u8) {
@@ -11778,3 +11926,25 @@ index 7f63ee4bffaef1b855b983233369036c640bfa89..30c5e28f72a5adbb3c0169177eb8780a
          match handler_type {
              WebRenderImageHandlerType::WebGl => self.webgl_handler.as_mut().unwrap().unlock(key.0),
              WebRenderImageHandlerType::Media => self.media_handler.as_mut().unwrap().unlock(key.0),
+@@ -723,6 +734,8 @@
+     /// Update an [`ImageDescriptor`] for an existing image. This is used primarily
+     /// to modify the data offset for image animations.
+     UpdateImageForAnimation(ImageKey, ImageDescriptor),
++    /// Refresh a D3D11-backed image without rebuilding its unchanged display list.
++    UpdateNativeVideoFrame(WebViewId, ImageKey, ImageDescriptor, SerializableImageData),
+ }
+ 
+ impl Debug for ImageUpdate {
+@@ -746,6 +759,12 @@
+                 .field(image_key)
+                 .field(image_desc)
+                 .finish(),
++            Self::UpdateNativeVideoFrame(view, image_key, image_desc, _) => f
++                .debug_tuple("UpdateNativeVideoFrame")
++                .field(view)
++                .field(image_key)
++                .field(image_desc)
++                .finish(),
+         }
+     }
+ }

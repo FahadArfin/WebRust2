@@ -15,6 +15,12 @@ Use the [Windows installation instructions](package/INSTALL.md). Run these comma
 
 YouTube receives the [desktop app identity](https://developers.google.com/youtube/terms/required-minimum-functionality) only on the official initial embed request. Twitch receives its [player iframe](https://dev.twitch.tv/docs/embed/video-and-clips/) inside an ephemeral loopback document. A bounded local listener serves this one document on 127.0.0.1 and closes with the host. Only validated YouTube video and Twitch channel or recording URLs enter lightweight mode. Without that switch, the standalone host opens the public page directly.
 
+### Native video scheduling experiment in 0.1.12
+
+Set `WEBRUST2_D3D11_VIDEO_REPAINT=1` for a comparison run on Windows. By default the player retains its original repaint path. When enabled, a visible video updating a stable D3D11 texture may request a WebRender frame directly. Updates coalesce while a frame is outstanding. New image keys, dimension changes and software frames retain their normal layout path. The experiment adds no polling or queue of decoded frames.
+
+The probe reports `videoRepaint` as a configuration flag. Compare `published`, `acquired`, `repeated` and `hostPaints` over the same advancing interval. A sink can report no drops while a later stage skips frames. Acquisition alone cannot establish physical presentation.
+
 ### Media memory and rendering in 0.1.11
 
 In compact mode, the initial buffer estimate for a compressed response is capped at 512 KiB, or the configured smaller limit. A response can still grow as its decoded bytes arrive. HTTP headers, integrity checks and the maximum accepted payload are unchanged.
