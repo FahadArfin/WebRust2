@@ -5,8 +5,28 @@ use std::env;
 use gstreamer::prelude::PluginFeatureExtManual;
 use gstreamer::{ElementFactory, Rank};
 
+#[cfg(windows)]
+fn restrict_dll_search() -> Result<(), String> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetDefaultDllDirectories(flags: u32) -> i32;
+    }
+    const APPLICATION_DIR: u32 = 0x200;
+    const SYSTEM32: u32 = 0x800;
+    // SAFETY: these documented search flags apply only to this process.
+    if unsafe { SetDefaultDllDirectories(APPLICATION_DIR | SYSTEM32) } == 0 {
+        return Err(format!(
+            "Could not restrict native DLL loading: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
 /// Configure the bundled media runtime before Servo or its worker threads start.
 pub fn configure(muted: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    restrict_dll_search()?;
     let executable = env::current_exe()
         .map_err(|error| format!("Could not locate the native executable: {error}"))?;
     let executable_dir = executable

@@ -20,7 +20,10 @@ default = ["mse"]
 mse = []
 
 [dependencies]
+webrust2-media = { path = "../media" }
 gstreamer = "0.25"
+servo-base = { path = "upstream/components/shared/base" }
+servo-media-gstreamer = { path = "upstream/components/media/backends/gstreamer" }
 euclid = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }

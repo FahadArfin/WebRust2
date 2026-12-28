@@ -104,6 +104,9 @@ async function runCase(name, files) {
     note('failure context', {
       updates, state: ms.readyState, mediaError: video.error?.code, currentTime: video.currentTime,
       readyState: video.readyState, dimensions: [video.videoWidth, video.videoHeight],
+      duration: String(video.duration), sourceDuration: String(ms.duration),
+      buffered: Array.from({ length: video.buffered.length }, (_, i) =>
+        [video.buffered.start(i), video.buffered.end(i)]),
     });
     throw error;
   } finally {

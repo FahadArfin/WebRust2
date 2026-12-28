@@ -1,0 +1,21 @@
+Backport the idempotence guard from GStreamer commit
+b8b17c948de515f72e91552e1f8607d370e8ba84 (MR !13022).
+
+Servo explicitly disposes GstPlay on the calling thread. GObject
+calls dispose again when the last reference drops, after the API bus
+has already been cleared. Keep Servo's explicit teardown on 1.26.11.
+
+diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/play/gstplay.c b/subprojects/gst-plugins-bad/gst-libs/gst/play/gstplay.c
+--- a/subprojects/gst-plugins-bad/gst-libs/gst/play/gstplay.c
++++ b/subprojects/gst-plugins-bad/gst-libs/gst/play/gstplay.c
+@@ -469,8 +469,9 @@ gst_play_dispose (GObject * object)
+   GstPlay *self = GST_PLAY (object);
+ 
+   GST_TRACE_OBJECT (self, "Stopping main thread");
+ 
+-  gst_bus_set_flushing (self->api_bus, TRUE);
++  if (self->api_bus)
++    gst_bus_set_flushing (self->api_bus, TRUE);
+ 
+   if (self->loop) {
+     g_main_loop_quit (self->loop);

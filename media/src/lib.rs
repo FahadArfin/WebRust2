@@ -1,5 +1,6 @@
 //! A single script-free, locally served document around an official provider frame.
 //! Only a validated provider identifier can reach the HTML or frame URL.
+pub mod loopback;
 mod stream;
 use url::Url;
 

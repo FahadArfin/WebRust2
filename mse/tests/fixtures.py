@@ -28,6 +28,10 @@ _AVC = (
     "-g", "12", "-keyint_min", "12", "-sc_threshold", "0", "-bf", "0",
 )
 _AAC = ("-c:a", "aac", "-profile:a", "aac_low", "-b:a", "64k")
+WEBM_CODECS = {
+    "webm": ("libvpx", "vp8"),
+    "vp9": ("libvpx-vp9", "vp09.00.10.08"),
+}
 
 
 def _encode(ffmpeg: str, args: list[str], output: Path) -> None:
@@ -172,7 +176,7 @@ def _ebml_elements(
         start = element_end
 
 
-def _webm(directory: Path, data: bytes) -> Fixture:
+def _webm(directory: Path, name: str, codec: str, data: bytes) -> Fixture:
     top_level = list(_ebml_elements(data, 0, len(data), allow_unknown_segment=True))
     if [element[0] for element in top_level] != [0x1A45DFA3, 0x18538067]:
         raise ValueError("Expected a WebM header and Segment")
@@ -187,13 +191,13 @@ def _webm(directory: Path, data: bytes) -> Fixture:
     if not {0x1549A966, 0x1654AE6B}.issubset(initialization):
         raise ValueError("The WebM fixture has incomplete initialization")
     return _write_segments(
-        directory, "webm", "webm", "webm", 'video/webm; codecs="vp8, opus"',
+        directory, name, "webm", "webm", f'video/webm; codecs="{codec}, opus"',
         data, fragments,
     )
 
 
 def generate(
-    directory: Path, ffmpeg: str, webm: bool = False, *, tracks: set[str] | None = None,
+    directory: Path, ffmpeg: str, *, tracks: set[str],
 ) -> dict[str, Fixture]:
     """Write initialization and media segments, returning their relative names."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -203,7 +207,7 @@ def generate(
         for name, video, audio in (
             ("muxed", True, True), ("video", True, False), ("audio", False, True),
         ):
-            if tracks is not None and name not in tracks:
+            if name not in tracks:
                 continue
             args = []
             if video:
@@ -224,15 +228,18 @@ def generate(
             _encode(ffmpeg, args, source)
             fixtures[name] = _mp4(directory, name, source.read_bytes())
 
-        if webm:
-            source = temporary / "muxed.webm"
+        for name, (encoder, codec) in WEBM_CODECS.items():
+            if name not in tracks:
+                continue
+            source = temporary / f"{name}.webm"
             _encode(ffmpeg, [
                 "-f", "lavfi", "-i", _VIDEO, "-f", "lavfi", "-i", _AUDIO,
                 "-map", "0:v:0", "-map", "1:a:0",
-                "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8",
+                "-c:v", encoder, "-deadline", "realtime", "-cpu-used", "8",
+                "-pix_fmt", "yuv420p",
                 "-b:v", "180k", "-threads:v", "1", "-g", "12", "-keyint_min", "12",
                 "-c:a", "libopus", "-b:a", "48k",
                 "-live", "1", "-cluster_time_limit", "1000", "-f", "webm",
             ], source)
-            fixtures["webm"] = _webm(directory, source.read_bytes())
+            fixtures[name] = _webm(directory, name, codec, source.read_bytes())
     return fixtures

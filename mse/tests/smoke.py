@@ -8,7 +8,7 @@ from queue import Empty, Queue
 from tempfile import TemporaryDirectory, TemporaryFile
 from time import monotonic
 
-from fixtures import generate
+from fixtures import WEBM_CODECS, generate
 from host_process import launch
 from telemetry import serve
 
@@ -17,7 +17,7 @@ SUITES = {
     "smoke": ["muxed", "lifecycle"],
     "all": ["muxed", "lifecycle", "negative", "multi"],
 }
-PLAYBACK = {"muxed", "multi", "webm"}
+PLAYBACK = {"muxed", "multi", *WEBM_CODECS}
 
 
 def test_page(cases, files):
@@ -105,12 +105,12 @@ def run(args, report):
     with TemporaryDirectory(prefix="webrust2-mse-") as tmp:
         directory = Path(tmp)
         cases = set(report["cases"])
-        tracks = cases & {"muxed", "webm"}
+        tracks = cases & {"muxed", *WEBM_CODECS}
         if cases & {"lifecycle", "negative", "multi"}:
             tracks.add("video")
         if "multi" in cases:
             tracks.add("audio")
-        files = generate(directory, args.ffmpeg, "webm" in tracks, tracks=tracks)
+        files = generate(directory, args.ffmpeg, tracks=tracks)
         media = {path.name: path.read_bytes() for path in directory.iterdir()}
     report["fixtures"] = {
         key: {"mime": fixture["mime"], "fragments": len(fixture["segments"])}
@@ -129,7 +129,7 @@ def main():
     parser.add_argument("--exe", required=True, type=Path, help="WebRust2 MSE host executable")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable")
     parser.add_argument("--isolated-desktop", action="store_true", help="Windows only")
-    parser.add_argument("--case", choices=[*SUITES, *SUITES["all"], "webm"], default="smoke")
+    parser.add_argument("--case", choices=[*SUITES, *SUITES["all"], *WEBM_CODECS], default="smoke")
     parser.add_argument("--timeout", type=float, default=8, help="Host timeout in seconds")
     parser.add_argument("--require-frames", action="store_true",
                         help="Require changing canvas pixels or multiple video frame callbacks")

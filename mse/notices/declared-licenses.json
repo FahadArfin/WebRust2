@@ -1,0 +1,55 @@
+{
+  "licenses": {
+    "MIT": {
+      "url": "https://raw.githubusercontent.com/spdx/license-list-data/279b7e997a87c09be00dd6bdda189519ade502cf/text/MIT.txt",
+      "sha256": "b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5",
+      "path": "upstream/b05785f9f18e6716bab63424b11454513b9943a222595b70411009202fc592b5.txt"
+    },
+    "Apache-2.0": {
+      "url": "https://www.apache.org/licenses/LICENSE-2.0.txt",
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "path": "upstream/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
+    }
+  },
+  "declarations": {
+    "build-parallel 0.1.2": {
+      "license": "Apache-2.0",
+      "manifest_sha256": "b4a0a0ab788e6823f07a15a777ecfa23d6353a73620451b8db943cc3138e8e48",
+      "released_source": "https://github.com/jrmuizel/build-parallel/tree/bdab8236038134d3336e56b2ef5f8b270b539630"
+    },
+    "nom-rfc8288 0.4.0": {
+      "license": "Apache-2.0",
+      "manifest_sha256": "c4fa4cb4f4aed76f9440b1473059a64b574807cdca93f82f386390fac1e488b2",
+      "released_source": "https://github.com/mishazharov/nom-rfc8288/tree/9fed357bbb489eb288942006f6c4438ecb2a0a7b"
+    },
+    "void 1.0.2": {
+      "license": "MIT",
+      "manifest_sha256": "ea686f87a150a8e43c4b7db57c56d3eda2a4963420d5570d91d99d7d610dd3fb",
+      "released_source": "https://github.com/reem/rust-void/tree/ab2f4dbb7c95c144ccba2fa8afd11e155aa91133"
+    }
+  },
+  "servo_resource_licenses": {
+    "GATT blocklist upstream license": {
+      "url": "https://raw.githubusercontent.com/WebBluetoothCG/registries/693db2fe6050bee27d198e1584d11fc2732cdbd8/LICENSE",
+      "sha256": "c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08",
+      "path": "upstream/c6596eb7be8581c18be736c846fb9173b69eccf6ef94c5135893ec56bd92ba08.txt"
+    },
+    "Public Suffix List source license header; full MPL 2.0 text above": {
+      "url": "https://raw.githubusercontent.com/publicsuffix/list/11f4542609fc0e17ac52f12025c70a8b08adc4fa/public_suffix_list.dat",
+      "sha256": "82f8388aa97699e5ef695a05ab8251f78303c3de725e5c81b702f3d43fd2ce62",
+      "path": "upstream/82f8388aa97699e5ef695a05ab8251f78303c3de725e5c81b702f3d43fd2ce62.txt",
+      "upstream_sha256": "e64d8308f7956bbe4486f2a4db08572f7791623c395eb37271571f81f1ba3f2f"
+    },
+    "Chromium HSTS preload list source notice": {
+      "url": "https://raw.githubusercontent.com/chromium/chromium/65f8b84fb3050b920095e4d95d97e59ea205b3d3/net/http/transport_security_state_static.json",
+      "sha256": "aa3de0c1b5dcf8968d0e8f5cb7ecd5caac9122dca0dfd573d3bb46bbb61ab155",
+      "path": "upstream/aa3de0c1b5dcf8968d0e8f5cb7ecd5caac9122dca0dfd573d3bb46bbb61ab155.txt",
+      "upstream_sha256": "58a6913bd285d19bd595f2cc5974aefbc8f9c06ce6e8c9a4516b7ef16b3f56d6"
+    },
+    "Chromium HSTS preload list BSD terms": {
+      "url": "https://raw.githubusercontent.com/chromium/chromium/65f8b84fb3050b920095e4d95d97e59ea205b3d3/LICENSE",
+      "sha256": "368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b",
+      "path": "upstream/368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b.txt"
+    }
+  }
+}

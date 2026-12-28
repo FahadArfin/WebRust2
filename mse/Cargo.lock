@@ -9631,6 +9631,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "webrust2-media"
+version = "0.2.0"
+dependencies = [
+ "url",
+]
+
+[[package]]
 name = "webrust2-mse"
 version = "0.1.0"
 dependencies = [
@@ -9640,7 +9647,10 @@ dependencies = [
  "serde",
  "serde_json",
  "servo",
+ "servo-base",
+ "servo-media-gstreamer",
  "url",
+ "webrust2-media",
  "winit",
 ]
 

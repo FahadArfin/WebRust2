@@ -25,18 +25,19 @@ index 8a5c43a40df0cab049bee642c4a232a5df5d0271..94c19112ee247e33dc2d0d635e7241b5
              .add_many([&appsrc, &resample, &convert, &sink])
              .map_err(|error| AudioSinkError::Backend(error.to_string()))?;
 diff --git a/components/media/backends/gstreamer/lib.rs b/components/media/backends/gstreamer/lib.rs
-index e72c84e89cfe9f115dc77d776b0ae29728c94c59..199875ed80f9aca1d927785b298182b8b0de1176 100644
+index e72c84e89cfe9f115dc77d776b0ae29728c94c59..26f88745d11118f354bc3754e1ebe4797f59ccc8 100644
 --- a/components/media/backends/gstreamer/lib.rs
 +++ b/components/media/backends/gstreamer/lib.rs
-@@ -10,6 +10,7 @@ mod device_monitor;
+@@ -10,6 +10,8 @@ mod device_monitor;
  pub mod media_capture;
  pub mod media_stream;
  mod media_stream_source;
 +mod mse;
++pub mod mse_probe;
  pub mod player;
  mod registry_scanner;
  mod render;
-@@ -283,6 +284,10 @@ impl Backend for GStreamerBackend {
+@@ -283,6 +285,10 @@ impl Backend for GStreamerBackend {
          media_capture::create_videoinput_stream(set)
      }
  
@@ -49,10 +50,10 @@ index e72c84e89cfe9f115dc77d776b0ae29728c94c59..199875ed80f9aca1d927785b298182b8
              let mime_type = format!("{}/{}", mime.type_, mime.subtype);
 diff --git a/components/media/backends/gstreamer/mse/buffer.rs b/components/media/backends/gstreamer/mse/buffer.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8cd4cc9198b2468a1177155c79fc66f94c08263a
+index 0000000000000000000000000000000000000000..b5bba1d54c339ca0183a8a4f43248771d3d00ba0
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse/buffer.rs
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,194 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -190,20 +191,7 @@ index 0000000000000000000000000000000000000000..8cd4cc9198b2468a1177155c79fc66f9
 +        return Err(MseError::InvalidState);
 +    }
 +    // SAFETY: The checked GstSourceBuffer is borrowed for the call.
-+    checked(|err| unsafe {
-+        (api.gst_source_buffer_remove)(buffer.as_ptr(), start_ns, end_ns, err)
-+    })?;
-+    // GStreamer 1.26 and 1.28 return TRUE unconditionally without changing
-+    // tracks or emitting signals. Do not claim a successful synchronous
-+    // removal when the requested interval is still buffered.
-+    if !updating(buffer)
-+        && read_ranges(buffer)?
-+            .iter()
-+            .any(|range| range.start < end && range.end > start)
-+    {
-+        return Err(MseError::NotSupported);
-+    }
-+    Ok(())
++    checked(|err| unsafe { (api.gst_source_buffer_remove)(buffer.as_ptr(), start_ns, end_ns, err) })
 +}
 +
 +#[repr(C)]
@@ -262,10 +250,10 @@ index 0000000000000000000000000000000000000000..8cd4cc9198b2468a1177155c79fc66f9
 +}
 diff --git a/components/media/backends/gstreamer/mse/ffi.rs b/components/media/backends/gstreamer/mse/ffi.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..918ac6e7d28e42b18f60e3cb7039bb5bfb91be98
+index 0000000000000000000000000000000000000000..40615e6279750e56d6b1b7a29186a6a2deaac327
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse/ffi.rs
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,175 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -320,6 +308,7 @@ index 0000000000000000000000000000000000000000..918ac6e7d28e42b18f60e3cb7039bb5b
 +// gst-plugins-bad/gst-libs/gst/mse/{gstmsesrc,gstmediasource,gstsourcebuffer}.h
 +// GStreamer 1.26. The C enum arguments and return values use the Windows int ABI.
 +mse_api! {
++    gst_webrust2_mse_revision() -> u32;
 +    gst_mse_src_get_type() -> GType;
 +    gst_media_source_error_quark() -> GQuark;
 +    gst_media_source_is_type_supported(*const c_char) -> gboolean;
@@ -427,9 +416,14 @@ index 0000000000000000000000000000000000000000..918ac6e7d28e42b18f60e3cb7039bb5b
 +        }
 +        // SAFETY: keep the matching library referenced for the process lifetime
 +        // on success. Registered GTypes can outlive every player and buffer.
-+        let api = unsafe { Api::resolve(module) };
++        // The stock DLL returns success for remove() without doing work
++        // or posting any events. Require the ABI and semantics we build.
++        let api = unsafe { Api::resolve(module) }.filter(|table| {
++            // SAFETY: our revision export has no arguments and no side effects.
++            unsafe { (table.gst_webrust2_mse_revision)() == 1 }
++        });
 +        if api.is_none() {
-+            // SAFETY: no MSE function was called and no pointer escaped.
++            // SAFETY: no object was created and no pointer escaped.
 +            unsafe { FreeLibrary(module) };
 +        }
 +        api
@@ -437,10 +431,10 @@ index 0000000000000000000000000000000000000000..918ac6e7d28e42b18f60e3cb7039bb5b
 +}
 diff --git a/components/media/backends/gstreamer/mse/mod.rs b/components/media/backends/gstreamer/mse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b25d779ee
+index 0000000000000000000000000000000000000000..c916c08b19594eb7e16cf8174de8429aa5aea34f
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse/mod.rs
-@@ -0,0 +1,513 @@
+@@ -0,0 +1,529 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -457,8 +451,7 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +
 +use std::collections::BTreeMap;
 +use std::ops::Range;
-+use std::sync::{Arc, Condvar, Mutex};
-+use std::thread;
++use std::sync::{Arc, Mutex};
 +use std::time::Duration;
 +
 +use data_url::mime::Mime;
@@ -470,8 +463,7 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +use self::updates::Updates;
 +use crate::registry_scanner::GSTREAMER_REGISTRY_SCANNER;
 +
-+// GstSourceBuffer's native quota is 16 MiB. Bound the extra memory that
-+// concurrent initial appends may retain before their parser is activated.
++// Refuse oversized submissions before handing them to the native parser.
 +const MAX_APPEND: usize = 16 * 1024 * 1024;
 +const MAX_BUFFERS: usize = 4;
 +
@@ -503,10 +495,14 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +        return false;
 +    };
 +    let container = format!("{}/{}", mime.type_, mime.subtype);
-+    if !matches!(
-+        container.as_str(),
-+        "audio/mp4" | "video/mp4" | "audio/webm" | "video/webm"
-+    ) || !available()
++    if !available() {
++        return false;
++    }
++    if matches!(container.as_str(), "audio/webm" | "video/webm") {
++        return supports_webm(&container, mime.get_parameter("codecs"))
++            && native::supports_type(media_type);
++    }
++    if !matches!(container.as_str(), "audio/mp4" | "video/mp4")
 +        || !GSTREAMER_REGISTRY_SCANNER.is_container_type_supported(&container)
 +    {
 +        return false;
@@ -544,75 +540,166 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +        && native::supports_type(media_type)
 +}
 +
-+#[derive(Default)]
-+struct Activation {
-+    // None while waiting for the first init segment, false on detach.
-+    result: Mutex<Option<bool>>,
-+    changed: Condvar,
++fn supports_webm(container: &str, codecs: Option<&str>) -> bool {
++    use gstreamer::ElementFactoryType as Factory;
++
++    let is_video = container == "video/webm";
++    let container_caps = gstreamer::Caps::builder(container).build();
++    if !gstreamer::ElementFactory::factories_with_type(Factory::DEMUXER, gstreamer::Rank::MARGINAL)
++        .iter()
++        .any(|factory| factory.can_sink_any_caps(&container_caps) && factory.load().is_ok())
++    {
++        return false;
++    }
++
++    // The demuxer provides packetized audio and codec headers directly to the decoder.
++    let supports_codec = |codec| {
++        let (media, caps_name) = match codec {
++            "opus" | "x-opus" => (Factory::MEDIA_AUDIO, "audio/x-opus"),
++            "vorbis" | "x-vorbis" => (Factory::MEDIA_AUDIO, "audio/x-vorbis"),
++            "vp8" | "vp8.0" | "x-vp8" if is_video => (Factory::MEDIA_VIDEO, "video/x-vp8"),
++            _ if is_video => return supports_webm_vp9(codec),
++            _ => return false,
++        };
++        let caps = gstreamer::Caps::builder(caps_name).build();
++        gstreamer::ElementFactory::factories_with_type(
++            Factory::DECODER | media,
++            gstreamer::Rank::MARGINAL,
++        )
++        .iter()
++        .any(|factory| factory.can_sink_any_caps(&caps) && factory.load().is_ok())
++    };
++    match codecs {
++        Some(list) => list.split(',').all(|codec| supports_codec(codec.trim())),
++        None if is_video => supports_codec("vp8") || supports_codec("vp9"),
++        None => supports_codec("opus") || supports_codec("vorbis"),
++    }
 +}
 +
-+impl Activation {
-+    fn signal(&self, ready: bool) {
-+        if let Ok(mut result) = self.result.lock() {
-+            *result = Some(ready);
-+            self.changed.notify_all();
++fn supports_webm_vp9(codec: &str) -> bool {
++    use gstreamer::ElementFactoryType as Factory;
++
++    let Some((profile, bit_depth, chroma, rgb)) = vp9_parameters(codec) else {
++        return false;
++    };
++    // Some decoders have a generic VP9 sink even when their build only decodes
++    // 8-bit video. Check their raw output formats for the requested bit depth.
++    let formats: &[&str] = match (chroma, bit_depth, rgb) {
++        ("4:2:0", 8, _) => &["I420", "YV12", "NV12", "NV21"],
++        ("4:2:0", 10, _) => &["I420_10LE", "I420_10BE", "P010_10LE", "P010_10BE"],
++        ("4:2:0", 12, _) => &["I420_12LE", "I420_12BE", "P012_LE", "P012_BE"],
++        ("4:2:2", 8, _) => &["Y42B", "YUY2", "UYVY"],
++        ("4:2:2", 10, _) => &["I422_10LE", "I422_10BE"],
++        ("4:2:2", 12, _) => &["I422_12LE", "I422_12BE"],
++        ("4:4:4", 8, false) => &["Y444"],
++        ("4:4:4", 10, false) => &["Y444_10LE", "Y444_10BE"],
++        ("4:4:4", 12, false) => &["Y444_12LE", "Y444_12BE"],
++        ("4:4:4", 8, true) => &["GBR", "RGB", "BGR"],
++        ("4:4:4", 10, true) => &["GBR_10LE", "GBR_10BE"],
++        ("4:4:4", 12, true) => &["GBR_12LE", "GBR_12BE"],
++        _ => return false,
++    };
++    let output = gstreamer::Caps::builder("video/x-raw")
++        .field("format", gstreamer::List::new(formats.iter().copied()))
++        .build();
++    // WebM carries VP9 superframes. vp9parse can also provide frame alignment.
++    let alignment = if gstreamer::ElementFactory::find("vp9parse").is_some_and(|factory| {
++        factory.rank() >= gstreamer::Rank::MARGINAL && factory.load().is_ok()
++    }) {
++        gstreamer::List::new(["super-frame", "frame"])
++    } else {
++        gstreamer::List::new(["super-frame"])
++    };
++    let input = gstreamer::Caps::builder("video/x-vp9")
++        .field("profile", profile)
++        .field("bit-depth-luma", bit_depth)
++        .field("bit-depth-chroma", bit_depth)
++        .field("chroma-format", chroma)
++        .field("alignment", alignment)
++        .build();
++    gstreamer::ElementFactory::factories_with_type(
++        Factory::DECODER | Factory::MEDIA_VIDEO,
++        gstreamer::Rank::MARGINAL,
++    )
++    .iter()
++    .any(|factory| {
++        factory.can_sink_any_caps(&input)
++            && factory.can_src_any_caps(&output)
++            && factory.load().is_ok()
++    })
++}
++
++fn vp9_parameters(codec: &str) -> Option<(&'static str, u32, &'static str, bool)> {
++    if matches!(codec, "vp9" | "vp9.0" | "x-vp9") {
++        return Some(("0", 8, "4:2:0", false));
++    }
++
++    // vp09.PP.LL.DD[.CC.cp.tc.mc.FF] uses two decimal digits for every field.
++    let parts = codec.split('.').collect::<Vec<_>>();
++    let ["vp09", profile, level, bit_depth, color @ ..] = parts.as_slice() else {
++        return None;
++    };
++    let parse_field = |field: &str| {
++        if field.len() != 2 || !field.bytes().all(|byte| byte.is_ascii_digit()) {
++            return None;
 +        }
++        field.parse::<u32>().ok()
++    };
++    if !matches!(
++        parse_field(level)?,
++        0 | 10..=11 | 20..=21 | 30..=31 | 40..=41 | 50..=52 | 60..=62
++    ) {
++        return None;
 +    }
-+
-+    fn ready(&self) -> bool {
-+        *self.result.lock().unwrap() == Some(true)
-+    }
-+
-+    fn wait(&self) {
-+        // Invalid first segments must not strand another SourceBuffer forever.
-+        let _result = self.changed.wait_timeout_while(
-+            self.result.lock().unwrap(),
-+            Duration::from_secs(15),
-+            |result| result.is_none(),
-+        );
-+    }
++    let (chroma, rgb) = match color {
++        [] => ("4:2:0", false),
++        [chroma, primaries, transfer, matrix, "00" | "01"] => {
++            let matrix = parse_field(matrix)?;
++            if !matches!(parse_field(primaries)?, 1 | 2 | 4..=12 | 22)
++                || !matches!(parse_field(transfer)?, 1 | 2 | 4..=18)
++                || !matches!(matrix, 0..=2 | 4..=14)
++            {
++                return None;
++            }
++            let rgb = matrix == 0;
++            match *chroma {
++                "00" | "01" if !rgb => ("4:2:0", false),
++                "02" if !rgb => ("4:2:2", false),
++                "03" => ("4:4:4", rgb),
++                _ => return None,
++            }
++        },
++        _ => return None,
++    };
++    let bit_depth = parse_field(bit_depth)?;
++    let profile = match (parse_field(profile)?, bit_depth, chroma) {
++        (0, 8, "4:2:0") => "0",
++        (1, 8, "4:2:2" | "4:4:4") => "1",
++        (2, 10 | 12, "4:2:0") => "2",
++        (3, 10 | 12, "4:2:2" | "4:4:4") => "3",
++        _ => return None,
++    };
++    Some((profile, bit_depth, chroma, rgb))
 +}
 +
 +struct SourceBuffer {
 +    mime: String,
-+    object: Option<gstreamer::Object>,
-+    deferred: Option<(Vec<u8>, MseOptions)>,
++    object: gstreamer::Object,
 +    updates: Arc<Updates>,
 +}
 +
 +impl SourceBuffer {
 +    fn busy(&self) -> bool {
-+        self.deferred.is_some() || self.updates.busy()
++        self.updates.busy()
 +    }
 +
-+    fn append(
-+        &mut self,
-+        source: &native::MediaSource,
-+        data: Vec<u8>,
-+        options: MseOptions,
-+    ) -> Result<(), MseError> {
-+        if let Some(object) = &self.object {
-+            return self
-+                .updates
-+                .submit(|| buffer::append(object, data, options));
-+        }
-+        let object = source.add_buffer(&self.mime)?;
-+        self.updates.connect(&object);
-+        if let Err(error) = self
-+            .updates
-+            .submit(|| buffer::append(&object, data, options))
-+        {
-+            // Do not strand a buffer without an initialization segment when
-+            // the first append is rejected synchronously.
-+            source.remove_buffer(&object)?;
-+            return Err(error);
-+        }
-+        self.object = Some(object);
-+        Ok(())
++    fn append(&self, data: Vec<u8>, options: MseOptions) -> Result<(), MseError> {
++        self.updates
++            .submit(|| buffer::append(&self.object, data, options))
 +    }
 +
 +    fn buffered(&self) -> Vec<Range<f64>> {
-+        self.object.as_ref().map_or_else(Vec::new, buffer::buffered)
++        buffer::buffered(&self.object)
 +    }
 +}
 +
@@ -623,8 +710,6 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +    live: Option<Range<f64>>,
 +    attached: bool,
 +    closed: bool,
-+    activation: Arc<Activation>,
-+    waiting: bool,
 +}
 +
 +impl Session {
@@ -635,19 +720,6 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +
 +    fn buffer(&mut self, id: u32) -> Result<&mut SourceBuffer, MseError> {
 +        self.buffers.get_mut(&id).ok_or(MseError::InvalidState)
-+    }
-+
-+    fn resume_appends(&mut self) {
-+        let ready = self.activation.ready();
-+        for buffer in self.buffers.values_mut() {
-+            let Some((bytes, options)) = buffer.deferred.take() else {
-+                continue;
-+            };
-+            if !ready || buffer.append(&self.source, bytes, options).is_err() {
-+                buffer.updates.complete(false);
-+            }
-+        }
-+        self.waiting = false;
 +    }
 +
 +    fn notify_duration(&self, previous: f64) {
@@ -678,8 +750,6 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +                live: None,
 +                attached: false,
 +                closed: false,
-+                activation: Arc::default(),
-+                waiting: false,
 +            })),
 +        }))
 +    }
@@ -691,8 +761,6 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +        if session.closed || session.attached {
 +            return;
 +        }
-+        let gate = session.activation.clone();
-+        element.connect_no_more_pads(move |_| gate.signal(true));
 +        match session.source.attach(element) {
 +            Ok(()) => {
 +                session.attached = true;
@@ -721,25 +789,6 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +        };
 +        ranges::seekable(duration, session.live.clone(), buffered)
 +    }
-+
-+    fn defer(&self, session: &mut Session) -> Result<(), MseError> {
-+        if session.waiting {
-+            return Ok(());
-+        }
-+        let gate = session.activation.clone();
-+        let weak = Arc::downgrade(&self.session);
-+        thread::Builder::new()
-+            .name("GStreamer MSE initialization".into())
-+            .spawn(move || {
-+                gate.wait();
-+                if let Some(session) = weak.upgrade() {
-+                    session.lock().unwrap().resume_appends();
-+                }
-+            })
-+            .map_err(|_| MseError::QuotaExceeded)?;
-+        session.waiting = true;
-+        Ok(())
-+    }
 +}
 +
 +impl MediaSourceBackend for MediaSource {
@@ -754,13 +803,14 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +        if !supports_type(mime) {
 +            return Err(MseError::NotSupported);
 +        }
++        let object = session.source.add_buffer(mime)?;
 +        let updates = Updates::new(id, session.observer.clone());
++        updates.connect(&object);
 +        session.buffers.insert(
 +            id,
 +            SourceBuffer {
 +                mime: mime.into(),
-+                object: None,
-+                deferred: None,
++                object,
 +                updates,
 +            },
 +        );
@@ -770,28 +820,9 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +    fn remove_buffer(&self, id: u32) -> Result<(), MseError> {
 +        let mut session = self.session.lock().unwrap();
 +        let buffer = session.buffers.get(&id).ok_or(MseError::InvalidState)?;
-+        if let Some(object) = &buffer.object {
-+            session.source.remove_buffer(object)?;
-+            // Signal EOS to release track tasks waiting for more input.
-+            let _ = buffer::abort(object);
-+        }
++        session.source.remove_buffer(&buffer.object)?;
 +        buffer.updates.cancel();
 +        session.buffers.remove(&id);
-+        // If the original initializing track was removed, let another queued
-+        // append provide the first complete initialization segment.
-+        if !session.activation.ready() && session.buffers.values().all(|b| b.object.is_none()) {
-+            let Session {
-+                source, buffers, ..
-+            } = &mut *session;
-+            for buffer in buffers.values_mut() {
-+                if let Some((data, options)) = buffer.deferred.take() {
-+                    if buffer.append(source, data, options).is_ok() {
-+                        break;
-+                    }
-+                    buffer.updates.complete(false);
-+                }
-+            }
-+        }
 +        Ok(())
 +    }
 +
@@ -804,26 +835,7 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +        if buffer.busy() {
 +            return Err(MseError::InvalidState);
 +        }
-+        // In both 1.26 and 1.28 GstMseSrc's update_ready_state_for_init_segment
-+        // returns with its mutex held if another buffer still lacks an init
-+        // segment. Register the first native buffer on first append, then wait
-+        // for no-more-pads before registering others. Never block script or the
-+        // native event task, and retain at most one append per deferred buffer.
-+        if buffer.object.is_none()
-+            && !session.activation.ready()
-+            && session.buffers.values().any(|b| b.object.is_some())
-+        {
-+            self.defer(&mut session)?;
-+            session.buffer(id)?.deferred = Some((data, options));
-+            return Ok(());
-+        }
-+        let Session {
-+            source, buffers, ..
-+        } = &mut *session;
-+        buffers
-+            .get_mut(&id)
-+            .ok_or(MseError::InvalidState)?
-+            .append(source, data, options)
++        buffer.append(data, options)
 +    }
 +
 +    fn remove(&self, id: u32, start: f64, end: f64) -> Result<(), MseError> {
@@ -832,13 +844,9 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +        if buffer.busy() {
 +            return Err(MseError::InvalidState);
 +        }
-+        if let Some(object) = &buffer.object {
-+            buffer::remove(object, start, end)?;
-+        }
-+        // The supported SDK performs no asynchronous removal. buffer::remove
-+        // rejects unremoved data, leaving only genuinely empty intervals here.
-+        buffer.updates.complete(true);
-+        Ok(())
++        buffer
++            .updates
++            .submit(|| buffer::remove(&buffer.object, start, end))
 +    }
 +
 +    fn take_update(&self, id: u32) -> Option<bool> {
@@ -848,12 +856,9 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +    fn abort(&self, id: u32) -> Result<(), MseError> {
 +        let mut session = self.session.lock().unwrap();
 +        let buffer = session.buffer(id)?;
-+        if let Some(object) = &buffer.object
-+            && buffer::updating(object)
-+        {
-+            buffer::abort(object)?;
-+        }
-+        buffer.deferred = None;
++        // Even an idle parser can retain a partial initialization or media
++        // segment. Abort clears that data and resets both append windows.
++        buffer::abort(&buffer.object)?;
 +        buffer.updates.cancel();
 +        Ok(())
 +    }
@@ -867,9 +872,7 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +        if !supports_type(mime) {
 +            return Err(MseError::NotSupported);
 +        }
-+        if let Some(object) = &buffer.object {
-+            buffer::change_type(object, mime)?;
-+        }
++        buffer::change_type(&buffer.object, mime)?;
 +        buffer.mime = mime.into();
 +        Ok(())
 +    }
@@ -885,7 +888,7 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +
 +    fn timestamp_offset(&self, id: u32) -> Option<f64> {
 +        let session = self.session.lock().ok()?;
-+        buffer::timestamp_offset(session.buffers.get(&id)?.object.as_ref()?)
++        buffer::timestamp_offset(&session.buffers.get(&id)?.object)
 +    }
 +
 +    fn set_duration(&self, duration: f64) -> Result<(), MseError> {
@@ -909,6 +912,19 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +            return Err(MseError::InvalidState);
 +        }
 +        let previous = session.source.duration();
++        // Fragmented MP4 initialization segments commonly have a zero
++        // duration. The final MSE duration covers the longest buffered track.
++        if reason == MseEnd::Normal {
++            let end = session
++                .buffers
++                .values()
++                .filter_map(|b| b.buffered().last().map(|r| r.end))
++                .filter(|end| end.is_finite())
++                .reduce(f64::max);
++            if let Some(end) = end {
++                session.source.set_duration(end)?;
++            }
++        }
 +        session.source.end(reason)?;
 +        session.notify_duration(previous);
 +        Ok(())
@@ -930,18 +946,12 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +            return;
 +        }
 +        session.closed = true;
-+        session.activation.signal(false);
 +        for buffer in session.buffers.values() {
 +            buffer.updates.cancel();
 +        }
 +        if session.attached {
 +            session.attached = false;
 +            session.source.detach();
-+            for buffer in session.buffers.values() {
-+                if let Some(object) = &buffer.object {
-+                    let _ = buffer::abort(object);
-+                }
-+            }
 +            notify(&session.observer, PlayerEvent::MediaSourceClosed);
 +        }
 +        session.buffers.clear();
@@ -956,10 +966,10 @@ index 0000000000000000000000000000000000000000..2c6a67fcb722fc425068e500df1c507b
 +}
 diff --git a/components/media/backends/gstreamer/mse/native.rs b/components/media/backends/gstreamer/mse/native.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..20b4973e6b33c09cafe00437b8f1820909503fbe
+index 0000000000000000000000000000000000000000..7733077885c1bf6a357fbd4de355b25bee993c9c
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse/native.rs
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,261 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -992,6 +1002,8 @@ index 0000000000000000000000000000000000000000..20b4973e6b33c09cafe00437b8f18209
 +    api: &'static Api,
 +    // GstClockTime has a single sentinel for both unknown and unbounded.
 +    unbounded: Arc<AtomicBool>,
++    initialized: Arc<AtomicBool>,
++    explicit_zero: Arc<AtomicBool>,
 +}
 +
 +/// # Safety
@@ -1050,6 +1062,8 @@ index 0000000000000000000000000000000000000000..20b4973e6b33c09cafe00437b8f18209
 +            object: object.ok_or(MseError::NotSupported)?,
 +            api,
 +            unbounded: Arc::new(AtomicBool::new(false)),
++            initialized: Arc::new(AtomicBool::new(false)),
++            explicit_zero: Arc::new(AtomicBool::new(false)),
 +        })
 +    }
 +
@@ -1059,6 +1073,8 @@ index 0000000000000000000000000000000000000000..20b4973e6b33c09cafe00437b8f18209
 +        if !element.type_().is_a(source_type) {
 +            return Err(MseError::NotSupported);
 +        }
++        let initialized = self.initialized.clone();
++        element.connect_no_more_pads(move |_| initialized.store(true, Ordering::Relaxed));
 +        // SAFETY: The element was checked above. Both objects are borrowed for
 +        // this call, and GStreamer retains its own reference to the element.
 +        unsafe {
@@ -1072,6 +1088,8 @@ index 0000000000000000000000000000000000000000..20b4973e6b33c09cafe00437b8f18209
 +        // SAFETY: The GstMediaSource is retained for the entire call.
 +        unsafe { (self.api.gst_media_source_detach)(self.object.as_ptr()) };
 +        self.unbounded.store(false, Ordering::Relaxed);
++        self.initialized.store(false, Ordering::Relaxed);
++        self.explicit_zero.store(false, Ordering::Relaxed);
 +    }
 +
 +    fn ready_state(&self) -> i32 {
@@ -1131,6 +1149,15 @@ index 0000000000000000000000000000000000000000..20b4973e6b33c09cafe00437b8f18209
 +        // SAFETY: The object is a live GstMediaSource.
 +        let duration = unsafe { (self.api.gst_media_source_get_duration)(self.object.as_ptr()) };
 +        match duration {
++            // A fragmented movie can declare duration zero or unknown. After
++            // initialization that denotes an open stream unless JS set zero.
++            0 | TIME_NONE
++                if self.initialized.load(Ordering::Relaxed)
++                    && self.is_open()
++                    && !self.explicit_zero.load(Ordering::Relaxed) =>
++            {
++                f64::INFINITY
++            },
 +            TIME_NONE if self.unbounded.load(Ordering::Relaxed) => f64::INFINITY,
 +            TIME_NONE => f64::NAN,
 +            _ => duration as f64 / NANOS_PER_SECOND,
@@ -1148,6 +1175,7 @@ index 0000000000000000000000000000000000000000..20b4973e6b33c09cafe00437b8f18209
 +        })?;
 +        self.unbounded
 +            .store(duration == TIME_NONE, Ordering::Relaxed);
++        self.explicit_zero.store(duration == 0, Ordering::Relaxed);
 +        Ok(())
 +    }
 +
@@ -1338,10 +1366,10 @@ index 0000000000000000000000000000000000000000..a945442487bf4a6b1cc65706d41c2fa2
 +}
 diff --git a/components/media/backends/gstreamer/mse/updates.rs b/components/media/backends/gstreamer/mse/updates.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..cf63bb5b17a313df288727a2c5c45d8d98a1c8fd
+index 0000000000000000000000000000000000000000..42b8161ff186fdd0dd5399c1c61d0141ddd9d614
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse/updates.rs
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,187 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -1486,12 +1514,6 @@ index 0000000000000000000000000000000000000000..cf63bb5b17a313df288727a2c5c45d8d
 +        state.queue.push_back(Operation::default());
 +        Ok(())
 +    }
-+
-+    /// Used for empty removals and failures of a previously deferred append.
-+    pub(super) fn complete(&self, success: bool) {
-+        self.state.lock().unwrap().completed = Some(success);
-+        self.send(success);
-+    }
 +}
 +
 +#[cfg(test)]
@@ -1535,8 +1557,76 @@ index 0000000000000000000000000000000000000000..cf63bb5b17a313df288727a2c5c45d8d
 +        assert_eq!(state.completed.take(), Some(false));
 +    }
 +}
+diff --git a/components/media/backends/gstreamer/mse_probe.rs b/components/media/backends/gstreamer/mse_probe.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4cafcb9dd3d6cdf70b896cdd75745b4ae4c06c73
+--- /dev/null
++++ b/components/media/backends/gstreamer/mse_probe.rs
+@@ -0,0 +1,62 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Process-wide observations for a single isolated WebRust2 measurement.
++//! The page cannot write these counters. Decoded buffers are distinct from
++//! presentation, and another video in this process can contribute to them.
++
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++
++use gstreamer::prelude::*;
++
++static ACTIVE: AtomicBool = AtomicBool::new(false);
++static AVC: AtomicU64 = AtomicU64::new(0);
++static VP9: AtomicU64 = AtomicU64::new(0);
++static AV1: AtomicU64 = AtomicU64::new(0);
++static OTHER_VIDEO: AtomicU64 = AtomicU64::new(0);
++static CONVERTED: AtomicU64 = AtomicU64::new(0);
++
++pub fn enable() {
++    ACTIVE.store(true, Ordering::Relaxed);
++}
++
++pub fn counts() -> [u64; 5] {
++    [&AVC, &VP9, &AV1, &OTHER_VIDEO, &CONVERTED].map(|counter| counter.load(Ordering::Relaxed))
++}
++
++pub(crate) fn attach(pipeline: &gstreamer::Element) {
++    if !ACTIVE.load(Ordering::Relaxed) {
++        return;
++    }
++    let Some(bin) = pipeline.downcast_ref::<gstreamer::Bin>() else {
++        return;
++    };
++    bin.connect_deep_element_added(|_, _, element| {
++        let Some(factory) = element.factory() else {
++            return;
++        };
++        let name = factory.name();
++        let counter = if name.starts_with("d3d11h264") && name.ends_with("dec") {
++            &AVC
++        } else if name.starts_with("d3d11vp9") && name.ends_with("dec") {
++            &VP9
++        } else if name.starts_with("d3d11av1") && name.ends_with("dec") {
++            &AV1
++        } else if name.as_str() == "d3d11convert" {
++            &CONVERTED
++        } else if factory.has_type(
++            gstreamer::ElementFactoryType::DECODER | gstreamer::ElementFactoryType::MEDIA_VIDEO,
++        ) {
++            &OTHER_VIDEO
++        } else {
++            return;
++        };
++        if let Some(pad) = element.static_pad("src") {
++            let _ = pad.add_probe(gstreamer::PadProbeType::BUFFER, move |_, _| {
++                counter.fetch_add(1, Ordering::Relaxed);
++                gstreamer::PadProbeReturn::Ok
++            });
++        }
++    });
++}
 diff --git a/components/media/backends/gstreamer/player.rs b/components/media/backends/gstreamer/player.rs
-index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522854e33f7 100644
+index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6da55be9af 100644
 --- a/components/media/backends/gstreamer/player.rs
 +++ b/components/media/backends/gstreamer/player.rs
 @@ -23,6 +23,7 @@ use servo_media::MediaInstanceError;
@@ -1690,7 +1780,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522
          {
              return vec![Range {
                  start: 0.0,
-@@ -554,11 +587,31 @@ impl GStreamerPlayer {
+@@ -554,11 +587,32 @@ impl GStreamerPlayer {
          let player = gstreamer_play::Play::default();
          let signal_adapter = gstreamer_play::PlaySignalAdapter::new_sync_emit(&player);
          let pipeline = player.pipeline();
@@ -1699,6 +1789,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522
 +            player.set_mute(true);
 +        }
 +        let media_source = if self.stream_type == StreamType::MediaSource {
++            crate::mse_probe::attach(&pipeline);
 +            let source = MediaSource::new(self.observer.clone()).map_err(|error| {
 +                PlayerError::Backend(format!("MediaSource initialization failed: {error:?}"))
 +            })?;
@@ -1725,7 +1816,39 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522
          {
              // Set player to perform progressive downloading. This will make the
              // player store the downloaded media in a local temporary file for
-@@ -660,6 +713,7 @@ impl GStreamerPlayer {
+@@ -589,7 +643,14 @@ impl GStreamerPlayer {
+         }
+ 
+         // Set max size for the player buffer.
+-        pipeline.set_property("buffer-size", MAX_BUFFER_SIZE);
++        if media_source.is_some() {
++            // Compressed data already lives in bounded SourceBuffers.
++            // Avoid another large queue in front of the decoder.
++            pipeline.set_property("buffer-size", 4 * 1024 * 1024i32);
++            pipeline.set_property("buffer-duration", 2_000_000_000i64);
++        } else {
++            pipeline.set_property("buffer-size", MAX_BUFFER_SIZE);
++        }
+ 
+         // Set player position interval update to 0.5 seconds.
+         let mut config = player.config();
+@@ -650,7 +711,14 @@ impl GStreamerPlayer {
+             );
+         }
+ 
+-        let video_sink = self.render.lock().unwrap().setup_video_sink(&pipeline)?;
++        let video_sink = if media_source.is_some() && self.video_renderer.is_some() {
++            self.render
++                .lock()
++                .unwrap()
++                .setup_video_sink_for_media_source(&pipeline)?
++        } else {
++            self.render.lock().unwrap().setup_video_sink(&pipeline)?
++        };
+ 
+         // There's a known bug in gstreamer that may cause a wrong transition
+         // to the ready state while setting the uri property:
+@@ -660,6 +728,7 @@ impl GStreamerPlayer {
          // The estimated version for the fix is 1.14.5 / 1.15.1.
          // https://github.com/servo/servo/issues/22010#issuecomment-432599657
          let uri = match self.stream_type {
@@ -1733,7 +1856,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522
              StreamType::Stream => {
                  register_servo_media_stream_src().map_err(|error| {
                      PlayerError::Backend(format!(
-@@ -686,6 +740,7 @@ impl GStreamerPlayer {
+@@ -686,6 +755,7 @@ impl GStreamerPlayer {
              player,
              signal_adapter: signal_adapter.clone(),
              source: None,
@@ -1741,7 +1864,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522
              video_sink,
              input_size: 0,
              seekable: true,
-@@ -693,7 +748,8 @@ impl GStreamerPlayer {
+@@ -693,7 +763,8 @@ impl GStreamerPlayer {
              paused: Cell::new(DEFAULT_PAUSED),
              can_resume: Cell::new(DEFAULT_CAN_RESUME),
              playback_rate: Cell::new(DEFAULT_PLAYBACK_RATE),
@@ -1751,7 +1874,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522
              volume: Cell::new(DEFAULT_VOLUME),
              stream_type: self.stream_type,
              last_metadata: None,
-@@ -785,8 +841,8 @@ impl GStreamerPlayer {
+@@ -785,8 +856,8 @@ impl GStreamerPlayer {
              }
  
              let new_duration = metadata.duration;
@@ -1762,7 +1885,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522
                      .last_metadata
                      .as_ref()
                      .is_some_and(|last_metadata| last_metadata.duration != new_duration);
-@@ -834,8 +890,8 @@ impl GStreamerPlayer {
+@@ -834,8 +905,8 @@ impl GStreamerPlayer {
                  return;
              };
              let mut inner = inner_clone.lock().unwrap();
@@ -1773,7 +1896,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522
              {
                  metadata.duration = duration;
                  gstreamer::info!(
-@@ -899,6 +955,14 @@ impl GStreamerPlayer {
+@@ -899,6 +970,14 @@ impl GStreamerPlayer {
              );
          };
  
@@ -1788,7 +1911,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522
          let (receiver, error_handler_id) = {
              let weak_inner = Arc::downgrade(inner);
              let inner = inner.lock().unwrap();
-@@ -916,6 +980,7 @@ impl GStreamerPlayer {
+@@ -916,6 +995,7 @@ impl GStreamerPlayer {
                  let inner_clone = weak_inner.upgrade()?;
                  let mut inner = inner_clone.lock().unwrap();
                  let source = match inner.stream_type {
@@ -1796,7 +1919,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522
                      StreamType::Seekable => {
                          let servosrc = source
                              .dynamic_cast::<ServoSrc>()
-@@ -1066,6 +1131,31 @@ macro_rules! inner_player_proxy {
+@@ -1066,6 +1146,31 @@ macro_rules! inner_player_proxy {
  }
  
  impl Player for GStreamerPlayer {
@@ -1828,7 +1951,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522
      inner_player_proxy!(play, ());
      inner_player_proxy!(pause, ());
      inner_player_proxy_getter!(paused, bool, DEFAULT_PAUSED);
-@@ -1128,7 +1218,9 @@ impl MediaInstance for GStreamerPlayer {
+@@ -1128,7 +1233,9 @@ impl MediaInstance for GStreamerPlayer {
  
  impl Drop for GStreamerPlayer {
      fn drop(&mut self) {
@@ -1840,11 +1963,59 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..3d771c45483989d50955fedf02f0c522
          let _ = self
              .backend_chan
 diff --git a/components/media/backends/gstreamer/render.rs b/components/media/backends/gstreamer/render.rs
-index 1da16df270e1c3b2f2899c54299375942ae8770e..7b420abef6fec747b9084f17d7e547fa42fca2fd 100644
+index 1da16df270e1c3b2f2899c54299375942ae8770e..7bded4f02e500407433be2f4aadba1e056aea6f1 100644
 --- a/components/media/backends/gstreamer/render.rs
 +++ b/components/media/backends/gstreamer/render.rs
-@@ -160,6 +160,8 @@ impl GStreamerRender {
+@@ -12,6 +12,9 @@ use servo_media_player::PlayerError;
+ use servo_media_player::context::PlayerGLContext;
+ use servo_media_player::video::{Buffer, VideoFrame, VideoFrameData};
+ 
++#[cfg(windows)]
++mod d3d11;
++
+ #[cfg(any(
+     target_os = "linux",
+     target_os = "dragonfly",
+@@ -134,6 +137,18 @@ impl GStreamerRender {
+             let buffer = sample.buffer_owned()?;
+             let caps = sample.caps()?;
+             let info = gstreamer_video::VideoInfo::from_caps(caps).ok()?;
++            if info.format() != gstreamer_video::VideoFormat::Bgra {
++                return None;
++            }
++            #[cfg(windows)]
++            if caps
++                .features(0)
++                .is_some_and(|features| features.contains(d3d11::D3D11_MEMORY))
++                && buffer.meta::<gstreamer_video::VideoMeta>().is_none()
++            {
++                // The staging texture can have a larger row pitch than the caps describe.
++                return None;
++            }
+             let frame = gstreamer_video::VideoFrame::from_buffer_readable(buffer, &info).ok()?;
+             let row_bytes = info.width() as usize * 4; // BGRA => 4
+             // This comes from the mapped frame, that respects GstVideoMeta.
+@@ -158,8 +173,27 @@ impl GStreamerRender {
+     pub fn setup_video_sink(
+         &self,
          pipeline: &gstreamer::Element,
++    ) -> Result<gstreamer_app::AppSink, PlayerError> {
++        self.setup_video_sink_inner(pipeline, false)
++    }
++
++    /// Set up the MSE video sink before GstPlay starts prerolling.
++    pub fn setup_video_sink_for_media_source(
++        &self,
++        pipeline: &gstreamer::Element,
++    ) -> Result<gstreamer_app::AppSink, PlayerError> {
++        self.setup_video_sink_inner(pipeline, true)
++    }
++
++    fn setup_video_sink_inner(
++        &self,
++        pipeline: &gstreamer::Element,
++        #[cfg(windows)] allow_d3d11: bool,
++        #[cfg(not(windows))] _: bool,
      ) -> Result<gstreamer_app::AppSink, PlayerError> {
          let appsink = gstreamer::ElementFactory::make("appsink")
 +            // We consume samples from the callbacks and never read last-sample.
@@ -1852,6 +2023,156 @@ index 1da16df270e1c3b2f2899c54299375942ae8770e..7b420abef6fec747b9084f17d7e547fa
              .build()
              .map_err(|error| PlayerError::Backend(format!("appsink creation failed: {error:?}")))?
              .downcast::<gstreamer_app::AppSink>()
+@@ -174,6 +208,12 @@ impl GStreamerRender {
+                 .build();
+ 
+             appsink.set_caps(Some(&caps));
++
++            #[cfg(windows)]
++            if allow_d3d11 && d3d11::try_install_sink(pipeline, &appsink) {
++                return Ok(appsink);
++            }
++
+             pipeline.set_property("video-sink", &appsink);
+         };
+ 
+diff --git a/components/media/backends/gstreamer/render/d3d11.rs b/components/media/backends/gstreamer/render/d3d11.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..5baa584a1fb4dcb70b66efa9486cb06189c12ae9
+--- /dev/null
++++ b/components/media/backends/gstreamer/render/d3d11.rs
+@@ -0,0 +1,131 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Convert native D3D11 decoder output before the BGRA appsink maps it for display.
++
++use std::error::Error;
++use std::ffi::OsStr;
++
++use gstreamer as gst;
++use gstreamer::prelude::*;
++
++pub(super) const D3D11_MEMORY: &str = "memory:D3D11Memory";
++
++pub(super) fn try_install_sink(pipeline: &gst::Element, appsink: &gstreamer_app::AppSink) -> bool {
++    if std::env::var_os("WEBRUST2_D3D11_CONVERT").as_deref() != Some(OsStr::new("1")) {
++        return false;
++    }
++
++    let Some(software_caps) = appsink.caps() else {
++        return false;
++    };
++    let mut caps = gst::Caps::builder("video/x-raw")
++        .features([D3D11_MEMORY])
++        .field("format", gstreamer_video::VideoFormat::Bgra.to_str())
++        .field("pixel-aspect-ratio", gst::Fraction::new(1, 1))
++        .build();
++    caps.make_mut().append(software_caps.clone());
++    appsink.set_caps(Some(&caps));
++
++    match build_sink(pipeline, appsink) {
++        Ok((sink, flags)) => {
++            pipeline.set_property_from_value("flags", &flags);
++            pipeline.set_property("video-sink", &sink);
++            log::debug!("Installed the MSE sink for optional D3D11 color conversion");
++            true
++        },
++        Err(error) => {
++            appsink.set_caps(Some(&software_caps));
++            log::debug!("Using the standard MSE video sink: {error}");
++            false
++        },
++    }
++}
++
++fn build_sink(
++    pipeline: &gst::Element,
++    appsink: &gstreamer_app::AppSink,
++) -> Result<(gst::Bin, glib::Value), Box<dyn Error>> {
++    let flag_value = pipeline.property_value("flags");
++    let flag_class = glib::FlagsClass::with_type(flag_value.type_())
++        .ok_or_else(|| glib::bool_error!("GstPlay flags have an unexpected type"))?;
++    let deinterlace = flag_class.is_set_by_nick(&flag_value, "deinterlace");
++
++    // Let the sink negotiate decoder output instead of inserting software transforms in playsink.
++    let flags = flag_class
++        .builder_with_value(flag_value)
++        .and_then(|builder| {
++            builder
++                .set_by_nick("native-video")
++                .unset_by_nick("soft-colorbalance")
++                .build()
++        })
++        .ok_or_else(|| glib::bool_error!("Cannot configure native video in GstPlay"))?;
++
++    let switch = gst::ElementFactory::make("switchbin")
++        .name("servo-mse-convert")
++        .property("num-paths", 2u32)
++        .build()?;
++    let paths = switch
++        .clone()
++        .dynamic_cast::<gst::ChildProxy>()
++        .map_err(|_| glib::bool_error!("The video switch has no path interface"))?;
++    let hardware_path = paths
++        .child_by_name("path0")
++        .ok_or_else(|| glib::bool_error!("The video switch has no hardware path"))?;
++    let software_path = paths
++        .child_by_name("path1")
++        .ok_or_else(|| glib::bool_error!("The video switch has no software path"))?;
++
++    // GstD3D11Memory exposes a CPU-readable staging texture when the frame is
++    // mapped. Convert on the GPU and pack straight from that map in render.rs.
++    let hardware = gst::ElementFactory::make("d3d11convert")
++        .name("servo-mse-d3d11convert")
++        .build()?;
++    let hardware_input = hardware
++        .static_pad("sink")
++        .ok_or_else(|| glib::bool_error!("The D3D11 converter has no sink pad"))?;
++    let hardware_caps = gst::Caps::builder("video/x-raw")
++        .features([D3D11_MEMORY])
++        .field("interlace-mode", "progressive")
++        .build()
++        .intersect(&hardware_input.pad_template_caps());
++    if hardware_caps.is_empty() {
++        return Err(glib::bool_error!("The D3D11 converter does not accept native video").into());
++    }
++    hardware_path.set_property("caps", &hardware_caps);
++    hardware_path.set_property("element", hardware);
++
++    let (software_caps, software_chain) = if deinterlace {
++        // Preserve playsink's usual software deinterlacing when a stream needs it.
++        (
++            "video/x-raw; video/x-raw(format:Interlaced)",
++            "videoconvert ! deinterlace ! videoconvertscale name=servo-mse-cpu-convert",
++        )
++    } else {
++        ("video/x-raw", "videoconvertscale name=servo-mse-cpu-convert")
++    };
++    let software_caps = software_caps.parse::<gst::Caps>()?;
++    let software = gst::parse::bin_from_description(software_chain, true)?;
++    software_path.set_property("caps", &software_caps);
++    software_path.set_property("element", software.upcast::<gst::Element>());
++
++    let sink = gst::Bin::builder().name("servo-mse-video-sink").build();
++    // gst_bin_add unlinks the child's pads from its former topology. Parent
++    // the switch before targeting its sink pad so the ghost link survives.
++    sink.add_many([&switch, appsink.upcast_ref::<gst::Element>()])?;
++    switch.link(appsink)?;
++    let target = switch
++        .static_pad("sink")
++        .ok_or_else(|| glib::bool_error!("The video switch has no sink pad"))?;
++    let ghost = gst::GhostPad::builder_with_target(&target)?
++        .name("sink")
++        .build();
++    sink.add_pad(&ghost)?;
++    if !target.is_linked() {
++        return Err(glib::bool_error!("The video sink ghost pad is disconnected").into());
++    }
++
++    Ok((sink, flags))
++}
 diff --git a/components/media/backends/ohos/lib.rs b/components/media/backends/ohos/lib.rs
 index 790c6192674e0ff1e991a12ddcafc9f513f0640e..ea72b7374869fbef82192f7d7522dcb761d4bac2 100644
 --- a/components/media/backends/ohos/lib.rs

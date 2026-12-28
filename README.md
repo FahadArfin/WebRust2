@@ -1,6 +1,24 @@
 # WebRust2
 
-## YouTube and Twitch on Windows
+## Native YouTube and Twitch playback on Windows
+
+[WebRust2 MSE](mse/README.md) embeds a patched Servo engine in a Rust window and connects MediaSource to GStreamer. It uses each site's official player. Short Windows runs showed VP9 hardware decoding on YouTube and H.264 hardware decoding on Twitch. The host never starts WebView2. This is an unsandboxed experiment for public test media only. Avoid sign-ins, private links and sensitive data.
+
+After [installing the Windows package](mse/package/INSTALL.md), try a public video or channel. Use the provider's Play control if playback does not start.
+
+~~~powershell
+./webrust2-mse.exe --lightweight 'https://www.youtube.com/watch?v=8aGhZQkoFbQ'
+./webrust2-mse.exe --lightweight 'https://www.twitch.tv/crittervision'
+~~~
+
+| Windows host | Engine and purpose |
+| --- | --- |
+| [WebRust2 MSE](mse/README.md) | Experimental patched Servo with MediaSource and D3D11-capable decoders |
+| [WebRust2 Gecko](gecko/README.md) | Installed Firefox in a fresh profile for site compatibility |
+| [WebRust2 Player](player/README.md) | Standalone WebView2 embed |
+| [WebRust2](#servo-test-browser) | Stock Servo test browser |
+
+## WebView2 compatibility player
 
 [Download WebRust2 Player](https://github.com/FahadArfin/WebRust2/releases/tag/player-v0.1.0) or use the same media library in [Astra 0.1.14](https://github.com/FahadArfin/Astra-Browser). The standalone player starts one WebView2 window, requests the D3D11 graphics path and skips the Astra shell and Servo. Microsoft Edge WebView2 Evergreen is required.
 
@@ -8,7 +26,7 @@
 ./webrust2-player.exe https://www.twitch.tv/crittervision
 ~~~
 
-[Playback instructions and measured memory](player/README.md). Native Servo remains experimental. The tested Servo build lacks MediaSource.
+[Playback instructions and measured memory](player/README.md). The stock Servo runtime below lacks the MediaSource changes from WebRust2 MSE.
 
 ## Servo test browser
 
@@ -49,6 +67,6 @@ The Windows workflow compiles the host, stages the official runtime and verifies
 
 The headless workflow records MediaSource, encrypted media and video frame callback availability along with the runtime's H.264, AV1 and VP9 file format claims. Read the JSON in the layout step of each [Windows run](https://github.com/FahadArfin/WebRust2/actions/workflows/windows.yml). Passing requires a real browser measurement. An unavailable API is a valid measurement. Codec claims alone cannot establish playback or acceleration.
 
-In the [Astra 0.1.12 measurements](https://github.com/FahadArfin/Astra-Browser/blob/v0.1.12/docs/RAM-AND-VIDEO.md), a local H.264 clip progressed while AV1 failed. YouTube and Twitch playback in Servo remains unverified. Use WebRust2 Player or the Astra player for those sites.
+In the [Astra 0.1.12 measurements](https://github.com/FahadArfin/Astra-Browser/blob/v0.1.12/docs/RAM-AND-VIDEO.md), a local H.264 clip progressed while AV1 failed. The historical results used stock Servo. The separate MSE build adds the streaming path described above.
 
 Servo chooses its own rendering and media paths. The stable Astra backend keeps its existing D3D11 path. A lower working set on an incomplete page is not evidence of more efficient video playback. Compare identical content, resolution, frame progress, dropped frames, CPU, private working set, commit and GPU counters before drawing conclusions.

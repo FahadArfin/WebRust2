@@ -16,6 +16,12 @@ async function lifecycle(t) {
   await t.append(buffer, init);
   t.check(buffer.buffered.length === 0, 'The initialization segment buffers no media');
 
+  buffer.appendWindowStart = 0.1;
+  buffer.appendWindowEnd = 2.5;
+  buffer.abort();
+  t.check(!buffer.updating && buffer.appendWindowStart === 0 &&
+    buffer.appendWindowEnd === Infinity, 'Idle abort resets the append window');
+
   const segmentEnds = [];
   for (const segment of segments.slice(0, 2)) {
     await t.append(buffer, segment);
@@ -26,7 +32,27 @@ async function lifecycle(t) {
   t.check(segmentEnds[1] > segmentEnds[0], 'The second media segment extends the buffered end');
   t.note('append', { segmentEnds });
 
-  await t.update(buffer, () => buffer.remove(0, segmentEnds[1] + 0.01));
+  // Abort a partial fragment, then append a complete fragment without
+  // repeating the initialization segment. No stale append may satisfy it.
+  const partial = (await t.bytes(segments[2])).slice(0, 8);
+  const aborted = [];
+  const remember = event => aborted.push(event.type);
+  for (const type of ['updatestart', 'abort', 'updateend', 'update', 'error'])
+    buffer.addEventListener(type, remember);
+  try {
+    buffer.appendBuffer(partial);
+    buffer.abort();
+    await t.until(() => aborted.includes('updateend'), 'Missing abort completion', 1500);
+    t.check(aborted.join(',') === 'updatestart,abort,updateend',
+      'Unexpected abort events ' + aborted.join(','));
+  } finally {
+    for (const type of ['updatestart', 'abort', 'updateend', 'update', 'error'])
+      buffer.removeEventListener(type, remember);
+  }
+  await t.append(buffer, segments[2]);
+  const recoveredEnd = buffer.buffered.end(buffer.buffered.length - 1);
+  t.check(recoveredEnd > segmentEnds[1], 'Append after abort must extend the buffer');
+  await t.update(buffer, () => buffer.remove(0, recoveredEnd + 0.01));
   const bufferedAfterRemove = buffer.buffered.length;
   t.check(bufferedAfterRemove === 0, 'Removing the buffered interval empties the SourceBuffer');
 
@@ -47,7 +73,7 @@ async function lifecycle(t) {
 
   return {
     revokedWhileAttached: true,
-    segmentEnds,
+    segmentEnds, recoveredEnd, aborted,
     bufferedAfterRemove,
     sourceBuffersAfterRemove,
     sourceCloseObserved,

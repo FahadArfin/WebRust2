@@ -6,6 +6,8 @@ mod destination;
 mod gst_setup;
 mod input;
 #[cfg(feature = "mse")]
+mod memory_report;
+#[cfg(feature = "mse")]
 mod mse_args;
 #[cfg(feature = "mse")]
 mod probe;
@@ -62,27 +64,53 @@ fn main() -> Result<(), Failure> {
     #[cfg(not(feature = "mse"))]
     let url = direct_url();
     #[cfg(feature = "mse")]
-    let mse_args::Args { url, muted, report } = mse_args::parse().unwrap_or_else(|message| {
+    let mse_args::Args {
+        url,
+        muted,
+        lightweight,
+        memory,
+        report,
+    } = mse_args::parse().unwrap_or_else(|message| {
         eprintln!("{message}\n{}", mse_args::USAGE);
         std::process::exit(2);
     });
     #[cfg(feature = "mse")]
     gst_setup::configure(muted)?;
+    #[cfg(feature = "mse")]
+    let wrapper = if lightweight && url.host_str() == Some("www.twitch.tv") {
+        let player = webrust2_media::Player::parse(url.as_str()).ok_or("Invalid channel")?;
+        Some(webrust2_media::loopback::TwitchPage::start(&player, muted)?)
+    } else {
+        None
+    };
+    #[cfg(feature = "mse")]
+    let url = wrapper.as_ref().map_or(url, |page| page.url().clone());
 
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .map_err(|_| "Failed to install the TLS provider")?;
     let event_loop = EventLoop::<Signal>::with_user_event().build()?;
+    #[cfg(feature = "mse")]
+    let expected = url.as_str().to_owned();
     let mut app = App {
         launch: Some(Launch {
             url,
             proxy: event_loop.create_proxy(),
             #[cfg(feature = "mse")]
             muted,
+            #[cfg(feature = "mse")]
+            diagnostics: report.is_some(),
+            #[cfg(feature = "mse")]
+            youtube_embed: lightweight && wrapper.is_none(),
+            #[cfg(feature = "mse")]
+            frame_script: wrapper
+                .as_ref()
+                .filter(|_| report.is_some())
+                .map(|page| probe::frame_script(page, muted)),
         }),
         #[cfg(feature = "mse")]
         probe: report
-            .map(|file| probe::Probe::new(file, muted))
+            .map(|file| probe::Probe::new(file, muted, &expected, memory))
             .transpose()?,
         page: None,
         error: None,
@@ -155,6 +183,12 @@ struct Launch {
     proxy: EventLoopProxy<Signal>,
     #[cfg(feature = "mse")]
     muted: bool,
+    #[cfg(feature = "mse")]
+    diagnostics: bool,
+    #[cfg(feature = "mse")]
+    youtube_embed: bool,
+    #[cfg(feature = "mse")]
+    frame_script: Option<String>,
 }
 
 struct Page {
@@ -166,6 +200,8 @@ struct Page {
     wake_pending: Arc<AtomicBool>,
     input: input::Input,
     occluded: bool,
+    #[cfg(feature = "mse")]
+    embed: Option<servo::UrlRequest>,
 }
 
 impl Page {
@@ -189,15 +225,40 @@ impl Page {
             .make_current()
             .map_err(|e| format!("Failed to activate OpenGL: {e:?}"))?;
         let preferences = Preferences {
+            // The official YouTube embed follows an initial blank document.
+            // Keep only the active pipeline for that single-purpose window.
+            #[cfg(feature = "mse")]
+            session_history_max_length: if launch.youtube_embed { 0 } else { 1 },
+            #[cfg(not(feature = "mse"))]
             session_history_max_length: 1,
             // Servo 0.9 measures the HTTP cache using UnitWeighter.
-            network_http_cache_size: 256,
+            network_http_cache_size: if cfg!(feature = "mse") { 64 } else { 256 },
+            // Use the supported SpiderMonkey growth parameters for a
+            // single media session. Keep Servo's GC mode and JIT defaults.
+            #[cfg(feature = "mse")]
+            js_mem_gc_low_frequency_heap_growth: 130,
+            #[cfg(feature = "mse")]
+            js_mem_gc_high_frequency_heap_growth_min: 125,
+            #[cfg(feature = "mse")]
+            js_mem_gc_high_frequency_heap_growth_max: 175,
+            #[cfg(feature = "mse")]
+            js_mem_gc_high_frequency_low_limit_mb: 32,
+            #[cfg(feature = "mse")]
+            js_mem_gc_high_frequency_high_limit_mb: 160,
+            #[cfg(feature = "mse")]
+            js_mem_gc_empty_chunk_count_min: 0,
+            #[cfg(feature = "mse")]
+            js_mem_gc_malloc_threshold_base_mb: 24,
             network_local_directory_listing_enabled: false,
             layout_threads: 2,
             thread_pool_workers_max: 2,
             thread_pool_async_runtime_workers_max: 2,
             thread_pool_canvas_workers: 2,
             thread_pool_webrender_workers_max: 2,
+            #[cfg(feature = "mse")]
+            dom_intersection_observer_enabled: true,
+            #[cfg(feature = "mse")]
+            dom_visual_viewport_enabled: true,
             ..Preferences::default()
         };
         let wake_pending = Arc::new(AtomicBool::new(false));
@@ -214,22 +275,44 @@ impl Page {
             visible: Cell::new(true),
             redraw_pending: Cell::new(false),
         });
+        #[cfg(feature = "mse")]
+        let (url, embed) = if launch.youtube_embed {
+            // The registered Astra AppUserModelId identifies our desktop
+            // integration. Send only on the validated YouTube embed request.
+            let mut request = servo::UrlRequest::new(url);
+            request
+                .headers
+                .insert("referer", webrust2_media::ROOT.parse()?);
+            (Url::parse("about:blank")?, Some(request))
+        } else {
+            (url, None)
+        };
         let builder = WebViewBuilder::new(&servo, context.clone())
             .url(url)
             .hidpi_scale_factor(Scale::new(delegate.window.scale_factor() as f32))
             .delegate(delegate.clone());
         #[cfg(feature = "mse")]
-        let builder = if launch.muted {
+        let builder = if launch.muted || launch.diagnostics {
             // Servo 0.9 has no per-WebView mute method. Keep the DOM state
             // consistent with the backend mute for newly started media.
             let content = Rc::new(servo::UserContentManager::new(&servo));
-            content.add_script(Rc::new(servo::UserScript::from(
-                r#"for (const name of ["loadstart", "play"]) {
+            if let Some(script) = launch.frame_script {
+                content.add_script(Rc::new(servo::UserScript::new(script, None)));
+            }
+            if launch.diagnostics {
+                content.add_script(Rc::new(servo::UserScript::from(include_str!(
+                    "probe_issues.js"
+                ))));
+            }
+            if launch.muted {
+                content.add_script(Rc::new(servo::UserScript::from(
+                    r#"for (const name of ["loadstart", "play"]) {
                     document.addEventListener(name, event => {
                         if (event.target instanceof HTMLMediaElement) event.target.muted = true;
                     }, true);
                 }"#,
-            )));
+                )));
+            }
             builder.user_content_manager(content)
         } else {
             builder
@@ -243,6 +326,8 @@ impl Page {
             wake_pending,
             input: input::Input::default(),
             occluded: false,
+            #[cfg(feature = "mse")]
+            embed,
         };
         page.view.show();
         page.update_surface(page.delegate.window.inner_size());
@@ -360,15 +445,25 @@ impl ApplicationHandler<Signal> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(page) = &self.page else { return };
+        let Some(page) = &mut self.page else { return };
         page.servo.spin_event_loop();
+        #[cfg(feature = "mse")]
+        if page.view.load_status() == servo::LoadStatus::Complete
+            && let Some(request) = page.embed.take()
+        {
+            page.view.load_request(request);
+        }
         let next = (page.delegate.visible.get() && page.view.animating())
             .then(|| Instant::now() + Duration::from_millis(16));
         #[cfg(feature = "mse")]
         let next = if let Some(probe) = &mut self.probe {
-            match probe.poll(&page.view) {
+            match probe.poll(&page.view, &page.servo) {
                 Ok(Some(deadline)) => Some(next.map_or(deadline, |tick| tick.min(deadline))),
-                Ok(None) => return event_loop.exit(),
+                Ok(None) => {
+                    // Windows can dispatch another about_to_wait while exiting.
+                    self.probe = None;
+                    return event_loop.exit();
+                }
                 Err(error) => {
                     self.error = Some(error.into());
                     return event_loop.exit();

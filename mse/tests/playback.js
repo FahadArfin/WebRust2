@@ -72,6 +72,14 @@ async function playback(t, key) {
     for (const { fixture, sb } of tracks) await t.append(sb, fixture.init);
     for (const { fixture, sb } of tracks) {
       for (const filename of fixture.segments) await t.append(sb, filename);
+      if (fixture.mime.startsWith("video/webm;")) {
+        // Check Opus packet continuity before endOfStream can extend the final range.
+        const appended = ranges(sb.buffered);
+        t.check(
+          appended.length <= 2 && coversFixture(appended, 3.5),
+          "Fragmented WebM buffer after appending Opus: " + appended.length + " ranges"
+        );
+      }
     }
 
     ms.endOfStream();

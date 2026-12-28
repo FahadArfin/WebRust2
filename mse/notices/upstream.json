@@ -1,0 +1,288 @@
+[
+  {
+    "packages": [
+      "accesskit 0.24.1"
+    ],
+    "crate_revision": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "path": "upstream/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "path": "upstream/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/AccessKit/accesskit/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE.chromium",
+        "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+        "path": "upstream/845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "alloc-stdlib 0.3.0"
+    ],
+    "crate_revision": "0a81fd6928ea3b33c8cd484aa4575d50ffb98012",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/dropbox/rust-alloc-no-stdlib/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE",
+        "sha256": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae",
+        "path": "upstream/c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "arraystring 0.3.0"
+    ],
+    "crate_revision": "fef7dea5815887ea55288868f8b80a3ba77c1386",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/paulocsanz/arraystring/fef7dea5815887ea55288868f8b80a3ba77c1386/license/APACHE",
+        "sha256": "d7b3ad3a0671f9ba97f0ac7890ed55c82ab7e3d2abbee310ea75d6de3d05a6ca",
+        "path": "upstream/d7b3ad3a0671f9ba97f0ac7890ed55c82ab7e3d2abbee310ea75d6de3d05a6ca.txt"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/paulocsanz/arraystring/fef7dea5815887ea55288868f8b80a3ba77c1386/license/MIT",
+        "sha256": "f7f8c47f3fc949cf8d037fcb876a3031346ff5e363d3c0eead23540547e11401",
+        "path": "upstream/f7f8c47f3fc949cf8d037fcb876a3031346ff5e363d3c0eead23540547e11401.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "gl_generator 0.14.0"
+    ],
+    "crate_revision": "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/brendanzab/gl-rs/ea503e8d5fb6d73c6030e6191ce738cd3bf3433e/LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "path": "upstream/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "khronos_api 3.1.0"
+    ],
+    "crate_revision": "f150967b1c44ae888e6676f93f639ebc82771bdc",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/brendanzab/gl-rs/f150967b1c44ae888e6676f93f639ebc82771bdc/LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "path": "upstream/cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "nom-language 0.1.0"
+    ],
+    "crate_revision": "2cec1b3e4c9ccac62c902d60c00de6d1549ccbe1",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/rust-bakery/nom/2cec1b3e4c9ccac62c902d60c00de6d1549ccbe1/LICENSE",
+        "sha256": "4dbda04344456f09a7a588140455413a9ac59b6b26a1ef7cdf9c800c012d87f0",
+        "path": "upstream/4dbda04344456f09a7a588140455413a9ac59b6b26a1ef7cdf9c800c012d87f0.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "ohos-deviceinfo-sys 0.1.8"
+    ],
+    "crate_revision": "8b5a34ec5df51be146005a81473f445c289b6011",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/openharmony-rs/ohos-sys/8b5a34ec5df51be146005a81473f445c289b6011/LICENSE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "path": "upstream/62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "profiling 1.0.18",
+      "profiling-procmacros 1.0.18"
+    ],
+    "crate_revision": "8271551172eb6fa4cba47369aedd93790c623df9",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+        "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+        "path": "upstream/10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551.txt"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/aclysma/profiling/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
+        "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333",
+        "path": "upstream/c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "sea-query-derive 1.0.0",
+      "sea-query-rusqlite 0.8.0"
+    ],
+    "crate_revision": "f4f75ea470ce25572f3d3c856d6ebf1b10d6f62f",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/SeaQL/sea-query/f4f75ea470ce25572f3d3c856d6ebf1b10d6f62f/LICENSE-APACHE",
+        "sha256": "769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb",
+        "path": "upstream/769f80b5bcb42ed0af4e4d2fd74e1ac9bf843cb80c5a29219d1ef3544428a6bb.txt"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/SeaQL/sea-query/f4f75ea470ce25572f3d3c856d6ebf1b10d6f62f/LICENSE-MIT",
+        "sha256": "382b1ae2eb3b0eb5391c3c049e62c7170bd080906724f87c1c632d8a2967563d",
+        "path": "upstream/382b1ae2eb3b0eb5391c3c049e62c7170bd080906724f87c1c632d8a2967563d.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "svg_fmt 0.4.5"
+    ],
+    "crate_revision": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/nical/rust_debug/93f414cd572b5c2781df93dbdc068ed13443d05a/LICENSE",
+        "sha256": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1",
+        "path": "upstream/7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "taffy 0.16.1"
+    ],
+    "crate_revision": "d0ab9cf7344d702d2d24774d31e5237bde989c14",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/DioxusLabs/taffy/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE",
+        "sha256": "f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a",
+        "path": "upstream/f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "unic-char-property 0.9.0",
+      "unic-char-range 0.9.0",
+      "unic-common 0.9.0",
+      "unic-ucd-version 0.9.0"
+    ],
+    "crate_revision": "5878605364af97a3358368a6eaef02104af2e016",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/open-i18n/rust-unic/5878605364af97a3358368a6eaef02104af2e016/COPYRIGHT.md",
+        "sha256": "f5c342c49f3ac804f3e8e7bb62a8040a44c50d47bb36902b1abd13f66a1adf8b",
+        "path": "upstream/f5c342c49f3ac804f3e8e7bb62a8040a44c50d47bb36902b1abd13f66a1adf8b.txt"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/open-i18n/rust-unic/5878605364af97a3358368a6eaef02104af2e016/LICENSE-APACHE",
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "path": "upstream/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/open-i18n/rust-unic/5878605364af97a3358368a6eaef02104af2e016/LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "path": "upstream/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "unic-ucd-ident 0.9.0"
+    ],
+    "crate_revision": "8a6ce83063d90b91ae2ce59eddb803edd393fca9",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/open-i18n/rust-unic/8a6ce83063d90b91ae2ce59eddb803edd393fca9/COPYRIGHT.md",
+        "sha256": "f5c342c49f3ac804f3e8e7bb62a8040a44c50d47bb36902b1abd13f66a1adf8b",
+        "path": "upstream/f5c342c49f3ac804f3e8e7bb62a8040a44c50d47bb36902b1abd13f66a1adf8b.txt"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/open-i18n/rust-unic/8a6ce83063d90b91ae2ce59eddb803edd393fca9/LICENSE-APACHE",
+        "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
+        "path": "upstream/a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2.txt"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/open-i18n/rust-unic/8a6ce83063d90b91ae2ce59eddb803edd393fca9/LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "path": "upstream/23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "webrender 0.70.1",
+      "wr_glyph_rasterizer 0.70.1"
+    ],
+    "crate_revision": "d399b904fdce7bab553fb6514204790155a7fb07",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/servo/webrender/d399b904fdce7bab553fb6514204790155a7fb07/LICENSE",
+        "sha256": "b946744aeda89b467929585fe8eeb5461847695220c1b168fb375d8abd4ea3d0",
+        "path": "upstream/b946744aeda89b467929585fe8eeb5461847695220c1b168fb375d8abd4ea3d0.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "webrender_api 0.70.0",
+      "webrender_build 0.70.0"
+    ],
+    "crate_revision": "2e341fa14234aa6f1dfb8d3309e7eae0f5d1d7f7",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/servo/webrender/2e341fa14234aa6f1dfb8d3309e7eae0f5d1d7f7/LICENSE",
+        "sha256": "b946744aeda89b467929585fe8eeb5461847695220c1b168fb375d8abd4ea3d0",
+        "path": "upstream/b946744aeda89b467929585fe8eeb5461847695220c1b168fb375d8abd4ea3d0.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "wuff 0.2.10"
+    ],
+    "crate_revision": "0bb77cb3448100b8f560abf796014c8b85d75e23",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/nicoburns/wuff/0bb77cb3448100b8f560abf796014c8b85d75e23/LICENSE",
+        "sha256": "4b373ba4395e35d44ba1f41202c179b57ca3c5ba5e4a1aaafa1547aede7e1eb7",
+        "path": "upstream/4b373ba4395e35d44ba1f41202c179b57ca3c5ba5e4a1aaafa1547aede7e1eb7.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "wuff-capi 0.2.0"
+    ],
+    "crate_revision": "3351f406f2069d45260eb425f768c38c961ece48",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/nicoburns/wuff/3351f406f2069d45260eb425f768c38c961ece48/LICENSE",
+        "sha256": "4b373ba4395e35d44ba1f41202c179b57ca3c5ba5e4a1aaafa1547aede7e1eb7",
+        "path": "upstream/4b373ba4395e35d44ba1f41202c179b57ca3c5ba5e4a1aaafa1547aede7e1eb7.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
+      "mozjs_icu_normalizer_data 153.8.0"
+    ],
+    "crate_revision": "a60148537b7e5726722918e1a2769578dd0e84b4",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/unicode-org/icu4x/38a49da495248dd1ded84cf306e4ca42e64d5bb3/LICENSE",
+        "sha256": "f367c1b8e1aa262435251e442901da4607b4650e0e63a026f5044473ecfb90f2",
+        "path": "upstream/f367c1b8e1aa262435251e442901da4607b4650e0e63a026f5044473ecfb90f2.txt"
+      }
+    ]
+  }
+]
