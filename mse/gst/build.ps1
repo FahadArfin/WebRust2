@@ -128,7 +128,11 @@ GType
 if (-not (Test-Path -LiteralPath $mkenums -PathType Leaf)) {
     throw "The staged development SDK is missing $mkenums."
 }
-$expectedExports = (Get-Exports $originalDll 51) + '52 gst_webrust2_mse_revision'
+$expectedExports = (Get-Exports $originalDll 51) + @(
+    '52 gst_webrust2_mse_revision'
+    '53 gst_webrust2_source_buffer_get_offset'
+    '54 gst_webrust2_source_buffer_set_offset'
+)
 $work = [IO.Directory]::CreateTempSubdirectory('webrust2-gstmse-')
 try {
     $generatedMse = Join-Path $work.FullName 'gst/mse'
@@ -174,9 +178,9 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to build $dllName (exit code $LASTEXITCODE)."
     }
-    $actualExports = Get-Exports $builtDll 52
+    $actualExports = Get-Exports $builtDll 54
     if (Compare-Object $expectedExports $actualExports -CaseSensitive) {
-        throw "The rebuilt $dllName must preserve the official SDK exports and add the WebRust2 revision export."
+        throw "The rebuilt $dllName must preserve the official SDK exports and add the WebRust2 revision and signed offset exports."
     }
     $null = [IO.Directory]::CreateDirectory($Output)
     $outputDll = Join-Path $Output $dllName

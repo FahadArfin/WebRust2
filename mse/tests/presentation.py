@@ -1,0 +1,281 @@
+r"""Check Windows MSE presentation with an isolated, synthetic H.264 fixture.
+
+From WebRust2, run:
+  python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe
+  python mse/tests/presentation.py --exe .\mse\target\release\webrust2-mse.exe --cpu
+"""
+
+import argparse
+import json
+import math
+import os
+from pathlib import Path
+from queue import Empty, Queue
+from tempfile import TemporaryDirectory, TemporaryFile
+from time import monotonic
+from unittest.mock import patch
+
+from fixtures import _AVC, _encode, _mp4
+from host_process import _launch_windows
+from smoke import HERE
+from telemetry import serve
+
+
+WIDTH, HEIGHT, RATE = 160, 90, 12
+CORNERS = ((228, 45, 44), (42, 212, 65), (46, 75, 224), (238, 210, 43))
+CENTER_COLORS = ((237, 237, 237), (17, 17, 17))
+CORNER_INDICES = (0, 2, 6, 8)
+CHANNEL_TOLERANCE = 40
+NATIVE_COUNTERS = ("d3d11Avc", "d3d11Convert", "d3d11Interop")
+
+
+def frame(center):
+    rows = []
+    for y in range(HEIGHT):
+        left, right = CORNERS[:2] if y < HEIGHT // 2 else CORNERS[2:]
+        row = bytearray(bytes(left) * (WIDTH // 2) + bytes(right) * (WIDTH // 2))
+        if HEIGHT // 2 - 8 <= y < HEIGHT // 2 + 8:
+            row[(WIDTH // 2 - 16) * 3:(WIDTH // 2 + 16) * 3] = bytes(center) * 32
+        rows.append(row)
+    return b"".join(rows)
+
+
+def generate(directory, ffmpeg):
+    raw = directory / "source.rgb"
+    container = directory / "source.mp4"
+    light, dark = (frame(center) for center in CENTER_COLORS)
+    # Alternate every ten frames for five seconds, across several probe samples.
+    raw.write_bytes((light * 10 + dark * 10) * 3)
+    _encode(ffmpeg, [
+        "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size", f"{WIDTH}x{HEIGHT}",
+        "-framerate", str(RATE), "-i", str(raw),
+        "-vf", "scale=out_color_matrix=bt601:out_range=tv",
+        "-colorspace", "smpte170m", "-color_range", "tv", *_AVC,
+        "-movflags", "+empty_moov+default_base_moof+frag_keyframe+skip_trailer", "-f", "mp4",
+    ], container)
+    fixture = _mp4(directory, "video", container.read_bytes())
+    names = (fixture["init"], *fixture["segments"])
+    return fixture, {name: (directory / name).read_bytes() for name in names}
+
+
+def test_page(fixture):
+    harness = (HERE / "harness.js").read_text(encoding="utf-8")
+    return """<!doctype html>
+<meta charset="utf-8">
+<title>WebRust2 presentation fixture</title>
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: #000; }
+  video { display: block; border: 0; width: 100vw; height: 100vh; object-fit: fill; }
+</style>
+<video muted autoplay playsinline></video>
+<script>
+""" + harness + """
+</script>
+<script>
+const nextEvent = (target, name) => new Promise(resolve => {
+  target.addEventListener(name, resolve, { once: true });
+});
+
+async function present(fixture) {
+  await report({ type: 'boot' });
+  if (typeof MediaSource !== 'function' || !MediaSource.isTypeSupported(fixture.mime)) {
+    throw failure('unsupported', fixture.mime);
+  }
+
+  const video = document.querySelector('video');
+  video.muted = true;
+  video.addEventListener('error', () => report({ type: 'media', code: video.error?.code }));
+  const source = new MediaSource();
+  const opened = nextEvent(source, 'sourceopen');
+  video.src = URL.createObjectURL(source);
+  await opened;
+
+  const buffer = source.addSourceBuffer(fixture.mime);
+  buffer.addEventListener('error', () => report({ type: 'media', message: 'SourceBuffer error' }));
+  const segments = await Promise.all([fixture.init, ...fixture.segments].map(bytes));
+  for (const segment of segments) {
+    const updated = nextEvent(buffer, 'updateend');
+    buffer.appendBuffer(segment);
+    await updated;
+  }
+  source.endOfStream();
+  await video.play();
+  await report({ type: 'playing', width: video.videoWidth, height: video.videoHeight });
+}
+
+present(""" + json.dumps(fixture) + """).catch(error => {
+  report({ type: error.category || 'script-error', message: String(error) });
+});
+</script>
+"""
+
+
+def probe_events(path, offset):
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError:
+        return
+    with stream:
+        stream.seek(offset)
+        while (line := stream.readline()).endswith(b"\n"):
+            event = json.loads(line)
+            if not isinstance(event, dict):
+                raise ValueError("Invalid probe JSONL event")
+            yield stream.tell(), event
+
+
+def matches_color(pixel, expected):
+    return isinstance(pixel, list) and len(pixel) == 3 and all(
+        type(channel) is int and 0 <= channel <= 255 and abs(channel - target) <= CHANNEL_TOLERANCE
+        for channel, target in zip(pixel, expected, strict=True)
+    )
+
+
+def pixel_phase(event):
+    pixels = event.get("rgb")
+    dimensions = event.get("width"), event.get("height")
+    if not (
+        isinstance(pixels, list) and len(pixels) == 9
+        and all(type(size) is int and size > 0 for size in dimensions)
+        and all(matches_color(pixels[index], color) for index, color in zip(CORNER_INDICES, CORNERS))
+    ):
+        return None
+    return next((phase for phase, color in enumerate(CENTER_COLORS) if matches_color(pixels[4], color)), None)
+
+
+def active_native_sample(event):
+    video = event.get("video")
+    return isinstance(video, dict) and (
+        (video.get("width"), video.get("height")) == (WIDTH, HEIGHT)
+        and video.get("blobSource") is True
+        and video.get("muted") is True
+        and video.get("paused") is False
+    )
+
+
+def native_progress(samples, cpu):
+    keys = ("d3d11Avc", "d3d11Interop") if cpu else NATIVE_COUNTERS
+    counters = [sample.get("nativeBuffers") for sample in samples]
+    observed = [row for row in counters if isinstance(row, dict) and all(
+        type(row.get(key)) is int and row[key] >= 0 for key in keys
+    )]
+    if cpu and any(row["d3d11Interop"] != 0 for row in observed):
+        return "unexpected-interop"
+    if len(observed) < 2:
+        return "missing-native-samples"
+    first, latest = observed[0], observed[-1]
+    if not cpu:
+        if any(latest.get(key) != 0 for key in (
+            "failedTransfers", "failedUnlocks", "failedRegistrations",
+            "surfaceReadbacks", "interopFallbacks",
+        )):
+            return "interop-error"
+        if not 1 <= latest.get("createdTextures", 0) <= 3 or latest.get("reusedTextures", 0) < 1:
+            return "no-bounded-reuse"
+    increasing = ("d3d11Avc",) if cpu else NATIVE_COUNTERS
+    if not all(latest[key] > first[key] for key in increasing):
+        return "stalled-native-counters"
+    return "pass"
+
+
+def verdict(report):
+    if not any(
+        event.get("type") == "playing" and (event.get("width"), event.get("height")) == (WIDTH, HEIGHT)
+        for event in report["pageEvents"]
+    ):
+        return "missing-playback"
+    pixels = report["pixelSamples"]
+    if not pixels:
+        return "missing-pixels"
+    phases = [
+        (sample["elapsedMs"], phase) for sample in pixels
+        if type(sample.get("elapsedMs")) is int and (phase := pixel_phase(sample)) is not None
+    ]
+    if not phases:
+        return "incorrect-pixels"
+    first_time, first_phase = phases[0]
+    if not any(time > first_time and phase != first_phase for time, phase in phases[1:]):
+        return "missing-motion"
+    return native_progress(report["nativeSamples"], report["cpuControl"])
+
+
+def collect(process, queue, probe_path, report, timeout):
+    deadline = monotonic() + timeout
+    offset = 0
+    status = "missing-playback"
+    while (remaining := deadline - monotonic()) > 0:
+        for offset, event in probe_events(probe_path, offset):
+            if event.get("event") == "pixels":
+                report["pixelSamples"].append(event)
+            elif event.get("event") == "sample" and active_native_sample(event):
+                report["nativeSamples"].append(event)
+            elif event.get("event") == "error":
+                report["probeErrors"].append(event)
+        status = verdict(report)
+        if status in ("pass", "unexpected-interop"):
+            return status
+        code = process.poll()
+        if code is not None:
+            report["exitCode"] = code
+            report["lastCheck"] = status
+            return "host-exited"
+        try:
+            event = queue.get(timeout=min(0.05, remaining))
+        except Empty:
+            continue
+        report["pageEvents"].append(event)
+        if event.get("type") in ("script-error", "media", "unsupported", "fixture"):
+            return event["type"]
+    return status
+
+
+def run(args, report):
+    if os.name != "nt":
+        raise OSError("The presentation fixture requires a Windows host")
+    if not args.exe.is_file():
+        raise FileNotFoundError(f"Host executable was not found: {args.exe}")
+    with TemporaryDirectory(prefix="webrust2-presentation-") as tmp:
+        directory = Path(tmp).resolve()
+        probe_path = directory / "probe.jsonl"
+        fixture, media = generate(directory, args.ffmpeg)
+        queue = Queue(maxsize=32)
+        with serve(test_page(fixture), media, queue) as url:
+            command = [str(args.exe.resolve()), "--probe", "--muted", "--report", str(probe_path), url]
+            env = {"WEBRUST2_FIXTURE_PIXELS": "1", "WEBRUST2_D3D11_INTEROP": "0" if args.cpu else "1"}
+            with (args.host_log.open("xb") if args.host_log else TemporaryFile()) as log:
+                with patch.dict(os.environ, env), _launch_windows(command, log, True) as process:
+                    return collect(process, queue, probe_path, report, args.timeout)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--exe", required=True, type=Path, help="WebRust2 MSE host executable")
+    parser.add_argument("--ffmpeg", default="ffmpeg", help="FFmpeg executable with libx264")
+    parser.add_argument("--cpu", action="store_true", help="Verify the control path with interop disabled")
+    parser.add_argument("--timeout", type=float, default=8, help="Host timeout in seconds")
+    parser.add_argument("--json", type=Path, help="Also save the result to this file")
+    parser.add_argument("--host-log", type=Path, help="New local file for host stdout/stderr")
+    args = parser.parse_args()
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be finite and positive")
+
+    start = monotonic()
+    report = {
+        "cpuControl": args.cpu, "pageEvents": [], "pixelSamples": [], "nativeSamples": [], "probeErrors": [],
+    }
+    try:
+        report["status"] = run(args, report)
+    except (OSError, RuntimeError, ValueError) as error:
+        report.update(status="harness-error", message=str(error))
+    report["elapsedSeconds"] = round(monotonic() - start, 3)
+    output = json.dumps(report, indent=2)
+    print(output)
+    if args.json:
+        args.json.write_text(output + "\n", encoding="utf-8")
+    if report["status"] == "harness-error":
+        return 2
+    return 0 if report["status"] == "pass" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

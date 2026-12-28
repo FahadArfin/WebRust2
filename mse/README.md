@@ -2,7 +2,7 @@
 
 Experimental native Rust window using Servo 0.9.0 plus the source changes in [servo-mse.patch](servo-mse.patch). Use public test content only. This build lacks a security sandbox for the native host. It never launches another browser. The page sees the real URL. Do not enter credentials or open private links.
 
-The patch connects MediaSource object URLs, SourceBuffer updates, and HTMLMediaElement to the GStreamer MSE library on Windows. It keeps D3D11 decoders eligible for compatible streams, alongside software decoders. The final Servo compositor uses OpenGL. Raw BGRA frames still cross CPU memory. Their original mapped sample is released after the owned pixel copy. Texture-backed frames retain their source.
+The patch connects MediaSource object URLs, SourceBuffer updates, and HTMLMediaElement to the GStreamer MSE library on Windows. It keeps D3D11 decoders eligible for compatible streams, alongside software decoders. The final Servo compositor uses OpenGL. The focused player can keep decoded frames in GPU memory through D3D11 conversion, a GPU-side copy and WGL interop. The presentation texture is reused. A canvas pixel request or unsupported configuration can still require CPU access.
 
 ## Play a public stream
 
@@ -45,12 +45,25 @@ Run the [local playback harness](tests/README.md) with Python and FFmpeg. It gen
 D:\wr-app\webrust2-mse.exe --probe --lightweight --muted --report "$env:TEMP\servo-$([guid]::NewGuid()).jsonl" 'https://www.twitch.tv/crittervision'
 ~~~
 
-The probe samples the main player for up to 15 seconds. In Twitch lightweight mode it accepts typed measurements from the expected official player window, origin and media ID. Its muted check can use the Twitch Play button. It cannot prove exact content identity or identify every ad. VideoPlaybackQuality counts frames reported by the video sink and can miss drops elsewhere. Independent native counters count buffers on the output pads of D3D11 decoders and the optional converter across the host. Confirm continued increases alongside playback time and frame progress.
+The probe samples the main player for up to 15 seconds, or 21 seconds for the focused Twitch player to allow its initial quality switch. In Twitch lightweight mode it accepts typed measurements from the expected official player window, origin and media ID. Its muted check can use the Twitch Play button. It cannot prove exact content identity or identify every ad. VideoPlaybackQuality counts frames reported by the video sink and can miss drops elsewhere. Independent native counters count buffers on the output pads of D3D11 decoders and the optional converter across the host. Confirm continued increases alongside playback time and frame progress.
 
-Adding --memory to a probe requests one Servo memory report. It returns a fixed set of byte categories and a count of reporting JavaScript runtimes. This measurement can affect timing. Categories can overlap or include nonresident storage and only cover part of process memory. Do not sum them as a working set.
+Adding --memory to a probe requests one Servo memory report. It returns a fixed set of byte categories and a count of reporting JavaScript runtimes. This measurement can affect timing. On recent Windows versions the probe also requests a [default process heap summary](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsummary). Categories can overlap or include nonresident storage and only cover part of process memory. Do not sum them as a working set.
 
-Set WEBRUST2_D3D11_CONVERT to 1 for an experimental GPU color conversion path with software negotiation fallback. Video still returns through a CPU-accessible staging texture before OpenGL presentation. Conversion can increase system memory on some adapters. D3D11 hardware decoding remains eligible with this option off.
+## Graphics and memory settings
+
+The focused player requests D3D11 decode and conversion, then hands the converted BGRA texture to WebRender through WGL interop on compatible drivers. This uses a GPU copy to separate decoder and compositor ownership. The process can keep up to three idle presentation textures. Software paths remain available. For a controlled comparison, set these variables in the standalone host's environment.
+
+| Setting | Effect |
+| --- | --- |
+| `WEBRUST2_D3D11_INTEROP=1` | Request GPU presentation on general pages. This is the default for `--lightweight`. |
+| `WEBRUST2_D3D11_INTEROP=0` | Disable interop while keeping hardware decode eligible. Add `WEBRUST2_D3D11_CONVERT=1` for GPU color conversion followed by CPU staging. |
+| `WEBRUST2_ALL_PLUGINS=1` | Scan the full private plugin directory. The focused path first tries 38 playback plugins and checks that the necessary decoders and parsers loaded. |
+| `WEBRUST2_COMPACT_JS=1` | Use the baseline JavaScript and WebAssembly compilers only for focused players. This can increase script CPU usage. |
+| `WEBRUST2_MSE_BACK_SECONDS=6` | Focused default. Trim played groups on new appends during steady playback. A seek to older material may require the site to fetch it again. Set 0 for quota-only eviction. |
+| `WEBRUST2_SEGMENT_HEAP=1` | Build-time option used by Windows CI. Embeds the Windows [segment heap manifest](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype). |
+
+Focused players use one layout worker and cap each JavaScript runtime's nursery at 12 MiB. This does not limit the tenured heap or the page's WebAssembly memory. Only explicit GPU counters and advancing frames can confirm the path for a given stream. Video-surface readbacks count transfers performed by the native presentation bridge. They do not measure all driver activity. Dedicated VRAM is reported separately from system RAM.
 
 ## Limits
 
-This initial API targets Window object URLs within one script thread. It lacks worker handles and direct srcObject attachment. Track activation uses the first successful nonempty append. The backend bounds each player's input and supports up to four buffers. The native backend requires the [patched GStreamer 1.26.11 library](gst/README.md) to remove buffered samples. Changing an active buffer’s type and negative timestamp offsets remain limited. A successful API capability check does not establish that a provider's full script, codecs, or session requirements work. No license or authentication bypass is included.
+This initial API targets Window object URLs within one script thread. It lacks worker handles and direct srcObject attachment. Track activation uses the first successful nonempty append. The backend bounds each player's input and supports up to four buffers. The native backend requires the [patched GStreamer 1.26.11 library](gst/README.md) to remove buffered samples. Segment mode supports signed timestamp offsets. Sequence mode requires nonnegative offsets. Changing the type of an active buffer is unsupported. AV1 Main in MP4 and WebM requires an appropriate parser and decoder. An accepted 10-bit video format does not imply HDR output. A successful API capability check does not establish that a provider's full script, codecs, or session requirements work. No license or authentication bypass is included.

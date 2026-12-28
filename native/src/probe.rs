@@ -60,9 +60,11 @@ pub struct Probe {
     script: String,
     start: Instant,
     next: Instant,
+    limit: Duration,
     pending: Option<Rc<Cell<Option<Reply>>>>,
     request_memory: bool,
     memory: Option<MemoryReport>,
+    fixture: Option<(url::Url, Instant)>,
 }
 
 fn script(muted: bool, expected: &str, child: bool) -> String {
@@ -86,6 +88,7 @@ impl Probe {
         muted: bool,
         expected: &str,
         request_memory: bool,
+        direct: bool,
     ) -> io::Result<Self> {
         writeln!(report, "{}", json!({"event": "start", "muted": muted}))?;
         servo_media_gstreamer::mse_probe::enable();
@@ -95,10 +98,68 @@ impl Probe {
             script: script(muted, expected, false),
             start,
             next: start + PERIOD,
+            // The live player can switch from its initial low-quality
+            // rendition over ten seconds into the session.
+            limit: if !direct && expected.starts_with("http://127.0.0.1:") {
+                Duration::from_secs(21)
+            } else {
+                LIMIT
+            },
             pending: None,
             request_memory,
             memory: None,
+            fixture: (muted
+                && direct
+                && std::env::var_os("WEBRUST2_FIXTURE_PIXELS").as_deref()
+                    == Some(std::ffi::OsStr::new("1")))
+            .then(|| url::Url::parse(expected).ok())
+            .flatten()
+            .filter(|url| {
+                url.scheme() == "http"
+                    && url.host_str() == Some("127.0.0.1")
+                    && url.port().is_some()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+            .map(|url| (url, start)),
         })
+    }
+
+    // Explicit loopback fixture only. Sample nine colors from the actual
+    // backbuffer just before the swap. No images are saved, and provider
+    // windows never enable this path, including the localhost Twitch wrapper.
+    pub fn fixture_pixels(&mut self, view: &WebView, context: &servo::WindowRenderingContext) {
+        use servo::RenderingContext;
+        let Some((expected, next)) = &mut self.fixture else {
+            return;
+        };
+        let now = Instant::now();
+        if now < *next || view.url().as_ref() != Some(expected) || now >= self.start + LIMIT {
+            return;
+        }
+        *next = now + Duration::from_millis(320);
+        let size = context.size();
+        if !(5..=16384).contains(&size.width) || !(5..=16384).contains(&size.height) {
+            return;
+        }
+        let mut rgb = [[0u8; 3]; 9];
+        for (row, y) in [2, 5, 8].into_iter().enumerate() {
+            for (col, x) in [2, 5, 8].into_iter().enumerate() {
+                let px = (size.width * x / 10) as i32;
+                let py = (size.height - 1 - (size.height * y / 10)) as i32;
+                let rect =
+                    euclid::Box2D::new(euclid::point2(px, py), euclid::point2(px + 1, py + 1));
+                let Some(image) = context.read_to_image(rect) else {
+                    return;
+                };
+                rgb[row * 3 + col].copy_from_slice(&image.get_pixel(0, 0).0[..3]);
+            }
+        }
+        let event = json!({"event":"pixels", "width":size.width, "height":size.height,
+            "elapsedMs":(now-self.start).as_millis() as u64,"rgb":rgb});
+        if writeln!(self.report, "{event}").is_err() {
+            self.fixture = None;
+        }
     }
 
     /// Called after Servo has drained its callbacks. Only one asynchronous
@@ -132,12 +193,34 @@ impl Probe {
                         "d3d11Avc": avc, "d3d11Vp9": vp9, "d3d11Av1": av1,
                         "otherVideo": other, "d3d11Convert": converted
                     });
+                    #[cfg(windows)]
+                    {
+                        let [surfaces, copies, fallback] =
+                            servo_media_gstreamer::mse_probe::surface_counts();
+                        line["nativeBuffers"]["d3d11Interop"] = json!(surfaces);
+                        line["nativeBuffers"]["surfaceReadbacks"] = json!(copies);
+                        line["nativeBuffers"]["interopFallbacks"] = json!(fallback);
+                        let [
+                            created,
+                            reused,
+                            transfer_failures,
+                            registration_failures,
+                            unlock_failures,
+                        ] = servo_media_gstreamer::mse_probe::texture_counts();
+                        line["nativeBuffers"]["createdTextures"] = json!(created);
+                        line["nativeBuffers"]["reusedTextures"] = json!(reused);
+                        line["nativeBuffers"]["failedTransfers"] = json!(transfer_failures);
+                        line["nativeBuffers"]["failedRegistrations"] = json!(registration_failures);
+                        line["nativeBuffers"]["failedUnlocks"] = json!(unlock_failures);
+                        line["transferError"] =
+                            json!(servo_media_gstreamer::mse_probe::first_transfer_error());
+                    }
                     writeln!(self.report, "{line}")?;
                 }
                 Err(code) => self.error(elapsed, code)?,
             }
         }
-        let deadline = self.start + LIMIT;
+        let deadline = self.start + self.limit;
         if now >= deadline && (self.pending.is_none() || now >= deadline + PERIOD) {
             if self.pending.is_some() {
                 self.error(elapsed, "evaluation_timeout")?;

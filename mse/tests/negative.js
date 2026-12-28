@@ -30,10 +30,17 @@ async function negative(t) {
   t.check(sb.appendWindowStart === 0 && sb.appendWindowEnd === Infinity,
     'Invalid append window values changed the append window');
 
+  // The input limit applies to the view, before allocating an owned JS snapshot.
+  const large = new Uint8Array(16 * 1024 * 1024 + 1);
+  expectException('oversized view', 'QuotaExceededError', () => sb.appendBuffer(large));
+  expectException('oversized buffer', 'QuotaExceededError', () => sb.appendBuffer(large.buffer));
+  t.check(!sb.updating, 'Oversized input started an update');
   const init = await t.bytes(t.files.video.init);
+  large.set(new Uint8Array(init), 5);
+  const initView = large.subarray(5, 5 + init.byteLength);
   const firstSegment = await t.bytes(t.files.video.segments[0]);
   await t.update(sb, () => {
-    sb.appendBuffer(init);
+    sb.appendBuffer(initView);
     t.check(sb.updating, 'appendBuffer did not synchronously set updating');
     expectException('appendBuffer during append', 'InvalidStateError', () => sb.appendBuffer(firstSegment));
     expectException('remove during append', 'InvalidStateError', () => sb.remove(0, 1));

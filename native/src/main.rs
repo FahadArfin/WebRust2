@@ -75,7 +75,7 @@ fn main() -> Result<(), Failure> {
         std::process::exit(2);
     });
     #[cfg(feature = "mse")]
-    gst_setup::configure(muted)?;
+    gst_setup::configure(muted, lightweight)?;
     #[cfg(feature = "mse")]
     let wrapper = if lightweight && url.host_str() == Some("www.twitch.tv") {
         let player = webrust2_media::Player::parse(url.as_str()).ok_or("Invalid channel")?;
@@ -101,6 +101,8 @@ fn main() -> Result<(), Failure> {
             #[cfg(feature = "mse")]
             diagnostics: report.is_some(),
             #[cfg(feature = "mse")]
+            lightweight,
+            #[cfg(feature = "mse")]
             youtube_embed: lightweight && wrapper.is_none(),
             #[cfg(feature = "mse")]
             frame_script: wrapper
@@ -110,7 +112,7 @@ fn main() -> Result<(), Failure> {
         }),
         #[cfg(feature = "mse")]
         probe: report
-            .map(|file| probe::Probe::new(file, muted, &expected, memory))
+            .map(|file| probe::Probe::new(file, muted, &expected, memory, !lightweight))
             .transpose()?,
         page: None,
         error: None,
@@ -186,6 +188,8 @@ struct Launch {
     #[cfg(feature = "mse")]
     diagnostics: bool,
     #[cfg(feature = "mse")]
+    lightweight: bool,
+    #[cfg(feature = "mse")]
     youtube_embed: bool,
     #[cfg(feature = "mse")]
     frame_script: Option<String>,
@@ -224,6 +228,10 @@ impl Page {
         context
             .make_current()
             .map_err(|e| format!("Failed to activate OpenGL: {e:?}"))?;
+        #[cfg(feature = "mse")]
+        let compact_js = launch.lightweight
+            && std::env::var_os("WEBRUST2_COMPACT_JS").as_deref()
+                == Some(std::ffi::OsStr::new("1"));
         let preferences = Preferences {
             // The official YouTube embed follows an initial blank document.
             // Keep only the active pipeline for that single-purpose window.
@@ -234,7 +242,16 @@ impl Page {
             // Servo 0.9 measures the HTTP cache using UnitWeighter.
             network_http_cache_size: if cfg!(feature = "mse") { 64 } else { 256 },
             // Use the supported SpiderMonkey growth parameters for a
-            // single media session. Keep Servo's GC mode and JIT defaults.
+            // single media session. The optional compact profile keeps both
+            // baseline tiers, including the WebAssembly baseline compiler.
+            #[cfg(feature = "mse")]
+            js_ion_enabled: !compact_js,
+            #[cfg(feature = "mse")]
+            js_wasm_ion_enabled: !compact_js,
+            #[cfg(feature = "mse")]
+            // Cap per-worker nursery growth in focused mode. This does not
+            // impose a limit on the runtime's tenured heap or WASM memory.
+            js_mem_gc_max_nursery_mb: if launch.lightweight { 12 } else { 0 },
             #[cfg(feature = "mse")]
             js_mem_gc_low_frequency_heap_growth: 130,
             #[cfg(feature = "mse")]
@@ -250,6 +267,9 @@ impl Page {
             #[cfg(feature = "mse")]
             js_mem_gc_malloc_threshold_base_mb: 24,
             network_local_directory_listing_enabled: false,
+            #[cfg(feature = "mse")]
+            layout_threads: if launch.lightweight { 1 } else { 2 },
+            #[cfg(not(feature = "mse"))]
             layout_threads: 2,
             thread_pool_workers_max: 2,
             thread_pool_async_runtime_workers_max: 2,
@@ -363,12 +383,20 @@ impl Page {
         }
     }
 
-    fn handle(&mut self, event: WindowEvent) {
+    fn handle(
+        &mut self,
+        event: WindowEvent,
+        #[cfg(feature = "mse")] probe: Option<&mut probe::Probe>,
+    ) {
         match event {
             WindowEvent::RedrawRequested => {
                 self.delegate.redraw_pending.set(false);
                 if self.delegate.visible.get() {
                     self.view.paint();
+                    #[cfg(feature = "mse")]
+                    if let Some(probe) = probe {
+                        probe.fixture_pixels(&self.view, &self.context);
+                    }
                     self.delegate.window.pre_present_notify();
                     self.context.present();
                 }
@@ -438,6 +466,9 @@ impl ApplicationHandler<Signal> for App {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
             event => {
                 if let Some(page) = self.page.as_mut() {
+                    #[cfg(feature = "mse")]
+                    page.handle(event, self.probe.as_mut());
+                    #[cfg(not(feature = "mse"))]
                     page.handle(event);
                 }
             }

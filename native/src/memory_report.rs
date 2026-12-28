@@ -88,8 +88,65 @@ impl MemoryReport {
             }
             Err(status) => event["status"] = json!(status),
         }
+        #[cfg(windows)]
+        if let Some(heap) = process_heap() {
+            // This overlaps Servo's categories. Neither committed bytes nor
+            // the allocator's live bytes are a working set measurement.
+            event["processHeap"] = heap;
+        }
         Some(event)
     }
+}
+
+// The default process heap services the Windows Rust system allocator. Query
+// only this stable handle; enumerating transient plugin heaps races teardown.
+// HeapSummary is optional on older Windows versions.
+#[cfg(windows)]
+fn process_heap() -> Option<Value> {
+    use std::ffi::{c_char, c_void};
+    #[repr(C)]
+    #[derive(Default)]
+    struct Summary {
+        cb: u32,
+        allocated: usize,
+        committed: usize,
+        reserved: usize,
+        max_reserve: usize,
+    }
+    type HeapSummary = unsafe extern "system" fn(*mut c_void, u32, *mut Summary) -> i32;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessHeap() -> *mut c_void;
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    let dll: Vec<u16> = "kernel32.dll".encode_utf16().chain([0]).collect();
+    let mut heap = Summary {
+        cb: size_of::<Summary>() as u32,
+        ..Summary::default()
+    };
+    // SAFETY: Kernel32 is always loaded for this executable. The DLL and export
+    // names are terminated, the signature is HEAP_SUMMARY from heapapi.h, and
+    // the current process owns the returned heap throughout this function.
+    unsafe {
+        let module = GetModuleHandleW(dll.as_ptr());
+        let handle = GetProcessHeap();
+        if module.is_null() || handle.is_null() {
+            return None;
+        }
+        let address = GetProcAddress(module, c"HeapSummary".as_ptr());
+        if address.is_null() {
+            return None;
+        }
+        let summary: HeapSummary = std::mem::transmute(address);
+        if summary(handle, 0, &mut heap) == 0 {
+            return None;
+        }
+    }
+    Some(json!({
+        "allocated": heap.allocated, "committed": heap.committed, "reserved": heap.reserved,
+    }))
 }
 
 #[derive(Default)]

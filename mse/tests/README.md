@@ -23,3 +23,20 @@ The runner generates temporary test patterns and tones, starts a loopback HTTP s
 The JSON report records event checks, buffered intervals, dimensions and media clock progress. `--require-frames` additionally requires changing colored canvas samples or multiple video frame callbacks. A clock-only result cannot establish visible video. These checks do not measure audible audio, identify the GPU backend, or exercise live websites.
 
 Exit codes are 0 for successful requested checks, 1 for a failed or incomplete host run and 2 for setup errors. Use `--json PATH` to save the report. `--host-log PATH` preserves stdout and stderr in a new file. Keep logs local.
+
+## GPU presentation and timing
+
+These short Windows checks run on a private desktop. Point `$exe` to the installed or staged MSE executable. FFmpeg needs libx264 and libaom-av1. The presentation tests read a small set of backbuffer pixels from a synthetic loopback document, check their layout and motion and require increasing decoder and interop counters. They report a failure or missing evidence if the driver lacks the requested hardware path.
+
+~~~powershell
+python mse/tests/presentation.py --exe $exe
+python mse/tests/presentation.py --exe $exe --cpu
+python mse/tests/adaptation.py --exe $exe
+python mse/tests/av1.py --exe $exe
+python mse/tests/av1.py --exe $exe --ten-bit
+python mse/tests/av1.py --exe $exe --webm
+python mse/tests/av1.py --exe $exe --webm --ten-bit
+python mse/tests/offset.py --exe $exe
+~~~
+
+The CPU control disables the GPU presentation bridge while keeping hardware decoding eligible. Adaptation checks a resolution change on a single video element. The offset test drops a pre-zero keyframe group, measures the remapped media ranges and verifies playback after the offset changes sign. Live player requirements and driver memory can differ from these local checks.

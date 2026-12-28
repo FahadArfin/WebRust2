@@ -1162,7 +1162,7 @@ index 3047c2d46966e511b36d86e43661f498c6df4d40..e88e8da00a4f60e20733a8e30b3a3620
  
  guint
 diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrack.c b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrack.c
-index e0dcfe44fdabbbacd4aab5d51ecbb5c8a149851f..c849b63f6ad1b69bf951a3c0bc06915a9b1e3fad 100644
+index e0dcfe44fdabbbacd4aab5d51ecbb5c8a149851f..f6e53c5a7dfd6313778eaf5c9acc052834b6955e 100644
 --- a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrack.c
 +++ b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrack.c
 @@ -27,6 +27,7 @@
@@ -1198,8 +1198,17 @@ index e0dcfe44fdabbbacd4aab5d51ecbb5c8a149851f..c849b63f6ad1b69bf951a3c0bc06915a
  }
  
  static inline gsize
+@@ -364,7 +370,7 @@ gst_media_source_track_push (GstMediaSourceTrack * self, GstSample * sample)
+ static inline GstDataQueueItem *
+ wrap_eos (void)
+ {
+-  GstEvent *event = gst_event_ref (gst_event_new_eos ());
++  GstEvent *event = gst_event_new_eos ();
+ 
+   GstDataQueueItem item = {
+     .object = GST_MINI_OBJECT (event),
 diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrackbuffer-private.h b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrackbuffer-private.h
-index a6beb1a0e43bda90ef5d4e8e4b33bbe59237c19b..5e22bc53829ff30cdda5a41349761acd2691902b 100644
+index a6beb1a0e43bda90ef5d4e8e4b33bbe59237c19b..9fb3159ef3d44010a06de796b286e394ee7f6594 100644
 --- a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrackbuffer-private.h
 +++ b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrackbuffer-private.h
 @@ -62,14 +62,23 @@ void gst_media_source_track_buffer_process_init_segment (
@@ -1209,8 +1218,8 @@ index a6beb1a0e43bda90ef5d4e8e4b33bbe59237c19b..5e22bc53829ff30cdda5a41349761acd
 -void gst_media_source_track_buffer_add (GstMediaSourceTrackBuffer * self,
 -    GstSample * sample);
 +gboolean gst_media_source_track_buffer_add (GstMediaSourceTrackBuffer * self,
-+    GstSample * sample, GstClockTime offset, GstClockTime window_start,
-+    GstClockTime window_end);
++    GstSample * sample, GstClockTime offset, gboolean offset_negative,
++    GstClockTime window_start, GstClockTime window_end);
 +
 +GST_MSE_PRIVATE
 +void gst_media_source_track_buffer_reset_parser_state (
@@ -1229,7 +1238,7 @@ index a6beb1a0e43bda90ef5d4e8e4b33bbe59237c19b..5e22bc53829ff30cdda5a41349761acd
  void gst_media_source_track_buffer_eos (GstMediaSourceTrackBuffer * self);
  
 diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrackbuffer.c b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrackbuffer.c
-index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b646213e862 100644
+index f121e64a619c5ab5037107ef1e4f685841cabd90..91201540999453a848a14e61a9cec927f38082e2 100644
 --- a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrackbuffer.c
 +++ b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmediasourcetrackbuffer.c
 @@ -34,10 +34,11 @@ typedef struct
@@ -1245,17 +1254,18 @@ index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b64
  } Timestamps;
  
  struct _GstMediaSourceTrackBuffer
-@@ -65,7 +66,8 @@ struct _GstMediaSourceTrackBuffer
+@@ -65,7 +66,9 @@ struct _GstMediaSourceTrackBuffer
      (g_cond_wait_until (&a->new_data_cond, &a->new_data_mutex, d))
  
  static void timestamps_init (Timestamps * self, gboolean enabled);
 -static void timestamps_process (Timestamps * self, GstSample * sample);
 +static GstSample * prepare_sample (Timestamps * self, GstSample * sample,
-+    GstClockTime offset, GstClockTime window_start, GstClockTime window_end);
++    GstClockTime offset, gboolean offset_negative, GstClockTime window_start,
++    GstClockTime window_end);
  
  G_DEFINE_TYPE (GstMediaSourceTrackBuffer, gst_media_source_track_buffer,
      GST_TYPE_OBJECT);
-@@ -130,39 +132,81 @@ gst_media_source_track_buffer_set_group_start (GstMediaSourceTrackBuffer
+@@ -130,39 +133,81 @@ gst_media_source_track_buffer_set_group_start (GstMediaSourceTrackBuffer
      * self, GstClockTime group_start)
  {
    g_return_if_fail (GST_IS_MEDIA_SOURCE_TRACK_BUFFER (self));
@@ -1270,8 +1280,8 @@ index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b64
 +gboolean
  gst_media_source_track_buffer_add (GstMediaSourceTrackBuffer * self,
 -    GstSample * sample)
-+    GstSample * sample, GstClockTime offset, GstClockTime window_start,
-+    GstClockTime window_end)
++    GstSample * sample, GstClockTime offset, gboolean offset_negative,
++    GstClockTime window_start, GstClockTime window_end)
  {
 -  g_return_if_fail (GST_IS_MEDIA_SOURCE_TRACK_BUFFER (self));
 -  g_return_if_fail (GST_IS_SAMPLE (sample));
@@ -1280,7 +1290,7 @@ index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b64
  
    NEW_DATA_LOCK (self);
 +  GstSample *prepared = prepare_sample (&self->timestamps, sample, offset,
-+      window_start, window_end);
++      offset_negative, window_start, window_end);
 +  gboolean added = prepared != NULL;
 +  if (added) {
 +    gst_media_source_sample_map_add (self->samples, prepared);
@@ -1352,7 +1362,7 @@ index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b64
  }
  
  static gboolean
-@@ -201,7 +245,10 @@ gint
+@@ -201,7 +246,10 @@ gint
  gst_media_source_track_buffer_get_size (GstMediaSourceTrackBuffer * self)
  {
    g_return_val_if_fail (GST_IS_MEDIA_SOURCE_TRACK_BUFFER (self), 0);
@@ -1364,7 +1374,7 @@ index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b64
  }
  
  GstClockTime
-@@ -210,14 +257,17 @@ gst_media_source_track_buffer_get_highest_end_time (GstMediaSourceTrackBuffer
+@@ -210,14 +258,17 @@ gst_media_source_track_buffer_get_highest_end_time (GstMediaSourceTrackBuffer
  {
    g_return_val_if_fail (GST_IS_MEDIA_SOURCE_TRACK_BUFFER (self),
        GST_CLOCK_TIME_NONE);
@@ -1384,7 +1394,7 @@ index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b64
  } GetRangesAccumulator;
  
  static gboolean
-@@ -229,28 +279,20 @@ get_ranges_fold (const GValue * item, GetRangesAccumulator * acc,
+@@ -229,28 +280,20 @@ get_ranges_fold (const GValue * item, GetRangesAccumulator * acc,
    GstClockTime start = GST_BUFFER_PTS (buffer);
    GstClockTime end = start + GST_BUFFER_DURATION (buffer);
  
@@ -1422,7 +1432,7 @@ index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b64
    range->start = start;
    range->end = end;
  
-@@ -262,35 +304,24 @@ gst_media_source_track_buffer_get_ranges (GstMediaSourceTrackBuffer * self)
+@@ -262,35 +305,24 @@ gst_media_source_track_buffer_get_ranges (GstMediaSourceTrackBuffer * self)
  {
    GetRangesAccumulator acc = {
      .ranges = g_array_new_ranges (),
@@ -1462,7 +1472,7 @@ index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b64
      g_array_append_val (acc.ranges, acc.current_range);
    }
  
-@@ -306,44 +337,70 @@ timestamps_init (Timestamps * self, gboolean enabled)
+@@ -306,44 +338,79 @@ timestamps_init (Timestamps * self, gboolean enabled)
    self->offset = 0;
    self->last_dts = 0;
    self->last_duration = 0;
@@ -1473,7 +1483,7 @@ index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b64
 -timestamps_process (Timestamps * self, GstSample * sample)
 +static GstSample *
 +prepare_sample (Timestamps * self, GstSample * sample, GstClockTime offset,
-+    GstClockTime window_start, GstClockTime window_end)
++    gboolean offset_negative, GstClockTime window_start, GstClockTime window_end)
  {
 -  if (!self->enabled) {
 -    return;
@@ -1502,21 +1512,26 @@ index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b64
 +  if (self->enabled) {
 +    pts = dts = GST_CLOCK_TIME_IS_VALID (self->group_start) ?
 +        self->group_start : self->offset;
++  } else if (offset_negative) {
++    if (offset > MIN (pts, dts)) {
++      goto discard;
++    }
++    pts -= offset;
++    dts -= offset;
 +  } else {
 +    if (offset >= GST_CLOCK_TIME_NONE - MAX (pts, dts)) {
-+      return NULL;
++      goto discard;
 +    }
 +    pts += offset;
 +    dts += offset;
    }
  
 +  if (duration >= GST_CLOCK_TIME_NONE - MAX (pts, dts)) {
-+    return NULL;
++    goto discard;
 +  }
    GstClockTime end_pts = pts + duration;
 +  if (pts < window_start || end_pts > window_end) {
-+    self->need_keyframe = TRUE;
-+    return NULL;
++    goto discard;
 +  }
 +  if (self->need_keyframe &&
 +      GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_DELTA_UNIT)) {
@@ -1549,14 +1564,17 @@ index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b64
 +    self->offset = end_pts;
    }
 -  self->offset = end_pts;
--
++  return prepared;
+ 
 -  GST_BUFFER_PTS (buffer) = pts;
 -  GST_BUFFER_DTS (buffer) = dts;
-+  return prepared;
++discard:
++  self->need_keyframe = TRUE;
++  return NULL;
  }
  
  gsize
-@@ -351,12 +408,18 @@ gst_media_source_track_buffer_get_storage_size (GstMediaSourceTrackBuffer *
+@@ -351,12 +418,18 @@ gst_media_source_track_buffer_get_storage_size (GstMediaSourceTrackBuffer *
      self)
  {
    g_return_val_if_fail (GST_IS_MEDIA_SOURCE_TRACK_BUFFER (self), 0);
@@ -1577,11 +1595,91 @@ index f121e64a619c5ab5037107ef1e4f685841cabd90..8904159a342c6f614ef55aa3ac930b64
 +  NEW_DATA_UNLOCK (self);
 +  return iter;
  }
+diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmsesrc-private.h b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmsesrc-private.h
+index b0d5099fbd7ab7ba8267711d114ed9ecfa8d1fec..bfbc3161caf60f477adae88e84ea6d92b9f39c63 100644
+--- a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmsesrc-private.h
++++ b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmsesrc-private.h
+@@ -30,6 +30,14 @@
+ 
+ G_BEGIN_DECLS
+ 
++GST_MSE_PRIVATE
++GstClockTime gst_mse_src_get_playback_position (GstMseSrc * self,
++    gint * seek_generation);
++
++GST_MSE_PRIVATE
++gboolean gst_mse_src_seek_generation_is_current (GstMseSrc * self,
++    gint seek_generation);
++
+ GST_MSE_PRIVATE
+ void gst_mse_src_set_duration (GstMseSrc * self, GstClockTime duration);
+ 
 diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmsesrc.c b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmsesrc.c
-index 6939514a252f27d00cd7bcf7e9218909ec8a96ee..56c494adaaafba94b951d7fc9eec242c7cd37558 100644
+index 6939514a252f27d00cd7bcf7e9218909ec8a96ee..6601f1799f58455a5e3c048a98268833afb43184 100644
 --- a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmsesrc.c
 +++ b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstmsesrc.c
-@@ -899,17 +899,18 @@ gst_mse_src_seek (GstMseSrc * self, GstClockTime start_time, gdouble rate)
+@@ -251,6 +251,8 @@ struct _GstMseSrc
+   GstClockTime duration;
+   GstClockTime start_time;
+   gdouble rate;
++  gint seeks_in_progress;
++  gint seek_generation;
+   GstMseSrcReadyState ready_state;
+ 
+   ReadyStateUpdateTask *ready_state_update_task;
+@@ -589,6 +591,44 @@ gst_mse_src_get_position (GstMseSrc * self)
+     return DEFAULT_POSITION;
+ }
+ 
++GstClockTime
++gst_mse_src_get_playback_position (GstMseSrc * self, gint * seek_generation)
++{
++  *seek_generation = g_atomic_int_get (&self->seek_generation);
++  if (g_atomic_int_get (&self->seeks_in_progress) != 0)
++    return GST_CLOCK_TIME_NONE;
++
++  /* The source pad's position advances as it feeds downstream. Query the
++   * playback pipeline to use the rendered position for early eviction. */
++  GstObject *pipeline = gst_object_get_parent (GST_OBJECT (self));
++  while (pipeline != NULL && !GST_IS_PIPELINE (pipeline)) {
++    GstObject *parent = gst_object_get_parent (pipeline);
++    gst_object_unref (pipeline);
++    pipeline = parent;
++  }
++  if (pipeline == NULL)
++    return GST_CLOCK_TIME_NONE;
++
++  GstElement *element = GST_ELEMENT (pipeline);
++  GstState state, pending;
++  gint64 position;
++  gboolean valid =
++      gst_element_get_state (element, &state, &pending, 0) ==
++      GST_STATE_CHANGE_SUCCESS && state == GST_STATE_PLAYING &&
++      pending == GST_STATE_VOID_PENDING &&
++      gst_element_query_position (element, GST_FORMAT_TIME, &position) &&
++      position >= 0;
++  gst_object_unref (pipeline);
++  return valid ? (GstClockTime) position : GST_CLOCK_TIME_NONE;
++}
++
++gboolean
++gst_mse_src_seek_generation_is_current (GstMseSrc * self, gint seek_generation)
++{
++  return g_atomic_int_get (&self->seeks_in_progress) == 0 &&
++      g_atomic_int_get (&self->seek_generation) == seek_generation;
++}
++
+ static void
+ update_pad_duration (GstMseSrc * self, GstMseSrcPad * pad)
+ {
+@@ -894,22 +934,26 @@ gst_mse_src_change_state (GstElement * element, GstStateChange transition)
+ static void
+ gst_mse_src_seek (GstMseSrc * self, GstClockTime start_time, gdouble rate)
+ {
++  g_atomic_int_inc (&self->seeks_in_progress);
++  g_atomic_int_inc (&self->seek_generation);
+   GST_OBJECT_LOCK (self);
+   self->start_time = start_time;
    self->rate = rate;
    GST_OBJECT_UNLOCK (self);
  
@@ -1606,10 +1704,11 @@ index 6939514a252f27d00cd7bcf7e9218909ec8a96ee..56c494adaaafba94b951d7fc9eec242c
 +    resume_all_streams (self);
 +    gst_object_unref (source);
 +  }
++  g_atomic_int_add (&self->seeks_in_progress, -1);
  }
  
  static gboolean
-@@ -1359,8 +1360,9 @@ update_ready_state_for_init_segment (GstMseSrc * self)
+@@ -1359,8 +1403,9 @@ update_ready_state_for_init_segment (GstMseSrc * self)
      all_received_init_segment &= gst_source_buffer_has_init_segment (buf);
      gst_object_unref (buf);
    }
@@ -1635,7 +1734,7 @@ index 17ae1af5c31bb1808c58ca0c8944e45083ef9111..fc7f7c857586496eeeb62f448ca48e38
  {
    void (*duration_changed) (GstSourceBuffer * self, gpointer user_data);
 diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstsourcebuffer.c b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstsourcebuffer.c
-index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3cf9bedda3 100644
+index ad34cd059146fa8aa932ddb817ffac4700956ca9..fd5f899284f81110c679c651a74d70002f4b2eda 100644
 --- a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstsourcebuffer.c
 +++ b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstsourcebuffer.c
 @@ -110,6 +110,9 @@ typedef struct
@@ -1657,8 +1756,11 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
    gboolean push_failed;
  } TrackFeedAccumulator;
  
-@@ -151,9 +154,14 @@ struct _GstSourceBuffer
+@@ -149,11 +152,19 @@ struct _GstSourceBuffer
+   gchar *content_type;
+   gboolean generate_timestamps;
    GstClockTime timestamp_offset;
++  gboolean timestamp_offset_negative;
    gboolean updating;
    gboolean errored;
 +  gboolean removed;
@@ -1666,13 +1768,23 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
 +  gboolean resetting;
    gsize size_limit;
    gsize size;
++  GstClockTime back_buffer_window;
++  GstClockTime last_back_buffer_cutoff;
    GstBuffer *pending_data;
 +  gboolean remove_pending;
 +  GstSourceBufferInterval removal;
    GCond pending_data_cond;
    AppendToBufferTask *append_to_buffer_task;
    GstAppendPipeline *append_pipeline;
-@@ -214,8 +222,12 @@ static void call_active_state_changed (GstSourceBuffer * self);
+@@ -204,6 +215,7 @@ typedef struct
+ 
+ #define DEFAULT_BUFFER_SIZE 1 << 24
+ #define DEFAULT_APPEND_MODE GST_SOURCE_BUFFER_APPEND_MODE_SEGMENTS
++#define BACK_BUFFER_TRIM_STEP (2 * GST_SECOND)
+ 
+ static GParamSpec *properties[N_PROPS];
+ static guint signals[N_SIGNALS];
+@@ -214,8 +226,12 @@ static void call_active_state_changed (GstSourceBuffer * self);
  
  static GArray *get_buffered_unlocked (GstSourceBuffer * self);
  static inline gboolean is_removed_unlocked (GstSourceBuffer * self);
@@ -1686,7 +1798,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  
  static void seek_track_buffer_unlocked (GstMediaSourceTrack * track,
      GstMediaSourceTrackBuffer * buffer, GstSourceBuffer * self);
-@@ -230,9 +242,10 @@ static AppendToBufferTask *append_to_buffer_task_new (GstSourceBuffer * parent);
+@@ -230,9 +246,10 @@ static AppendToBufferTask *append_to_buffer_task_new (GstSourceBuffer * parent);
  static void append_to_buffer_task_free (AppendToBufferTask * task);
  static void track_feed_task (TrackFeedTask * feed);
  static void clear_track_feed (TrackFeedTask * feed);
@@ -1698,7 +1810,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  static TrackFeedTask *get_track_feed_unlocked (GstSourceBuffer * self,
      GstMediaSourceTrack * track);
  static GstMediaSourceTrackBuffer *get_track_buffer_unlocked (GstSourceBuffer *
-@@ -244,6 +257,8 @@ static void add_track_buffer_unlocked (GstMediaSourceTrack * track,
+@@ -244,6 +261,8 @@ static void add_track_buffer_unlocked (GstMediaSourceTrack * track,
  
  static void on_duration_changed (GstAppendPipeline * pipeline,
      gpointer user_data);
@@ -1707,7 +1819,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  static void on_eos (GstAppendPipeline * pipeline, GstMediaSourceTrack * track,
      gpointer user_data);
  static void on_error (GstAppendPipeline * pipeline, gpointer user_data);
-@@ -251,20 +266,11 @@ static void on_new_sample (GstAppendPipeline * pipeline,
+@@ -251,20 +270,11 @@ static void on_new_sample (GstAppendPipeline * pipeline,
      GstMediaSourceTrack * track, GstSample * sample, gpointer user_data);
  static void on_received_init_segment (GstAppendPipeline * pipeline,
      gpointer user_data);
@@ -1729,7 +1841,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  static inline GstMediaSource *
  get_media_source (GstSourceBuffer * self)
  {
-@@ -319,6 +325,7 @@ gst_source_buffer_new (const gchar * content_type, GstObject * parent,
+@@ -319,6 +329,7 @@ gst_source_buffer_new (const gchar * content_type, GstObject * parent,
  
    GstAppendPipelineCallbacks callbacks = {
      .duration_changed = on_duration_changed,
@@ -1737,7 +1849,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
      .eos = on_eos,
      .error = on_error,
      .new_sample = on_new_sample,
-@@ -332,6 +339,7 @@ gst_source_buffer_new (const gchar * content_type, GstObject * parent,
+@@ -332,6 +343,7 @@ gst_source_buffer_new (const gchar * content_type, GstObject * parent,
          "failed to create source buffer");
      goto error;
    }
@@ -1745,7 +1857,34 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  
    return gst_object_ref_sink (self);
  error:
-@@ -671,23 +679,39 @@ on_duration_changed (GstAppendPipeline * pipeline, gpointer user_data)
+@@ -431,7 +443,7 @@ gst_source_buffer_get_property (GObject * object, guint prop_id, GValue * value,
+       g_value_take_string (value, gst_source_buffer_get_content_type (self));
+       break;
+     case PROP_TIMESTAMP_OFFSET:
+-      g_value_set_int64 (value, gst_source_buffer_get_timestamp_offset (self));
++      g_value_set_int64 (value, gst_webrust2_source_buffer_get_offset (self));
+       break;
+     case PROP_UDPATING:
+       g_value_set_boolean (value, gst_source_buffer_get_updating (self));
+@@ -456,7 +468,7 @@ gst_source_buffer_set_property (GObject * object, guint prop_id,
+           g_value_get_string (value), NULL);
+       break;
+     case PROP_TIMESTAMP_OFFSET:
+-      gst_source_buffer_set_timestamp_offset (self,
++      gst_webrust2_source_buffer_set_offset (self,
+           g_value_get_int64 (value), NULL);
+       break;
+     default:
+@@ -569,7 +581,7 @@ gst_source_buffer_class_init (GstSourceBufferClass * klass)
+       "Timestamp Offset",
+       "The next media segment appended to the current Source Buffer"
+       " will have its start timestamp increased by this amount",
+-      0, G_MAXINT64, 0, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
++      G_MININT64, G_MAXINT64, 0, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+ 
+   /**
+    * GstSourceBuffer:updating:
+@@ -671,23 +683,39 @@ on_duration_changed (GstAppendPipeline * pipeline, gpointer user_data)
    GstSourceBuffer *self = GST_SOURCE_BUFFER (user_data);
  
    GST_OBJECT_LOCK (self);
@@ -1788,7 +1927,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
      TRACKS_LOCK (self);
      GST_DEBUG_OBJECT (self, "got EOS event on %" GST_PTR_FORMAT, track);
      GstMediaSourceTrackBuffer *buffer = get_track_buffer_unlocked (self, track);
-@@ -702,7 +726,12 @@ on_error (GstAppendPipeline * pipeline, gpointer user_data)
+@@ -702,7 +730,12 @@ on_error (GstAppendPipeline * pipeline, gpointer user_data)
    GstSourceBuffer *self = GST_SOURCE_BUFFER (user_data);
  
    GST_OBJECT_LOCK (self);
@@ -1802,7 +1941,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
    GST_OBJECT_UNLOCK (self);
  }
  
-@@ -741,7 +770,8 @@ add_track_feed_unlocked (GstMediaSourceTrack * track,
+@@ -741,7 +774,8 @@ add_track_feed_unlocked (GstMediaSourceTrack * track,
      GstMediaSourceTrackBuffer * track_buffer, GstSourceBuffer * self)
  {
    TrackFeedTask *feed = g_new0 (TrackFeedTask, 1);
@@ -1812,7 +1951,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
    g_rec_mutex_init (&feed->lock);
    gst_task_set_lock (task, &feed->lock);
    const gchar *track_id = gst_media_source_track_get_id (track);
-@@ -749,8 +779,12 @@ add_track_feed_unlocked (GstMediaSourceTrack * track,
+@@ -749,8 +783,12 @@ add_track_feed_unlocked (GstMediaSourceTrack * track,
    g_object_set (task, "name", name, NULL);
    g_clear_pointer (&name, g_free);
    feed->task = task;
@@ -1826,7 +1965,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
    g_weak_ref_init (&feed->parent, self);
    feed->cancelled = FALSE;
    g_hash_table_insert (self->track_feeds, track, feed);
-@@ -759,19 +793,35 @@ add_track_feed_unlocked (GstMediaSourceTrack * track,
+@@ -759,19 +797,35 @@ add_track_feed_unlocked (GstMediaSourceTrack * track,
  static void
  clear_track_feed (TrackFeedTask * feed)
  {
@@ -1864,7 +2003,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
    gst_task_join (feed->task);
  }
  
-@@ -784,54 +834,38 @@ start_track_feed (TrackFeedTask * feed)
+@@ -784,54 +838,39 @@ start_track_feed (TrackFeedTask * feed)
    gst_task_start (feed->task);
  }
  
@@ -1906,6 +2045,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
    GST_OBJECT_LOCK (self);
 -  gboolean is_within_window = is_within_append_window_unlocked (self, sample);
 +  GstClockTime offset = self->timestamp_offset;
++  gboolean offset_negative = self->timestamp_offset_negative;
 +  GstClockTime window_start = self->append_window_start;
 +  GstClockTime window_end = self->append_window_end;
 +  gboolean ignore = g_atomic_int_get (&self->resetting) || is_errored (self) ||
@@ -1930,14 +2070,14 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
 -    TrackFeedTask *feed = get_track_feed_unlocked (self, track);
 -    start_track_feed (feed);
 +    if (track_buffer != NULL && gst_media_source_track_buffer_add (track_buffer,
-+            sample, offset, window_start, window_end)) {
++            sample, offset, offset_negative, window_start, window_end)) {
 +      TrackFeedTask *feed = get_track_feed_unlocked (self, track);
 +      start_track_feed (feed);
 +    }
    }
    TRACKS_UNLOCK (self);
  }
-@@ -885,27 +919,31 @@ on_received_init_segment (GstAppendPipeline * pipeline, gpointer user_data)
+@@ -885,27 +924,31 @@ on_received_init_segment (GstAppendPipeline * pipeline, gpointer user_data)
    GST_DEBUG_OBJECT (self, "got init segment, have duration %" GST_TIME_FORMAT,
        GST_TIME_ARGS (gst_append_pipeline_get_duration (pipeline)));
  
@@ -1982,7 +2122,19 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  }
  
  static guint
-@@ -955,6 +993,9 @@ gst_source_buffer_init (GstSourceBuffer * self)
+@@ -934,6 +977,11 @@ gst_source_buffer_init (GstSourceBuffer * self)
+   self->errored = FALSE;
+   self->size_limit = DEFAULT_BUFFER_SIZE;
+   self->size = 0;
++  const gchar *back_seconds = g_getenv ("WEBRUST2_MSE_BACK_SECONDS");
++  guint64 seconds;
++  if (back_seconds != NULL &&
++      g_ascii_string_to_unsigned (back_seconds, 10, 5, 120, &seconds, NULL))
++    self->back_buffer_window = seconds * GST_SECOND;
+   self->pending_data = NULL;
+   g_cond_init (&self->pending_data_cond);
+   self->processed_init_segment = FALSE;
+@@ -955,6 +1003,9 @@ gst_source_buffer_init (GstSourceBuffer * self)
  static inline gboolean
  is_removed_unlocked (GstSourceBuffer * self)
  {
@@ -1992,7 +2144,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
    GstObject *parent = GST_OBJECT_PARENT (self);
    if (parent == NULL) {
      return TRUE;
-@@ -972,7 +1013,8 @@ is_removed_unlocked (GstSourceBuffer * self)
+@@ -972,7 +1023,8 @@ is_removed_unlocked (GstSourceBuffer * self)
  static inline gboolean
  is_updating (GstSourceBuffer * self)
  {
@@ -2002,7 +2154,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  }
  
  static inline void
-@@ -999,35 +1041,17 @@ set_errored (GstSourceBuffer * self)
+@@ -999,35 +1051,17 @@ set_errored (GstSourceBuffer * self)
    g_atomic_int_set (&self->errored, TRUE);
  }
  
@@ -2047,7 +2199,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  }
  
  /**
-@@ -1072,6 +1096,7 @@ gst_source_buffer_set_append_mode (GstSourceBuffer * self,
+@@ -1072,6 +1106,7 @@ gst_source_buffer_set_append_mode (GstSourceBuffer * self,
      GstSourceBufferAppendMode mode, GError ** error)
  {
    g_return_val_if_fail (GST_IS_SOURCE_BUFFER (self), FALSE);
@@ -2055,25 +2207,31 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  
    GST_OBJECT_LOCK (self);
  
-@@ -1097,12 +1122,13 @@ gst_source_buffer_set_append_mode (GstSourceBuffer * self,
+@@ -1097,11 +1132,20 @@ gst_source_buffer_set_append_mode (GstSourceBuffer * self,
      goto error;
    }
  
 -  if (is_ended_unlocked (self)) {
 -    open_parent_unlocked (self);
++  if (mode == GST_SOURCE_BUFFER_APPEND_MODE_SEQUENCE &&
++      self->timestamp_offset_negative) {
++    g_set_error (error,
++        GST_MEDIA_SOURCE_ERROR, GST_MEDIA_SOURCE_ERROR_NOT_SUPPORTED,
++        "negative timestamp offset is unsupported in sequence mode");
++    goto error;
+   }
+ 
+-  self->append_mode = mode;
 +  if (self->append_mode != mode) {
 +    TRACKS_LOCK (self);
 +    self->append_mode = mode;
 +    update_track_buffer_modes (self);
 +    TRACKS_UNLOCK (self);
-   }
++  }
  
--  self->append_mode = mode;
--
    GST_OBJECT_UNLOCK (self);
  
-   g_object_notify_by_pspec (G_OBJECT (self), properties[PROP_APPEND_MODE]);
-@@ -1176,7 +1202,7 @@ gst_source_buffer_set_append_window_start (GstSourceBuffer * self,
+@@ -1176,7 +1220,7 @@ gst_source_buffer_set_append_window_start (GstSourceBuffer * self,
      goto error;
    }
  
@@ -2082,7 +2240,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
      g_set_error (error,
          GST_MEDIA_SOURCE_ERROR, GST_MEDIA_SOURCE_ERROR_TYPE,
          "append window start must be between zero and append window end");
-@@ -1378,12 +1404,18 @@ get_buffered_unlocked (GstSourceBuffer * self)
+@@ -1378,12 +1422,18 @@ get_buffered_unlocked (GstSourceBuffer * self)
        buffered = current_ranges;
        continue;
      }
@@ -2101,7 +2259,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
      buffered = intersection;
    }
  
-@@ -1472,7 +1504,11 @@ error:
+@@ -1472,7 +1522,11 @@ error:
   * @end: The end timestamp of data to remove
   * @error: (out) (optional) (nullable) (transfer full): the resulting error or `NULL`
   *
@@ -2114,7 +2272,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
   *
   * [Specification](https://www.w3.org/TR/media-source-2/#dom-sourcebuffer-remove)
   *
-@@ -1484,7 +1520,50 @@ gst_source_buffer_remove (GstSourceBuffer * self, GstClockTime start,
+@@ -1484,7 +1538,50 @@ gst_source_buffer_remove (GstSourceBuffer * self, GstClockTime start,
      GstClockTime end, GError ** error)
  {
    g_return_val_if_fail (GST_IS_SOURCE_BUFFER (self), FALSE);
@@ -2162,19 +2320,75 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
 +guint
 +gst_webrust2_mse_revision (void)
 +{
-+  return 1;
++  return 2;
  }
  
  /**
-@@ -1527,6 +1606,7 @@ gst_source_buffer_set_timestamp_offset (GstSourceBuffer * self, GstClockTime
-     offset, GError ** error)
+@@ -1493,7 +1590,8 @@ gst_source_buffer_remove (GstSourceBuffer * self, GstClockTime start,
+  *
+  * [Specification](https://www.w3.org/TR/media-source-2/#dom-sourcebuffer-timestampoffset)
+  *
+- * Returns: The current timestamp offset as a #GstClockTime
++ * Returns: The current timestamp offset as a #GstClockTime, or
++ * %GST_CLOCK_TIME_NONE for a negative offset
+  * Since: 1.24
+  */
+ GstClockTime
+@@ -1502,31 +1600,39 @@ gst_source_buffer_get_timestamp_offset (GstSourceBuffer * self)
+   g_return_val_if_fail (GST_IS_SOURCE_BUFFER (self), FALSE);
+ 
+   GST_OBJECT_LOCK (self);
+-  GstClockTime timestamp_offset = self->timestamp_offset;
++  GstClockTime timestamp_offset = self->timestamp_offset_negative ?
++      GST_CLOCK_TIME_NONE : self->timestamp_offset;
+   GST_OBJECT_UNLOCK (self);
+ 
+   return timestamp_offset;
+ }
+ 
+ /**
+- * gst_source_buffer_set_timestamp_offset:
++ * gst_webrust2_source_buffer_get_offset:
+  * @self: #GstSourceBuffer instance
+- * @offset: The new timestamp offset
+- * @error: (out) (optional) (nullable) (transfer full): the resulting error or `NULL`
+  *
+- * Attempt to set the timestamp offset of @self. Any media processed after this
+- * value is set will have this value added to its start time.
+- *
+- * [Specification](https://www.w3.org/TR/media-source-2/#dom-sourcebuffer-timestampoffset)
+- *
+- * Returns: `TRUE` on success, `FALSE` otherwise
+- * Since: 1.24
++ * Returns: The current signed timestamp offset in nanoseconds. Values above
++ * %G_MAXINT64 set through the unsigned API are reported as %G_MAXINT64.
+  */
+-gboolean
+-gst_source_buffer_set_timestamp_offset (GstSourceBuffer * self, GstClockTime
+-    offset, GError ** error)
++gint64
++gst_webrust2_source_buffer_get_offset (GstSourceBuffer * self)
++{
++  g_return_val_if_fail (GST_IS_SOURCE_BUFFER (self), 0);
++  GST_OBJECT_LOCK (self);
++  gint64 offset = self->timestamp_offset_negative ?
++      -1 - (gint64) (self->timestamp_offset - 1) :
++      (gint64) MIN (self->timestamp_offset, (GstClockTime) G_MAXINT64);
++  GST_OBJECT_UNLOCK (self);
++
++  return offset;
++}
++
++static gboolean
++set_timestamp_offset (GstSourceBuffer * self, GstClockTime offset,
++    gboolean offset_negative, GError ** error)
  {
    g_return_val_if_fail (GST_IS_SOURCE_BUFFER (self), FALSE);
 +  reopen_parent (self);
  
    GST_OBJECT_LOCK (self);
  
-@@ -1542,11 +1622,6 @@ gst_source_buffer_set_timestamp_offset (GstSourceBuffer * self, GstClockTime
+@@ -1542,10 +1648,12 @@ gst_source_buffer_set_timestamp_offset (GstSourceBuffer * self, GstClockTime
          "source buffer is still updating");
      goto error;
    }
@@ -2182,22 +2396,76 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
 -    GstMediaSource *parent = get_media_source_unlocked (self);
 -    gst_media_source_open (parent);
 -    gst_clear_object (&parent);
--  }
++  if (offset_negative &&
++      self->append_mode == GST_SOURCE_BUFFER_APPEND_MODE_SEQUENCE) {
++    g_set_error (error,
++        GST_MEDIA_SOURCE_ERROR, GST_MEDIA_SOURCE_ERROR_NOT_SUPPORTED,
++        "negative timestamp offset is unsupported in sequence mode");
++    goto error;
+   }
    TRACKS_LOCK (self);
    GHashTableIter iter;
-   g_hash_table_iter_init (&iter, self->track_buffers);
-@@ -1554,9 +1629,8 @@ gst_source_buffer_set_timestamp_offset (GstSourceBuffer * self, GstClockTime
+@@ -1554,9 +1662,9 @@ gst_source_buffer_set_timestamp_offset (GstSourceBuffer * self, GstClockTime
      GstMediaSourceTrackBuffer *buffer = value;
      gst_media_source_track_buffer_set_group_start (buffer, offset);
    }
 -  TRACKS_UNLOCK (self);
 -
    self->timestamp_offset = offset;
++  self->timestamp_offset_negative = offset_negative;
 +  TRACKS_UNLOCK (self);
  
    GST_OBJECT_UNLOCK (self);
  
-@@ -1602,7 +1676,35 @@ static gboolean
+@@ -1569,6 +1677,47 @@ error:
+   return FALSE;
+ }
+ 
++/**
++ * gst_source_buffer_set_timestamp_offset:
++ * @self: #GstSourceBuffer instance
++ * @offset: The new timestamp offset
++ * @error: (out) (optional) (nullable) (transfer full): the resulting error or `NULL`
++ *
++ * Attempt to set the timestamp offset of @self. Any media processed after this
++ * value is set will have this value added to its start time.
++ *
++ * [Specification](https://www.w3.org/TR/media-source-2/#dom-sourcebuffer-timestampoffset)
++ *
++ * Returns: `TRUE` on success, `FALSE` otherwise
++ * Since: 1.24
++ */
++gboolean
++gst_source_buffer_set_timestamp_offset (GstSourceBuffer * self, GstClockTime
++    offset, GError ** error)
++{
++  return set_timestamp_offset (self, offset, FALSE, error);
++}
++
++/**
++ * gst_webrust2_source_buffer_set_offset:
++ * @self: #GstSourceBuffer instance
++ * @offset: The new signed timestamp offset in nanoseconds
++ * @error: (out) (optional) (nullable) (transfer full): the resulting error or `NULL`
++ *
++ * Negative offsets are supported in segments mode.
++ *
++ * Returns: `TRUE` on success, `FALSE` otherwise
++ */
++gboolean
++gst_webrust2_source_buffer_set_offset (GstSourceBuffer * self, gint64 offset,
++    GError ** error)
++{
++  /* Add the last nanosecond after converting to avoid negating G_MININT64. */
++  GstClockTime magnitude = offset < 0 ?
++      (GstClockTime) (-(offset + 1)) + 1 : (GstClockTime) offset;
++  return set_timestamp_offset (self, magnitude, offset < 0, error);
++}
++
+ /**
+  * gst_source_buffer_get_updating:
+  * @self: #GstSourceBuffer instance
+@@ -1602,7 +1751,35 @@ static gboolean
  will_overflow_unlocked (GstSourceBuffer * self, gsize bytes)
  {
    gsize total = compute_total_size_unlocked (self);
@@ -2234,7 +2502,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  }
  
  static void
-@@ -1625,34 +1727,21 @@ evict_coded_frames_unlocked (GstSourceBuffer * self, gsize space_required,
+@@ -1625,34 +1802,21 @@ evict_coded_frames_unlocked (GstSourceBuffer * self, gsize space_required,
    GST_DEBUG_OBJECT (self, "position=%" GST_TIMEP_FORMAT
        ", attempting removal from 0 to %" GST_TIMEP_FORMAT, &position, &max_dts);
  
@@ -2274,7 +2542,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
    clear_updating (self);
  
    if (is_removed_unlocked (self)) {
-@@ -1661,15 +1750,10 @@ append_error_unlocked (GstSourceBuffer * self)
+@@ -1661,15 +1825,10 @@ append_error_unlocked (GstSourceBuffer * self)
  
    schedule_event_unlocked (self, ON_ERROR);
    schedule_event_unlocked (self, ON_UPDATE_END);
@@ -2291,7 +2559,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  {
    clear_updating (self);
    schedule_event_unlocked (self, ON_UPDATE);
-@@ -1682,15 +1766,14 @@ encountered_bad_bytes_unlocked (GstSourceBuffer * self)
+@@ -1682,15 +1841,14 @@ encountered_bad_bytes_unlocked (GstSourceBuffer * self)
    return gst_append_pipeline_get_failed (self->append_pipeline);
  }
  
@@ -2313,7 +2581,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  }
  
  static AppendToBufferTask *
-@@ -1730,42 +1813,49 @@ static void
+@@ -1730,42 +1888,49 @@ static void
  append_to_buffer_task_stop (AppendToBufferTask * task)
  {
    gst_task_stop (task->task);
@@ -2377,7 +2645,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  
    if (result != GST_FLOW_OK) {
      GST_ERROR_OBJECT (self, "failed to append: %s", gst_flow_get_name (result));
-@@ -1773,8 +1863,6 @@ append_to_buffer_task_func (AppendToBufferTask * task)
+@@ -1773,8 +1938,6 @@ append_to_buffer_task_func (AppendToBufferTask * task)
      goto done;
    }
  
@@ -2386,7 +2654,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  done:
    GST_OBJECT_UNLOCK (self);
  }
-@@ -1790,17 +1878,23 @@ track_feed_fold (const GValue * item, TrackFeedAccumulator * acc,
+@@ -1790,17 +1953,23 @@ track_feed_fold (const GValue * item, TrackFeedAccumulator * acc,
  
    GstMediaSourceCodedFrameGroup *group =
        gst_value_get_media_source_coded_frame_group (item);
@@ -2414,7 +2682,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
        GST_LOG_OBJECT (self, "%s: failed to push sample to track",
            gst_media_source_track_get_id (feed->track));
        acc->push_failed = TRUE;
-@@ -1811,15 +1905,6 @@ track_feed_fold (const GValue * item, TrackFeedAccumulator * acc,
+@@ -1811,15 +1980,6 @@ track_feed_fold (const GValue * item, TrackFeedAccumulator * acc,
    return TRUE;
  }
  
@@ -2430,7 +2698,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  static void
  track_feed_task (TrackFeedTask * feed)
  {
-@@ -1830,7 +1915,7 @@ track_feed_task (TrackFeedTask * feed)
+@@ -1830,7 +1990,7 @@ track_feed_task (TrackFeedTask * feed)
    }
    GstMediaSourceTrack *track = feed->track;
    GstMediaSourceTrackBuffer *buffer = feed->buffer;
@@ -2439,7 +2707,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
    const gchar *track_id = gst_media_source_track_get_id (track);
  
    GST_DEBUG_OBJECT (self, "%s: feed starting@%" GST_TIMEP_FORMAT, track_id,
-@@ -1838,19 +1923,14 @@ track_feed_task (TrackFeedTask * feed)
+@@ -1838,19 +1998,14 @@ track_feed_task (TrackFeedTask * feed)
  
    TrackFeedAccumulator acc = {
      .parent = self,
@@ -2462,7 +2730,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
          (GValue *) & acc, feed);
      g_clear_pointer (&it, gst_iterator_free);
  
-@@ -1859,28 +1939,28 @@ track_feed_task (TrackFeedTask * feed)
+@@ -1859,28 +2014,28 @@ track_feed_task (TrackFeedTask * feed)
        break;
      }
  
@@ -2502,12 +2770,26 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
    gst_clear_object (&self);
  }
  
-@@ -1932,6 +2012,13 @@ gst_source_buffer_append_buffer (GstSourceBuffer * self, GstBuffer * buf,
+@@ -1932,6 +2087,27 @@ gst_source_buffer_append_buffer (GstSourceBuffer * self, GstBuffer * buf,
  {
    g_return_val_if_fail (GST_IS_SOURCE_BUFFER (self), FALSE);
    g_return_val_if_fail (GST_IS_BUFFER (buf), FALSE);
-+  reopen_parent (self);
 +  GstMediaSource *source = get_media_source (self);
++  GstMseSrc *playback_src = NULL;
++  GstClockTime played_position = GST_CLOCK_TIME_NONE;
++  gint seek_generation = 0;
++  if (source != NULL) {
++    GstMediaSourceReadyState state = gst_media_source_get_ready_state (source);
++    if (state == GST_MEDIA_SOURCE_READY_STATE_ENDED) {
++      gst_media_source_open (source);
++    } else if (state == GST_MEDIA_SOURCE_READY_STATE_OPEN &&
++        self->back_buffer_window != 0) {
++      playback_src = gst_media_source_get_source_element (source);
++      if (playback_src != NULL)
++        played_position =
++            gst_mse_src_get_playback_position (playback_src, &seek_generation);
++    }
++  }
 +  GstClockTime position = source == NULL ? GST_CLOCK_TIME_NONE :
 +      gst_media_source_get_position (source);
 +  GstClockTime duration = source == NULL ? GST_CLOCK_TIME_NONE :
@@ -2516,7 +2798,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  
    GST_OBJECT_LOCK (self);
    TRACKS_LOCK (self);
-@@ -1950,16 +2037,7 @@ gst_source_buffer_append_buffer (GstSourceBuffer * self, GstBuffer * buf,
+@@ -1950,16 +2126,7 @@ gst_source_buffer_append_buffer (GstSourceBuffer * self, GstBuffer * buf,
      goto error;
    }
  
@@ -2533,7 +2815,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  
    evict_coded_frames_unlocked (self, buffer_size, self->size_limit, position,
        duration);
-@@ -1971,7 +2049,11 @@ gst_source_buffer_append_buffer (GstSourceBuffer * self, GstBuffer * buf,
+@@ -1971,7 +2138,22 @@ gst_source_buffer_append_buffer (GstSourceBuffer * self, GstBuffer * buf,
      goto error;
    }
  
@@ -2543,10 +2825,35 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
 +        GST_MEDIA_SOURCE_ERROR_INVALID_STATE, "source buffer has pending data");
 +    goto error;
 +  }
++
++  if (GST_CLOCK_TIME_IS_VALID (played_position) &&
++      played_position > self->back_buffer_window &&
++      gst_mse_src_seek_generation_is_current (playback_src, seek_generation)) {
++    GstClockTime cutoff = played_position - self->back_buffer_window;
++    if (cutoff >= self->last_back_buffer_cutoff &&
++        cutoff - self->last_back_buffer_cutoff >= BACK_BUFFER_TRIM_STEP) {
++      remove_coded_frames_unlocked (self, 0, cutoff, TRUE);
++      self->last_back_buffer_cutoff = cutoff;
++    }
++  }
  
    set_pending_data_unlocked (self, buf);
    set_updating (self);
-@@ -2007,14 +2089,61 @@ gboolean
+@@ -1981,11 +2163,13 @@ gst_source_buffer_append_buffer (GstSourceBuffer * self, GstBuffer * buf,
+ 
+   TRACKS_UNLOCK (self);
+   GST_OBJECT_UNLOCK (self);
++  gst_clear_object (&playback_src);
+   return TRUE;
+ 
+ error:
+   TRACKS_UNLOCK (self);
+   GST_OBJECT_UNLOCK (self);
++  gst_clear_object (&playback_src);
+   gst_clear_buffer (&buf);
+   return FALSE;
+ }
+@@ -2007,14 +2191,61 @@ gboolean
  gst_source_buffer_abort (GstSourceBuffer * self, GError ** error)
  {
    g_return_val_if_fail (GST_IS_SOURCE_BUFFER (self), FALSE);
@@ -2614,7 +2921,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  }
  
  gboolean
-@@ -2166,36 +2295,29 @@ void
+@@ -2166,36 +2397,29 @@ void
  gst_source_buffer_teardown (GstSourceBuffer * self)
  {
    GST_OBJECT_LOCK (self);
@@ -2666,7 +2973,7 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
  }
  
  static void
-@@ -2206,7 +2328,9 @@ seek_track_buffer_unlocked (GstMediaSourceTrack * track,
+@@ -2206,7 +2430,9 @@ seek_track_buffer_unlocked (GstMediaSourceTrack * track,
  
    const gchar *track_id = gst_media_source_track_get_id (track);
    GST_DEBUG_OBJECT (self, "%s: seeking", track_id);
@@ -2677,15 +2984,30 @@ index ad34cd059146fa8aa932ddb817ffac4700956ca9..629627e23a55576586f479e380f7fe3c
    GST_DEBUG_OBJECT (self, "%s: restarted track feed", track_id);
  }
  
+@@ -2218,6 +2444,7 @@ gst_source_buffer_seek (GstSourceBuffer * self, GstClockTime time)
+ 
+   TRACKS_LOCK (self);
+   self->seek_time = time;
++  self->last_back_buffer_cutoff = 0;
+   g_hash_table_foreach (self->track_buffers,
+       (GHFunc) seek_track_buffer_unlocked, self);
+   TRACKS_UNLOCK (self);
 diff --git a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstsourcebuffer.h b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstsourcebuffer.h
-index 965094ae4c6fad98e94d48296af74347c423bb54..88b697af253004bad4b36fd5db37733fd5137c21 100644
+index 965094ae4c6fad98e94d48296af74347c423bb54..ab6b3c505ff07c9db33dae3a0630079dab48855e 100644
 --- a/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstsourcebuffer.h
 +++ b/subprojects/gst-plugins-bad/gst-libs/gst/mse/gstsourcebuffer.h
-@@ -124,4 +124,7 @@ GST_MSE_API
+@@ -124,4 +124,14 @@ GST_MSE_API
  gboolean gst_source_buffer_remove (GstSourceBuffer * self, GstClockTime start,
                                     GstClockTime end, GError ** error);
  
 +GST_MSE_API
 +guint gst_webrust2_mse_revision (void);
++
++GST_MSE_API
++gint64 gst_webrust2_source_buffer_get_offset (GstSourceBuffer * self);
++
++GST_MSE_API
++gboolean gst_webrust2_source_buffer_set_offset (GstSourceBuffer * self,
++                                               gint64 offset, GError ** error);
 +
  G_END_DECLS

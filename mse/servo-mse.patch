@@ -1,3 +1,37 @@
+diff --git a/components/config/prefs.rs b/components/config/prefs.rs
+index 290d7348de7dda3372efbbea0311cf065e0d3d38..c4fe2f8bd3434ba6488b55f96d4154351a0ea700 100644
+--- a/components/config/prefs.rs
++++ b/components/config/prefs.rs
+@@ -309,6 +309,8 @@ pub struct Preferences {
+     pub js_mem_gc_incremental_slice_ms: u64,
+     pub js_mem_gc_low_frequency_heap_growth: u64,
+     pub js_mem_gc_malloc_threshold_base_mb: u64,
++    /// Maximum generational nursery size per runtime in MiB. Zero uses SpiderMonkey's default.
++    pub js_mem_gc_max_nursery_mb: u64,
+     pub js_mem_gc_per_zone_enabled: bool,
+     pub js_mem_gc_urgent_threshold_mb: u64,
+     pub js_mem_gc_zeal_frequency: u64,
+@@ -574,6 +576,7 @@ impl Preferences {
+             js_mem_gc_incremental_slice_ms: 10,
+             js_mem_gc_low_frequency_heap_growth: 150,
+             js_mem_gc_malloc_threshold_base_mb: 38,
++            js_mem_gc_max_nursery_mb: 0,
+             js_mem_gc_per_zone_enabled: false,
+             js_mem_gc_urgent_threshold_mb: 16,
+             js_mem_gc_zeal_frequency: 100,
+diff --git a/components/media/backends/gstreamer/Cargo.toml b/components/media/backends/gstreamer/Cargo.toml
+index f8c07efc688c3d42db6ee6286b2dcdedbe319e33..b2b51f584f9c9a92a1d7d2fcc99e1923826d4e49 100644
+--- a/components/media/backends/gstreamer/Cargo.toml
++++ b/components/media/backends/gstreamer/Cargo.toml
+@@ -53,5 +53,8 @@ servo-media-gstreamer-render-unix = { workspace = true, features = [
+ [target.'cfg(target_os = "android")'.dependencies]
+ servo-media-gstreamer-render-android = { workspace = true }
+ 
++[target.'cfg(windows)'.dependencies]
++winapi = { workspace = true, features = ["d3d11", "dxgiformat", "dxgitype", "unknwnbase"] }
++
+ [lints]
+ workspace = true
 diff --git a/components/media/backends/gstreamer/audio_sink.rs b/components/media/backends/gstreamer/audio_sink.rs
 index 8a5c43a40df0cab049bee642c4a232a5df5d0271..94c19112ee247e33dc2d0d635e7241b5c6f3ff68 100644
 --- a/components/media/backends/gstreamer/audio_sink.rs
@@ -50,10 +84,10 @@ index e72c84e89cfe9f115dc77d776b0ae29728c94c59..26f88745d11118f354bc3754e1ebe479
              let mime_type = format!("{}/{}", mime.type_, mime.subtype);
 diff --git a/components/media/backends/gstreamer/mse/buffer.rs b/components/media/backends/gstreamer/mse/buffer.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b5bba1d54c339ca0183a8a4f43248771d3d00ba0
+index 0000000000000000000000000000000000000000..b19e803947c551f680f43eea584e821442b45108
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse/buffer.rs
-@@ -0,0 +1,194 @@
+@@ -0,0 +1,205 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -104,8 +138,8 @@ index 0000000000000000000000000000000000000000..b5bba1d54c339ca0183a8a4f43248771
 +pub(super) fn timestamp_offset(buffer: &Object) -> Option<f64> {
 +    let api = buffer_api(buffer).ok()?;
 +    // SAFETY: buffer_api verified the live, borrowed GstSourceBuffer.
-+    let value = unsafe { (api.gst_source_buffer_get_timestamp_offset)(buffer.as_ptr()) };
-+    (value != gstreamer::ffi::GST_CLOCK_TIME_NONE).then_some(value as f64 / 1e9)
++    let value = unsafe { (api.gst_webrust2_source_buffer_get_offset)(buffer.as_ptr()) };
++    Some(value as f64 / 1e9)
 +}
 +
 +pub(super) fn append(buffer: &Object, bytes: Vec<u8>, options: MseOptions) -> Result<(), MseError> {
@@ -113,11 +147,16 @@ index 0000000000000000000000000000000000000000..b5bba1d54c339ca0183a8a4f43248771
 +    if !options.timestamp_offset.is_finite() {
 +        return Err(MseError::Type);
 +    }
-+    if options.timestamp_offset < 0.0 {
-+        // This API takes unsigned GstClockTime, not a signed clock difference.
++    if options.sequence && options.timestamp_offset < 0.0 {
 +        return Err(MseError::NotSupported);
 +    }
-+    let offset = clock_time(options.timestamp_offset)?;
++    let magnitude =
++        i64::try_from(clock_time(options.timestamp_offset.abs())?).map_err(|_| MseError::Type)?;
++    let offset = if options.timestamp_offset < 0.0 {
++        -magnitude
++    } else {
++        magnitude
++    };
 +    let start = clock_time(options.append_window_start)?;
 +    let end = clock_time(options.append_window_end)?;
 +    if start >= end {
@@ -144,11 +183,17 @@ index 0000000000000000000000000000000000000000..b5bba1d54c339ca0183a8a4f43248771
 +        }
 +        // Setting the offset resets the coded frame group's start. Repeating
 +        // it on every append would rewind successive segments in sequence mode.
-+        if mode != (api.gst_source_buffer_get_append_mode)(object) {
++        let old_mode = (api.gst_source_buffer_get_append_mode)(object);
++        // Leave sequence mode before setting a negative segment offset.
++        // When entering it, clear an earlier negative offset first.
++        if mode != old_mode {
++            if options.sequence && (api.gst_webrust2_source_buffer_get_offset)(object) < 0 {
++                checked(|err| (api.gst_webrust2_source_buffer_set_offset)(object, offset, err))?;
++            }
 +            checked(|err| (api.gst_source_buffer_set_append_mode)(object, mode, err))?;
 +        }
-+        if offset != (api.gst_source_buffer_get_timestamp_offset)(object) {
-+            checked(|err| (api.gst_source_buffer_set_timestamp_offset)(object, offset, err))?;
++        if offset != (api.gst_webrust2_source_buffer_get_offset)(object) {
++            checked(|err| (api.gst_webrust2_source_buffer_set_offset)(object, offset, err))?;
 +        }
 +    }
 +
@@ -250,7 +295,7 @@ index 0000000000000000000000000000000000000000..b5bba1d54c339ca0183a8a4f43248771
 +}
 diff --git a/components/media/backends/gstreamer/mse/ffi.rs b/components/media/backends/gstreamer/mse/ffi.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..40615e6279750e56d6b1b7a29186a6a2deaac327
+index 0000000000000000000000000000000000000000..331fbb4ac80d34e2f0985167e3ce6934c1c35f13
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse/ffi.rs
 @@ -0,0 +1,175 @@
@@ -329,8 +374,8 @@ index 0000000000000000000000000000000000000000..40615e6279750e56d6b1b7a29186a6a2
 +    gst_source_buffer_get_buffered(Object, ErrorOut) -> *mut GArray;
 +    gst_source_buffer_get_append_mode(Object) -> i32;
 +    gst_source_buffer_set_append_mode(Object, i32, ErrorOut) -> gboolean;
-+    gst_source_buffer_get_timestamp_offset(Object) -> GstClockTime;
-+    gst_source_buffer_set_timestamp_offset(Object, GstClockTime, ErrorOut) -> gboolean;
++    gst_webrust2_source_buffer_get_offset(Object) -> i64;
++    gst_webrust2_source_buffer_set_offset(Object, i64, ErrorOut) -> gboolean;
 +    gst_source_buffer_get_append_window_start(Object) -> GstClockTime;
 +    gst_source_buffer_set_append_window_start(Object, GstClockTime, ErrorOut) -> gboolean;
 +    gst_source_buffer_get_append_window_end(Object) -> GstClockTime;
@@ -420,7 +465,7 @@ index 0000000000000000000000000000000000000000..40615e6279750e56d6b1b7a29186a6a2
 +        // or posting any events. Require the ABI and semantics we build.
 +        let api = unsafe { Api::resolve(module) }.filter(|table| {
 +            // SAFETY: our revision export has no arguments and no side effects.
-+            unsafe { (table.gst_webrust2_mse_revision)() == 1 }
++            unsafe { (table.gst_webrust2_mse_revision)() == 2 }
 +        });
 +        if api.is_none() {
 +            // SAFETY: no object was created and no pointer escaped.
@@ -431,10 +476,10 @@ index 0000000000000000000000000000000000000000..40615e6279750e56d6b1b7a29186a6a2
 +}
 diff --git a/components/media/backends/gstreamer/mse/mod.rs b/components/media/backends/gstreamer/mse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c916c08b19594eb7e16cf8174de8429aa5aea34f
+index 0000000000000000000000000000000000000000..4b75cd1f1a71aabd9e7fd7ca84e0c6cc95e2d1ec
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse/mod.rs
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,586 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -458,13 +503,11 @@ index 0000000000000000000000000000000000000000..c916c08b19594eb7e16cf8174de8429a
 +use gstreamer::prelude::*;
 +use servo_base::generic_channel::GenericCallback;
 +use servo_media_player::PlayerEvent;
-+use servo_media_player::mse::{MediaSourceBackend, MseEnd, MseError, MseOptions};
++use servo_media_player::mse::{MAX_APPEND, MediaSourceBackend, MseEnd, MseError, MseOptions};
 +
 +use self::updates::Updates;
 +use crate::registry_scanner::GSTREAMER_REGISTRY_SCANNER;
 +
-+// Refuse oversized submissions before handing them to the native parser.
-+const MAX_APPEND: usize = 16 * 1024 * 1024;
 +const MAX_BUFFERS: usize = 4;
 +
 +type Observer = Arc<Mutex<GenericCallback<PlayerEvent>>>;
@@ -521,6 +564,13 @@ index 0000000000000000000000000000000000000000..c916c08b19594eb7e16cf8174de8429a
 +            })
 +            .collect()
 +    });
++    if codecs
++        .iter()
++        .filter(|codec| codec.starts_with("av01."))
++        .any(|codec| container != "video/mp4" || !supports_av1(codec))
++    {
++        return false;
++    }
 +    if codecs.iter().any(|codec| matches!(*codec, "vp9" | "vp9.0")) {
 +        let caps = gstreamer::Caps::builder("video/x-vp9")
 +            .field("profile", "0")
@@ -558,6 +608,7 @@ index 0000000000000000000000000000000000000000..c916c08b19594eb7e16cf8174de8429a
 +            "opus" | "x-opus" => (Factory::MEDIA_AUDIO, "audio/x-opus"),
 +            "vorbis" | "x-vorbis" => (Factory::MEDIA_AUDIO, "audio/x-vorbis"),
 +            "vp8" | "vp8.0" | "x-vp8" if is_video => (Factory::MEDIA_VIDEO, "video/x-vp8"),
++            _ if is_video && codec.starts_with("av01.") => return supports_av1(codec),
 +            _ if is_video => return supports_webm_vp9(codec),
 +            _ => return false,
 +        };
@@ -574,6 +625,57 @@ index 0000000000000000000000000000000000000000..c916c08b19594eb7e16cf8174de8429a
 +        None if is_video => supports_codec("vp8") || supports_codec("vp9"),
 +        None => supports_codec("opus") || supports_codec("vorbis"),
 +    }
++}
++
++// The DOM has already validated the complete codecs string. The parser and
++// a loadable decoder must agree on the requested profile, alignment and bit
++// depth. A generic AV1 registration alone does not establish 10-bit support.
++fn supports_av1(codec: &str) -> bool {
++    use gstreamer::ElementFactoryType as Factory;
++    let mut fields = codec.split('.');
++    if fields.next() != Some("av01") || fields.next() != Some("0") {
++        return false;
++    }
++    let (depth, formats): (i32, &[&str]) = match fields.nth(1) {
++        Some("08") => (8, &["I420", "YV12", "NV12", "NV21"]),
++        Some("10") => (10, &["I420_10LE", "I420_10BE", "P010_10LE", "P010_10BE"]),
++        _ => return false,
++    };
++    let parsed = gstreamer::Caps::builder("video/x-av1")
++        .field("profile", "main")
++        .field("alignment", gstreamer::List::new(["frame", "tu"]))
++        .field("bit-depth-luma", depth)
++        .field("bit-depth-chroma", depth)
++        .field("chroma-format", "4:2:0")
++        .build();
++    let output = gstreamer::Caps::builder("video/x-raw")
++        .field("format", gstreamer::List::new(formats.iter().copied()))
++        .build();
++    let Some(parser) = gstreamer::ElementFactory::find("av1parse") else {
++        return false;
++    };
++    if parser.rank() < gstreamer::Rank::MARGINAL || parser.load().is_err() {
++        return false;
++    }
++    let parser_output = parser
++        .static_pad_templates()
++        .iter()
++        .filter(|template| template.direction() == gstreamer::PadDirection::Src)
++        .map(|template| template.caps().intersect(&parsed))
++        .filter(|caps| !caps.is_empty())
++        .collect::<Vec<_>>();
++    gstreamer::ElementFactory::factories_with_type(
++        Factory::DECODER | Factory::MEDIA_VIDEO,
++        gstreamer::Rank::MARGINAL,
++    )
++    .iter()
++    .any(|decoder| {
++        parser_output
++            .iter()
++            .any(|caps| decoder.can_sink_any_caps(caps))
++            && decoder.can_src_any_caps(&output)
++            && decoder.load().is_ok()
++    })
 +}
 +
 +fn supports_webm_vp9(codec: &str) -> bool {
@@ -1559,10 +1661,10 @@ index 0000000000000000000000000000000000000000..42b8161ff186fdd0dd5399c1c61d0141
 +}
 diff --git a/components/media/backends/gstreamer/mse_probe.rs b/components/media/backends/gstreamer/mse_probe.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4cafcb9dd3d6cdf70b896cdd75745b4ae4c06c73
+index 0000000000000000000000000000000000000000..1489699a402ee0ed350af8ae87ae4cc059cff2c1
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse_probe.rs
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,123 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -1582,12 +1684,73 @@ index 0000000000000000000000000000000000000000..4cafcb9dd3d6cdf70b896cdd75745b4a
 +static OTHER_VIDEO: AtomicU64 = AtomicU64::new(0);
 +static CONVERTED: AtomicU64 = AtomicU64::new(0);
 +
++#[cfg(windows)]
++static FIRST_TRANSFER_ERROR: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
++
++#[cfg(windows)]
++pub(crate) fn record_transfer_error(reason: &'static str) {
++    if ACTIVE.load(Ordering::Relaxed) {
++        let _ = FIRST_TRANSFER_ERROR.set(reason);
++    }
++}
++
++#[cfg(windows)]
++pub fn first_transfer_error() -> Option<&'static str> {
++    FIRST_TRANSFER_ERROR.get().copied()
++}
++
 +pub fn enable() {
 +    ACTIVE.store(true, Ordering::Relaxed);
 +}
 +
 +pub fn counts() -> [u64; 5] {
 +    [&AVC, &VP9, &AV1, &OTHER_VIDEO, &CONVERTED].map(|counter| counter.load(Ordering::Relaxed))
++}
++
++#[cfg(windows)]
++static INTEROP: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++static READBACK: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++static FALLBACK: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++pub(crate) static CREATED: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++pub(crate) static REUSED: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++pub(crate) static COPY_FAILED: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++pub(crate) static WGL_FAILED: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++pub(crate) static UNLOCK_FAILED: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
++pub fn texture_counts() -> [u64; 5] {
++    [&CREATED, &REUSED, &COPY_FAILED, &WGL_FAILED, &UNLOCK_FAILED]
++        .map(|i| i.load(Ordering::Relaxed))
++}
++
++#[cfg(windows)]
++pub fn surface_counts() -> [u64; 3] {
++    [&INTEROP, &READBACK, &FALLBACK].map(|counter| counter.load(Ordering::Relaxed))
++}
++
++#[cfg(windows)]
++pub(crate) fn imported() {
++    if ACTIVE.load(Ordering::Relaxed) {
++        INTEROP.fetch_add(1, Ordering::Relaxed);
++    }
++}
++#[cfg(windows)]
++pub(crate) fn readback() {
++    if ACTIVE.load(Ordering::Relaxed) {
++        READBACK.fetch_add(1, Ordering::Relaxed);
++    }
++}
++#[cfg(windows)]
++pub(crate) fn fallback() {
++    if ACTIVE.load(Ordering::Relaxed) {
++        FALLBACK.fetch_add(1, Ordering::Relaxed);
++    }
 +}
 +
 +pub(crate) fn attach(pipeline: &gstreamer::Element) {
@@ -1963,20 +2126,22 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
          let _ = self
              .backend_chan
 diff --git a/components/media/backends/gstreamer/render.rs b/components/media/backends/gstreamer/render.rs
-index 1da16df270e1c3b2f2899c54299375942ae8770e..7bded4f02e500407433be2f4aadba1e056aea6f1 100644
+index 1da16df270e1c3b2f2899c54299375942ae8770e..fc6bfec35b4039a153abdc155f06d6efc68593de 100644
 --- a/components/media/backends/gstreamer/render.rs
 +++ b/components/media/backends/gstreamer/render.rs
-@@ -12,6 +12,9 @@ use servo_media_player::PlayerError;
+@@ -12,6 +12,11 @@ use servo_media_player::PlayerError;
  use servo_media_player::context::PlayerGLContext;
  use servo_media_player::video::{Buffer, VideoFrame, VideoFrameData};
  
 +#[cfg(windows)]
 +mod d3d11;
++#[cfg(windows)]
++mod interop;
 +
  #[cfg(any(
      target_os = "linux",
      target_os = "dragonfly",
-@@ -134,6 +137,18 @@ impl GStreamerRender {
+@@ -134,6 +139,25 @@ impl GStreamerRender {
              let buffer = sample.buffer_owned()?;
              let caps = sample.caps()?;
              let info = gstreamer_video::VideoInfo::from_caps(caps).ok()?;
@@ -1992,10 +2157,17 @@ index 1da16df270e1c3b2f2899c54299375942ae8770e..7bded4f02e500407433be2f4aadba1e0
 +                // The staging texture can have a larger row pitch than the caps describe.
 +                return None;
 +            }
++            #[cfg(windows)]
++            if caps.features(0).is_some_and(|features| features.contains(d3d11::D3D11_MEMORY))
++                && interop::enabled()
++                && info.width() > 0 && info.height() > 0 && info.width() <= 8192 && info.height() <= 8192
++            {
++                return Some(interop::video_frame(buffer, info));
++            }
              let frame = gstreamer_video::VideoFrame::from_buffer_readable(buffer, &info).ok()?;
              let row_bytes = info.width() as usize * 4; // BGRA => 4
              // This comes from the mapped frame, that respects GstVideoMeta.
-@@ -158,8 +173,27 @@ impl GStreamerRender {
+@@ -158,8 +182,27 @@ impl GStreamerRender {
      pub fn setup_video_sink(
          &self,
          pipeline: &gstreamer::Element,
@@ -2023,7 +2195,7 @@ index 1da16df270e1c3b2f2899c54299375942ae8770e..7bded4f02e500407433be2f4aadba1e0
              .build()
              .map_err(|error| PlayerError::Backend(format!("appsink creation failed: {error:?}")))?
              .downcast::<gstreamer_app::AppSink>()
-@@ -174,6 +208,12 @@ impl GStreamerRender {
+@@ -174,6 +217,12 @@ impl GStreamerRender {
                  .build();
  
              appsink.set_caps(Some(&caps));
@@ -2038,10 +2210,10 @@ index 1da16df270e1c3b2f2899c54299375942ae8770e..7bded4f02e500407433be2f4aadba1e0
  
 diff --git a/components/media/backends/gstreamer/render/d3d11.rs b/components/media/backends/gstreamer/render/d3d11.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..5baa584a1fb4dcb70b66efa9486cb06189c12ae9
+index 0000000000000000000000000000000000000000..0eacb19333874555cd883c8488163fc519dd3291
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/d3d11.rs
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,132 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -2057,7 +2229,8 @@ index 0000000000000000000000000000000000000000..5baa584a1fb4dcb70b66efa9486cb061
 +pub(super) const D3D11_MEMORY: &str = "memory:D3D11Memory";
 +
 +pub(super) fn try_install_sink(pipeline: &gst::Element, appsink: &gstreamer_app::AppSink) -> bool {
-+    if std::env::var_os("WEBRUST2_D3D11_CONVERT").as_deref() != Some(OsStr::new("1")) {
++    if !super::interop::enabled() &&
++        std::env::var_os("WEBRUST2_D3D11_CONVERT").as_deref() != Some(OsStr::new("1")) {
 +        return false;
 +    }
 +
@@ -2173,6 +2346,1071 @@ index 0000000000000000000000000000000000000000..5baa584a1fb4dcb70b66efa9486cb061
 +
 +    Ok((sink, flags))
 +}
+diff --git a/components/media/backends/gstreamer/render/interop.rs b/components/media/backends/gstreamer/render/interop.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fb938e35efb489915e5ffa9d0c7a943317c111f
+--- /dev/null
++++ b/components/media/backends/gstreamer/render/interop.rs
+@@ -0,0 +1,131 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Keep the GStreamer BGRA sample device-resident until WebRender requests it.
++//! A GPU copy isolates the converter's pool from WGL ownership. Failure
++//! disables new imports for the rest of this one-window media session.
++
++mod surface;
++mod upload;
++mod wgl;
++
++use std::any::Any;
++use std::ffi::OsStr;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use gstreamer_video::prelude::*;
++use servo_media_player::video::{
++    Buffer, NativeVideoLock, NativeVideoSurface, VideoFrame, VideoFrameData,
++};
++
++use crate::mse_probe;
++
++static DISABLED: AtomicBool = AtomicBool::new(false);
++
++pub(super) fn enabled() -> bool {
++    !DISABLED.load(Ordering::Acquire)
++        && std::env::var_os("WEBRUST2_D3D11_INTEROP").as_deref() == Some(OsStr::new("1"))
++}
++
++struct Sample {
++    buffer: gstreamer::Buffer,
++    info: gstreamer_video::VideoInfo,
++}
++
++pub(super) fn video_frame(
++    buffer: gstreamer::Buffer,
++    info: gstreamer_video::VideoInfo,
++) -> VideoFrame {
++    VideoFrame::from_native(
++        info.width() as i32,
++        info.height() as i32,
++        Arc::new(Sample { buffer, info }),
++    )
++}
++
++impl NativeVideoLock for wgl::LockedTexture {
++    fn name(&self) -> u32 {
++        self.id()
++    }
++
++    fn recycle(mut self: Box<Self>) -> Option<Box<dyn Any>> {
++        if !self.unlock() {
++            mse_probe::UNLOCK_FAILED.fetch_add(1, Ordering::Relaxed);
++            DISABLED.store(true, Ordering::Release);
++            return None;
++        }
++        Some(self)
++    }
++}
++
++impl NativeVideoLock for upload::UploadedTexture {
++    fn name(&self) -> u32 {
++        self.id()
++    }
++}
++
++impl NativeVideoSurface for Sample {
++    fn lock(&self, idle: Option<Box<dyn Any>>) -> Option<Box<dyn NativeVideoLock>> {
++        let (w, h) = (self.info.width(), self.info.height());
++        if !DISABLED.load(Ordering::Acquire) {
++            let recycled = idle.and_then(|value| value.downcast::<wgl::LockedTexture>().ok());
++            let existing = recycled.as_deref().and_then(wgl::LockedTexture::reusable);
++            let acquired = match surface::copy(&self.buffer, w, h, existing) {
++                Ok(surface::Transfer::Updated) => {
++                    mse_probe::REUSED.fetch_add(1, Ordering::Relaxed);
++                    recycled.and_then(|mut texture| texture.relock().then_some(texture))
++                },
++                Ok(surface::Transfer::Fresh(surface)) => {
++                    mse_probe::CREATED.fetch_add(1, Ordering::Relaxed);
++                    wgl::lock(surface).map(Box::new)
++                },
++                Err(reason) => {
++                    // A single bad sample during renegotiation should not
++                    // permanently disable interop for the next stream.
++                    mse_probe::record_transfer_error(reason);
++                    mse_probe::COPY_FAILED.fetch_add(1, Ordering::Relaxed);
++                    let pixels = self.readback()?;
++                    mse_probe::fallback();
++                    return Some(Box::new(upload::upload(&pixels, w, h)?));
++                },
++            };
++            if let Some(texture) = acquired {
++                mse_probe::imported();
++                return Some(texture);
++            }
++            mse_probe::WGL_FAILED.fetch_add(1, Ordering::Relaxed);
++            DISABLED.store(true, Ordering::Release);
++        }
++        mse_probe::fallback();
++        // Keep an already-submitted external image visible until the next
++        // appsink sample replaces it with an ordinary software image.
++        let pixels = self.readback()?;
++        Some(Box::new(upload::upload(&pixels, w, h)?))
++    }
++
++    fn readback(&self) -> Option<Arc<Vec<u8>>> {
++        let frame =
++            gstreamer_video::VideoFrame::from_buffer_readable(self.buffer.clone(), &self.info)
++                .ok()?;
++        let row_bytes = (self.info.width() as usize).checked_mul(4)?;
++        let stride = usize::try_from(*frame.plane_stride().first()?).ok()?;
++        if stride < row_bytes {
++            return None;
++        }
++        let packed = super::GStreamerBuffer {
++            frame,
++            stride,
++            row_bytes,
++        };
++        let VideoFrameData::Raw(pixels) = packed.to_vec()? else {
++            return None;
++        };
++        if pixels.len() != row_bytes.checked_mul(self.info.height() as usize)? {
++            return None;
++        }
++        mse_probe::readback();
++        Some(pixels)
++    }
++}
+diff --git a/components/media/backends/gstreamer/render/interop/surface.rs b/components/media/backends/gstreamer/render/interop/surface.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9202b5ba26890d7320176bb8dd824332563c4b99
+--- /dev/null
++++ b/components/media/backends/gstreamer/render/interop/surface.rs
+@@ -0,0 +1,368 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::ffi::{c_int, c_void};
++use std::mem::MaybeUninit;
++use std::ptr::{NonNull, null, null_mut};
++
++use gstreamer as gst;
++use gstreamer_video::{VideoCropMeta, VideoFormat, VideoMeta};
++use winapi::shared::dxgiformat::DXGI_FORMAT_B8G8R8A8_UNORM;
++use winapi::shared::dxgitype::DXGI_SAMPLE_DESC;
++use winapi::um::d3d11::{
++    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
++    D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_DEVICE_CONTEXT_IMMEDIATE,
++    D3D11_RESOURCE_DIMENSION_TEXTURE2D, D3D11_RESOURCE_DIMENSION_UNKNOWN, D3D11_TEXTURE2D_DESC,
++    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceChild, ID3D11DeviceContext, ID3D11Resource,
++    ID3D11Texture2D,
++};
++
++const GST_D3D11_MEMORY_NATIVE_TYPE_TEXTURE_2D: c_int = 2;
++const GST_MAP_D3D11: gst::ffi::GstMapFlags = gst::ffi::GST_MAP_FLAG_LAST << 1;
++
++#[repr(C)]
++struct GstD3D11Device {
++    _private: [u8; 0],
++}
++
++// Public prefix from gstd3d11memory.h. The remainder is owned by GStreamer.
++#[repr(C)]
++struct GstD3D11Memory {
++    memory: gst::ffi::GstMemory,
++    device: *mut GstD3D11Device,
++}
++
++#[link(name = "gstd3d11-1.0")]
++unsafe extern "C" {
++    fn gst_is_d3d11_memory(memory: *mut gst::ffi::GstMemory) -> gst::glib::ffi::gboolean;
++    fn gst_d3d11_memory_get_native_type(memory: *mut GstD3D11Memory) -> c_int;
++    fn gst_d3d11_memory_get_resource_handle(memory: *mut GstD3D11Memory) -> *mut ID3D11Resource;
++    fn gst_d3d11_memory_get_resource_stride(
++        memory: *mut GstD3D11Memory,
++        stride: *mut u32,
++    ) -> gst::glib::ffi::gboolean;
++    fn gst_d3d11_memory_get_subresource_index(memory: *mut GstD3D11Memory) -> u32;
++    fn gst_d3d11_device_get_type() -> gst::glib::ffi::GType;
++    fn gst_d3d11_device_get_device_handle(device: *mut GstD3D11Device) -> *mut ID3D11Device;
++    fn gst_d3d11_device_get_device_context_handle(
++        device: *mut GstD3D11Device,
++    ) -> *mut ID3D11DeviceContext;
++    fn gst_d3d11_device_lock(device: *mut GstD3D11Device);
++    fn gst_d3d11_device_unlock(device: *mut GstD3D11Device);
++}
++
++// GST_MAP_D3D11 returns a COM resource pointer, never a byte slice.
++// Bind the mapping to the memory reference and unmap before releasing the device lock.
++struct NativeMap<'a> {
++    memory: &'a gst::MemoryRef,
++    info: gst::ffi::GstMapInfo,
++}
++
++impl<'a> NativeMap<'a> {
++    fn new(memory: &'a gst::MemoryRef) -> Option<Self> {
++        let mut info = MaybeUninit::uninit();
++        // SAFETY: A live D3D11 memory object was validated by the caller. Map for native read.
++        if unsafe {
++            gst::ffi::gst_memory_map(
++                memory.as_mut_ptr(),
++                info.as_mut_ptr(),
++                gst::ffi::GST_MAP_READ | GST_MAP_D3D11,
++            )
++        } == 0
++        {
++            return None;
++        }
++        // SAFETY: A successful map initializes the out parameter.
++        Some(Self {
++            memory,
++            info: unsafe { info.assume_init() },
++        })
++    }
++}
++
++impl Drop for NativeMap<'_> {
++    fn drop(&mut self) {
++        // SAFETY: This is the only owner of the successful map on this live memory.
++        unsafe { gst::ffi::gst_memory_unmap(self.memory.as_mut_ptr(), &mut self.info) };
++    }
++}
++
++struct DeviceLock(NonNull<GstD3D11Device>);
++
++impl Drop for DeviceLock {
++    fn drop(&mut self) {
++        // SAFETY: The source buffer keeps this device alive until the acquired lock is released.
++        unsafe { gst_d3d11_device_unlock(self.0.as_ptr()) };
++    }
++}
++
++pub(super) struct Surface {
++    texture: NonNull<ID3D11Texture2D>,
++    size: (u32, u32),
++    device: NonNull<ID3D11Device>,
++}
++
++impl Surface {
++    pub(super) fn device(&self) -> *mut c_void {
++        self.device.as_ptr().cast()
++    }
++
++    pub(super) fn texture(&self) -> *mut c_void {
++        self.texture.as_ptr().cast()
++    }
++}
++
++impl Drop for Surface {
++    fn drop(&mut self) {
++        // SAFETY: Surface owns one COM reference to both interfaces.
++        unsafe {
++            self.texture.as_ref().Release();
++            self.device.as_ref().Release();
++        }
++    }
++}
++
++fn belongs_to_device(child: &ID3D11DeviceChild, device: NonNull<ID3D11Device>) -> bool {
++    let mut owner = null_mut();
++    // SAFETY: child is a live COM interface and GetDevice writes one owned reference.
++    unsafe { child.GetDevice(&mut owner) };
++    let Some(owner) = NonNull::new(owner) else {
++        return false;
++    };
++    // SAFETY: Release balances the reference returned by GetDevice.
++    unsafe { owner.as_ref().Release() };
++    owner == device
++}
++
++pub(super) enum Transfer {
++    Updated,
++    Fresh(Surface),
++}
++
++pub(super) fn copy(
++    buffer: &gst::BufferRef,
++    width: u32,
++    height: u32,
++    reusable: Option<&Surface>,
++) -> Result<Transfer, &'static str> {
++    if width == 0 || height == 0 || buffer.n_memory() != 1 {
++        return Err("dimensions");
++    }
++    let meta = buffer.meta::<VideoMeta>().ok_or("missing-meta")?;
++    if meta.format() != VideoFormat::Bgra
++        || meta.width() != width
++        || meta.height() != height
++        || meta.n_planes() != 1
++        || meta.offset() != [0]
++        || buffer
++            .meta::<VideoCropMeta>()
++            .is_some_and(|crop| crop.rect() != (0, 0, width, height))
++    {
++        return Err("meta");
++    }
++    let stride = u32::try_from(meta.stride()[0]).map_err(|_| "stride")?;
++    let row_bytes = width.checked_mul(4).ok_or("row-size")?;
++    let frame_bytes = (height - 1)
++        .checked_mul(stride)
++        .and_then(|n| n.checked_add(row_bytes))
++        .ok_or("frame-size")? as usize;
++    let memory = buffer.peek_memory(0);
++    if stride < row_bytes || memory.offset() != 0 || memory.size() < frame_bytes {
++        return Err("plane-bounds");
++    }
++
++    let gst_memory = memory.as_mut_ptr();
++    // SAFETY: The borrowed buffer owns this GstMemory for the duration of the copy.
++    if unsafe { gst_is_d3d11_memory(gst_memory) } == 0 {
++        return Err("allocator");
++    }
++    let d3d_memory = gst_memory.cast::<GstD3D11Memory>();
++    // SAFETY: The allocator type check established the GstD3D11Memory layout.
++    let gst_device = unsafe {
++        if gst_d3d11_memory_get_native_type(d3d_memory) != GST_D3D11_MEMORY_NATIVE_TYPE_TEXTURE_2D {
++            return Err("type");
++        }
++        NonNull::new((*d3d_memory).device).ok_or("gst-device")?
++    };
++    // SAFETY: The checked GstD3D11Memory holds a live GObject at device when present.
++    if unsafe {
++        gst::glib::gobject_ffi::g_type_check_instance_is_a(
++            gst_device.as_ptr().cast(),
++            gst_d3d11_device_get_type(),
++        )
++    } == 0
++    {
++        return Err("object");
++    }
++    // SAFETY: gst_device is a live GstD3D11Device and the guard releases this lock.
++    unsafe { gst_d3d11_device_lock(gst_device.as_ptr()) };
++    let _device_lock = DeviceLock(gst_device);
++
++    // SAFETY: Both objects belong to the validated GstD3D11Memory and GstD3D11Device.
++    let (source, device, context, subresource) = unsafe {
++        let mut resource_stride = 0;
++        if gst_d3d11_memory_get_resource_stride(d3d_memory, &mut resource_stride) == 0
++            || resource_stride != stride
++        {
++            return Err("pitch");
++        }
++        (
++            NonNull::new(gst_d3d11_memory_get_resource_handle(d3d_memory)).ok_or("resource")?,
++            NonNull::new(gst_d3d11_device_get_device_handle(gst_device.as_ptr()))
++                .ok_or("device-handle")?,
++            NonNull::new(gst_d3d11_device_get_device_context_handle(
++                gst_device.as_ptr(),
++            ))
++            .ok_or("context-handle")?,
++            gst_d3d11_memory_get_subresource_index(d3d_memory),
++        )
++    };
++
++    let mut dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
++    // SAFETY: source is a live resource retained by the source memory.
++    unsafe { source.as_ref().GetType(&mut dimension) };
++    if dimension != D3D11_RESOURCE_DIMENSION_TEXTURE2D {
++        return Err("dimension");
++    }
++    // SAFETY: GStreamer returns its original ID3D11Texture2D as ID3D11Resource for this
++    // native memory type. Its interface is live and the resource type agrees with GStreamer.
++    let source_desc = unsafe {
++        let mut desc = MaybeUninit::uninit();
++        source
++            .cast::<ID3D11Texture2D>()
++            .as_ref()
++            .GetDesc(desc.as_mut_ptr());
++        desc.assume_init()
++    };
++    // Skip shared/keyed resources and textures with private layout or access restrictions.
++    if source_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
++        || source_desc.SampleDesc.Count != 1
++        || source_desc.SampleDesc.Quality != 0
++        || source_desc.Usage != D3D11_USAGE_DEFAULT
++        || source_desc.CPUAccessFlags != 0
++        || source_desc.MiscFlags != 0
++        || source_desc.MipLevels == 0
++        || subresource
++            >= source_desc
++                .MipLevels
++                .checked_mul(source_desc.ArraySize)
++                .ok_or("array-size")?
++    {
++        return Err("descriptor");
++    }
++    let mip = subresource % source_desc.MipLevels;
++    let mip_width = source_desc
++        .Width
++        .checked_shr(mip)
++        .ok_or("mip-level")?
++        .max(1);
++    let mip_height = source_desc
++        .Height
++        .checked_shr(mip)
++        .ok_or("mip-level")?
++        .max(1);
++    if width > mip_width
++        || height > mip_height
++        || stride < mip_width.checked_mul(4).ok_or("row-size")?
++    {
++        return Err("mip");
++    }
++
++    // SAFETY: The source buffer and its device keep all three COM interfaces live. Context
++    // access is serialized by the GStreamer device lock held above.
++    let valid_device = unsafe {
++        belongs_to_device(source.as_ref(), device)
++            && belongs_to_device(context.as_ref(), device)
++            && context.as_ref().GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE
++            && device.as_ref().GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED == 0
++    };
++    if !valid_device {
++        return Err("device");
++    }
++
++    // Only map after rejecting shared/keyed resources. They could block the
++    // renderer on an external producer. The map synchronizes pending uploads
++    // and returns the native texture without staging a download.
++    let mapping = NativeMap::new(memory).ok_or("native-map")?;
++    if mapping.info.data.cast::<ID3D11Resource>() != source.as_ptr() {
++        return Err("native-handle");
++    }
++
++    let desc = D3D11_TEXTURE2D_DESC {
++        Width: width,
++        Height: height,
++        MipLevels: 1,
++        ArraySize: 1,
++        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
++        SampleDesc: DXGI_SAMPLE_DESC {
++            Count: 1,
++            Quality: 0,
++        },
++        Usage: D3D11_USAGE_DEFAULT,
++        BindFlags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
++        CPUAccessFlags: 0,
++        MiscFlags: 0,
++    };
++    let source_box = D3D11_BOX {
++        left: 0,
++        top: 0,
++        front: 0,
++        right: width,
++        bottom: height,
++        back: 1,
++    };
++    if let Some(reusable) = reusable
++        && reusable.device == device
++        && reusable.size == (width, height)
++    {
++        // SAFETY: Reusable storage came from the exact descriptor below and
++        // has already been unlocked by WGL. Device, dimensions, source bounds
++        // and context were verified. The GstD3D11Device lock is held.
++        unsafe {
++            context.as_ref().CopySubresourceRegion(
++                reusable.texture.as_ptr().cast(),
++                0,
++                0,
++                0,
++                0,
++                source.as_ptr(),
++                subresource,
++                &source_box,
++            );
++            return (device.as_ref().GetDeviceRemovedReason() >= 0)
++                .then_some(Transfer::Updated)
++                .ok_or("device-removed");
++        }
++    }
++    let mut texture = null_mut();
++    // SAFETY: device is live and accepts the supplied descriptor and output pointer.
++    if unsafe { device.as_ref().CreateTexture2D(&desc, null(), &mut texture) } < 0 {
++        return Err("allocation");
++    }
++    let texture = NonNull::new(texture).ok_or("null-texture")?;
++    // SAFETY: AddRef gives Surface an independent device reference. CreateTexture2D already
++    // gave it the texture reference. Both textures share the validated immediate context's
++    // device, and the source box and subresource were checked against the live descriptor.
++    unsafe {
++        device.as_ref().AddRef();
++        let surface = Surface {
++            texture,
++            device,
++            size: (width, height),
++        };
++        context.as_ref().CopySubresourceRegion(
++            texture.as_ptr().cast(),
++            0,
++            0,
++            0,
++            0,
++            source.as_ptr(),
++            subresource,
++            &source_box,
++        );
++        (device.as_ref().GetDeviceRemovedReason() >= 0)
++            .then_some(Transfer::Fresh(surface))
++            .ok_or("device-removed")
++    }
++}
+diff --git a/components/media/backends/gstreamer/render/interop/upload.rs b/components/media/backends/gstreamer/render/interop/upload.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e4d0c8cac2f194fe3c247c9968edf89d90fe89b2
+--- /dev/null
++++ b/components/media/backends/gstreamer/render/interop/upload.rs
+@@ -0,0 +1,224 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Upload a temporary BGRA video texture on the WGL compositor thread.
++
++use std::ffi::{c_char, c_void};
++
++const GL_TEXTURE_2D: u32 = 0x0DE1;
++const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
++const GL_MAX_TEXTURE_SIZE: u32 = 0x0D33;
++const GL_TEXTURE_WIDTH: u32 = 0x1000;
++const GL_TEXTURE_HEIGHT: u32 = 0x1001;
++const GL_TEXTURE_INTERNAL_FORMAT: u32 = 0x1003;
++const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
++const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
++const GL_TEXTURE_WRAP_S: u32 = 0x2802;
++const GL_TEXTURE_WRAP_T: u32 = 0x2803;
++const GL_LINEAR: i32 = 0x2601;
++const GL_CLAMP_TO_EDGE: i32 = 0x812F;
++const GL_RGBA8: i32 = 0x8058;
++const GL_BGRA: u32 = 0x80E1;
++const GL_UNSIGNED_BYTE: u32 = 0x1401;
++const GL_PIXEL_UNPACK_BUFFER: u32 = 0x88EC;
++const GL_PIXEL_UNPACK_BUFFER_BINDING: u32 = 0x88EF;
++const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
++const GL_UNPACK_SKIP_ROWS: u32 = 0x0CF3;
++const GL_UNPACK_SKIP_PIXELS: u32 = 0x0CF4;
++const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
++
++// Only these pixel store settings affect a 2D upload of unsigned bytes.
++const UNPACK_SETTINGS: [(u32, i32); 4] = [
++    (GL_UNPACK_ROW_LENGTH, 0),
++    (GL_UNPACK_SKIP_ROWS, 0),
++    (GL_UNPACK_SKIP_PIXELS, 0),
++    (GL_UNPACK_ALIGNMENT, 1),
++];
++
++type BindBuffer = unsafe extern "system" fn(target: u32, buffer: u32);
++
++#[link(name = "opengl32")]
++unsafe extern "system" {
++    fn wglGetCurrentContext() -> *mut c_void;
++    fn wglGetProcAddress(name: *const c_char) -> *const c_void;
++    fn glGetIntegerv(parameter: u32, value: *mut i32);
++    fn glGenTextures(count: i32, textures: *mut u32);
++    fn glDeleteTextures(count: i32, textures: *const u32);
++    fn glBindTexture(target: u32, texture: u32);
++    fn glTexParameteri(target: u32, parameter: u32, value: i32);
++    fn glPixelStorei(parameter: u32, value: i32);
++    fn glTexImage2D(
++        target: u32,
++        level: i32,
++        internal_format: i32,
++        width: i32,
++        height: i32,
++        border: i32,
++        format: u32,
++        pixel_type: u32,
++        pixels: *const c_void,
++    );
++    fn glGetTexLevelParameteriv(target: u32, level: i32, parameter: u32, value: *mut i32);
++}
++
++pub(super) struct UploadedTexture {
++    id: u32,
++    // The raw WGL handle also keeps the texture !Send and !Sync.
++    context: *mut c_void,
++}
++
++impl UploadedTexture {
++    pub(super) fn id(&self) -> u32 {
++        self.id
++    }
++}
++
++impl Drop for UploadedTexture {
++    fn drop(&mut self) {
++        // SAFETY: Delete the texture only in the WGL context that created it.
++        unsafe {
++            if wglGetCurrentContext() == self.context {
++                glDeleteTextures(1, &self.id);
++            }
++        }
++    }
++}
++
++struct UploadState {
++    context: *mut c_void,
++    texture: u32,
++    unpack_buffer: u32,
++    bind_buffer: BindBuffer,
++    unpack: [(u32, i32); UNPACK_SETTINGS.len()],
++}
++
++impl Drop for UploadState {
++    fn drop(&mut self) {
++        // SAFETY: Restore bindings and unpack settings in the context that owned them.
++        unsafe {
++            if wglGetCurrentContext() != self.context {
++                return;
++            }
++            for (parameter, value) in self.unpack {
++                glPixelStorei(parameter, value);
++            }
++            (self.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, self.unpack_buffer);
++            glBindTexture(GL_TEXTURE_2D, self.texture);
++        }
++    }
++}
++
++/// Upload tightly packed, top-down, straight-alpha BGRA on the current WGL context.
++pub(super) fn upload(bgra: &[u8], width: u32, height: u32) -> Option<UploadedTexture> {
++    let width = i32::try_from(width).ok()?;
++    let height = i32::try_from(height).ok()?;
++    if width == 0 || height == 0 {
++        return None;
++    }
++    let byte_len = (width as usize)
++        .checked_mul(height as usize)?
++        .checked_mul(4)?;
++    if bgra.len() != byte_len {
++        return None;
++    }
++
++    // SAFETY: Use the current thread's WGL context and validate that pixel unpack
++    // will read the supplied, live slice as tightly packed rows of unsigned bytes.
++    unsafe {
++        let context = wglGetCurrentContext();
++        if context.is_null() {
++            return None;
++        }
++        let mut max_size = 0;
++        glGetIntegerv(GL_MAX_TEXTURE_SIZE, &mut max_size);
++        if width > max_size || height > max_size {
++            return None;
++        }
++
++        let address = wglGetProcAddress(c"glBindBuffer".as_ptr());
++        // Some WGL drivers return sentinel addresses when a function is unavailable.
++        if matches!(address as usize, 0..=3 | usize::MAX) {
++            return None;
++        }
++        let bind_buffer = std::mem::transmute::<*const c_void, BindBuffer>(address);
++        let mut unpack_buffer = i32::MIN;
++        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &mut unpack_buffer);
++        if unpack_buffer == i32::MIN {
++            return None;
++        }
++
++        let mut id = 0;
++        glGenTextures(1, &mut id);
++        if id == 0 {
++            return None;
++        }
++
++        let texture = UploadedTexture { id, context };
++        let mut previous_texture = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &mut previous_texture);
++        let _state = UploadState {
++            context,
++            texture: previous_texture as u32,
++            unpack_buffer: unpack_buffer as u32,
++            bind_buffer,
++            unpack: UNPACK_SETTINGS.map(|(parameter, _)| {
++                let mut value = 0;
++                glGetIntegerv(parameter, &mut value);
++                (parameter, value)
++            }),
++        };
++
++        glBindTexture(GL_TEXTURE_2D, id);
++        let mut bound_texture = 0;
++        glGetIntegerv(GL_TEXTURE_BINDING_2D, &mut bound_texture);
++        if bound_texture as u32 != id {
++            return None;
++        }
++
++        bind_buffer(GL_PIXEL_UNPACK_BUFFER, 0);
++        let mut bound_unpack_buffer = i32::MIN;
++        glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &mut bound_unpack_buffer);
++        if bound_unpack_buffer != 0 {
++            return None;
++        }
++        for (parameter, value) in UNPACK_SETTINGS {
++            glPixelStorei(parameter, value);
++            let mut actual = -1;
++            glGetIntegerv(parameter, &mut actual);
++            if actual != value {
++                return None;
++            }
++        }
++
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        glTexImage2D(
++            GL_TEXTURE_2D,
++            0,
++            GL_RGBA8,
++            width,
++            height,
++            0,
++            GL_BGRA,
++            GL_UNSIGNED_BYTE,
++            bgra.as_ptr().cast(),
++        );
++
++        // Validate the new level without clearing the compositor's GL error state.
++        for (parameter, expected) in [
++            (GL_TEXTURE_WIDTH, width),
++            (GL_TEXTURE_HEIGHT, height),
++            (GL_TEXTURE_INTERNAL_FORMAT, GL_RGBA8),
++        ] {
++            let mut actual = 0;
++            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, parameter, &mut actual);
++            if actual != expected {
++                return None;
++            }
++        }
++        Some(texture)
++    }
++}
+diff --git a/components/media/backends/gstreamer/render/interop/wgl.rs b/components/media/backends/gstreamer/render/interop/wgl.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..d7d7c2ab1eca749945f3354145244df8822707b0
+--- /dev/null
++++ b/components/media/backends/gstreamer/render/interop/wgl.rs
+@@ -0,0 +1,318 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Read a D3D11 texture through the current WGL context.
++
++use std::ffi::{CStr, c_char, c_void};
++use std::io;
++use std::mem::{self, ManuallyDrop};
++use std::ptr;
++
++use super::surface::Surface;
++
++type Handle = *mut c_void;
++type OpenDevice = unsafe extern "system" fn(*mut c_void) -> Handle;
++type CloseDevice = unsafe extern "system" fn(Handle) -> i32;
++type RegisterObject = unsafe extern "system" fn(Handle, *mut c_void, u32, u32, u32) -> Handle;
++type UnregisterObject = unsafe extern "system" fn(Handle, Handle) -> i32;
++type SetLock = unsafe extern "system" fn(Handle, i32, *mut Handle) -> i32;
++type GetExtensionsArb = unsafe extern "system" fn(Handle) -> *const c_char;
++type GetExtensionsExt = unsafe extern "system" fn() -> *const c_char;
++
++const WGL_ACCESS_READ_ONLY_NV: u32 = 0;
++const GL_TEXTURE_2D: u32 = 0x0DE1;
++const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
++const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
++const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
++const GL_TEXTURE_WRAP_S: u32 = 0x2802;
++const GL_TEXTURE_WRAP_T: u32 = 0x2803;
++const GL_LINEAR: i32 = 0x2601;
++const GL_CLAMP_TO_EDGE: i32 = 0x812F;
++
++#[link(name = "opengl32")]
++unsafe extern "system" {
++    fn wglGetCurrentContext() -> Handle;
++    fn wglGetCurrentDC() -> Handle;
++    fn wglGetProcAddress(name: *const c_char) -> *const c_void;
++    fn glGenTextures(count: i32, textures: *mut u32);
++    fn glDeleteTextures(count: i32, textures: *const u32);
++    fn glGetIntegerv(name: u32, value: *mut i32);
++    fn glBindTexture(target: u32, texture: u32);
++    fn glTexParameteri(target: u32, name: u32, value: i32);
++}
++
++struct Interop {
++    open_device: OpenDevice,
++    close_device: CloseDevice,
++    register_object: RegisterObject,
++    unregister_object: UnregisterObject,
++    lock_objects: SetLock,
++    unlock_objects: SetLock,
++}
++
++impl Interop {
++    fn load() -> Option<Self> {
++        // SAFETY: Each validated address was queried in the current WGL context and is
++        // converted to the corresponding signature declared in Khronos's wglext.h.
++        unsafe {
++            Some(Self {
++                open_device: mem::transmute::<*const c_void, OpenDevice>(extension_address(
++                    c"wglDXOpenDeviceNV",
++                )?),
++                close_device: mem::transmute::<*const c_void, CloseDevice>(extension_address(
++                    c"wglDXCloseDeviceNV",
++                )?),
++                register_object: mem::transmute::<*const c_void, RegisterObject>(
++                    extension_address(c"wglDXRegisterObjectNV")?,
++                ),
++                unregister_object: mem::transmute::<*const c_void, UnregisterObject>(
++                    extension_address(c"wglDXUnregisterObjectNV")?,
++                ),
++                lock_objects: mem::transmute::<*const c_void, SetLock>(extension_address(
++                    c"wglDXLockObjectsNV",
++                )?),
++                unlock_objects: mem::transmute::<*const c_void, SetLock>(extension_address(
++                    c"wglDXUnlockObjectsNV",
++                )?),
++            })
++        }
++    }
++}
++
++fn extension_address(name: &CStr) -> Option<*const c_void> {
++    // SAFETY: The name is NUL-terminated and remains readable through this call.
++    let address = unsafe { wglGetProcAddress(name.as_ptr()) };
++    match address as usize {
++        0 | 1 | 2 | 3 | usize::MAX => None,
++        _ => Some(address),
++    }
++}
++
++fn supports_d3d11_interop(dc: Handle) -> bool {
++    let mut extensions = ptr::null();
++    if let Some(address) = extension_address(c"wglGetExtensionsStringARB") {
++        // SAFETY: The validated address has the ARB extension query signature and
++        // dc is the device context currently selected into this thread's WGL context.
++        extensions = unsafe { mem::transmute::<*const c_void, GetExtensionsArb>(address)(dc) };
++    }
++    if extensions.is_null() {
++        let Some(address) = extension_address(c"wglGetExtensionsStringEXT") else {
++            return false;
++        };
++        // SAFETY: The validated address has the EXT extension query signature and
++        // the querying thread has a current WGL context.
++        extensions = unsafe { mem::transmute::<*const c_void, GetExtensionsExt>(address)() };
++    }
++    if extensions.is_null() {
++        return false;
++    }
++
++    // SAFETY: The extension query returned a non-null driver-owned NUL-terminated
++    // string for the current context, which remains current for this inspection.
++    let extensions = unsafe { CStr::from_ptr(extensions) }.to_bytes();
++    let mut tokens = extensions.split(|byte| byte.is_ascii_whitespace());
++    tokens.clone().any(|token| token == b"WGL_NV_DX_interop")
++        && tokens.any(|token| token == b"WGL_NV_DX_interop2")
++}
++
++/// A registered, read-only texture held by the WGL context that acquired it.
++///
++/// Keep that context current until this guard is dropped. The native handle fields
++/// make the guard thread-bound.
++pub(super) struct LockedTexture {
++    surface: ManuallyDrop<Surface>,
++    context: Handle,
++    interop: Interop,
++    device: Handle,
++    object: Handle,
++    id: u32,
++    locked: bool,
++}
++
++/// Import and lock a D3D11 surface in the current WGL context.
++pub(super) fn lock(surface: Surface) -> Option<LockedTexture> {
++    // SAFETY: These calls only query the WGL state of the calling thread.
++    let (context, dc) = unsafe { (wglGetCurrentContext(), wglGetCurrentDC()) };
++    if context.is_null() || dc.is_null() {
++        log::debug!("D3D11 video interop needs a current WGL context");
++        return None;
++    }
++    if !supports_d3d11_interop(dc) {
++        log::debug!("The current WGL context does not advertise WGL_NV_DX_interop2");
++        return None;
++    }
++    let Some(interop) = Interop::load() else {
++        log::debug!("The current WGL context is missing a required WGL_NV_DX_interop entry point");
++        return None;
++    };
++
++    let d3d_device = surface.device();
++    let d3d_texture = surface.texture();
++    if d3d_device.is_null() || d3d_texture.is_null() {
++        log::debug!("D3D11 video interop received an incomplete surface");
++        return None;
++    }
++    // SAFETY: The live Surface owns the D3D11 device and the extension was
++    // resolved for the calling thread's current WGL context.
++    let device = unsafe { (interop.open_device)(d3d_device) };
++    if device.is_null() {
++        log::debug!("wglDXOpenDeviceNV failed: {}", io::Error::last_os_error());
++        return None;
++    }
++    let mut texture = LockedTexture {
++        surface: ManuallyDrop::new(surface),
++        context,
++        interop,
++        device,
++        object: ptr::null_mut(),
++        id: 0,
++        locked: false,
++    };
++
++    // SAFETY: The WGL context is still current and id has room for one texture name.
++    unsafe { glGenTextures(1, &mut texture.id) };
++    if texture.id == 0 {
++        log::debug!("OpenGL could not allocate a texture name for D3D11 video interop");
++        return None;
++    }
++    // SAFETY: The WGL context and interop device are live, the surface owns the
++    // D3D11 texture, and id is a fresh GL texture name. Interop2 needs no share handle.
++    texture.object = unsafe {
++        (texture.interop.register_object)(
++            device,
++            d3d_texture,
++            texture.id,
++            GL_TEXTURE_2D,
++            WGL_ACCESS_READ_ONLY_NV,
++        )
++    };
++    if texture.object.is_null() {
++        log::debug!(
++            "wglDXRegisterObjectNV failed: {}",
++            io::Error::last_os_error()
++        );
++        return None;
++    }
++    let mut object = texture.object;
++    // SAFETY: The object is registered on this interop device and object
++    // points to the single handle described by count.
++    texture.locked = unsafe { (texture.interop.lock_objects)(device, 1, &mut object) } != 0;
++    if !texture.locked {
++        log::debug!("wglDXLockObjectsNV failed: {}", io::Error::last_os_error());
++        return None;
++    }
++    texture.configure_sampling().then_some(texture)
++}
++
++impl LockedTexture {
++    pub(super) fn id(&self) -> u32 {
++        self.id
++    }
++
++    pub(super) fn reusable(&self) -> Option<&Surface> {
++        // SAFETY: Query the current thread only. The associated WGL container
++        // holds its device and resource alive while unlocked.
++        (!self.locked && unsafe { wglGetCurrentContext() } == self.context).then_some(&self.surface)
++    }
++
++    pub(super) fn unlock(&mut self) -> bool {
++        // SAFETY: Only the registering WGL context can release this object.
++        if !self.locked || unsafe { wglGetCurrentContext() } != self.context {
++            return false;
++        }
++        let mut object = self.object;
++        // SAFETY: The GL consumer has finished using the texture. The extension
++        // synchronizes access before D3D may write into it again.
++        if unsafe { (self.interop.unlock_objects)(self.device, 1, &mut object) } == 0 {
++            return false;
++        }
++        self.locked = false;
++        true
++    }
++
++    pub(super) fn relock(&mut self) -> bool {
++        if self.reusable().is_none() {
++            return false;
++        }
++        let mut object = self.object;
++        // SAFETY: The registered texture belongs to this device, is unlocked,
++        // and the caller submitted its D3D writes before returning it to WGL.
++        self.locked = unsafe { (self.interop.lock_objects)(self.device, 1, &mut object) } != 0;
++        self.locked
++    }
++
++    fn configure_sampling(&self) -> bool {
++        let mut previous = 0;
++        let mut bound = 0;
++        // SAFETY: This is called immediately after locking the texture in the
++        // current context. Both query destinations have room for one GLint.
++        unsafe {
++            glGetIntegerv(GL_TEXTURE_BINDING_2D, &mut previous);
++            glBindTexture(GL_TEXTURE_2D, self.id);
++            glGetIntegerv(GL_TEXTURE_BINDING_2D, &mut bound);
++        }
++        if bound as u32 != self.id {
++            log::debug!("OpenGL could not bind the registered D3D11 video texture");
++            return false;
++        }
++        // SAFETY: The imported texture is locked and bound. These parameters set
++        // sampling state without writing D3D11 storage. Restore the caller's binding.
++        unsafe {
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++            glBindTexture(GL_TEXTURE_2D, previous as u32);
++        }
++        true
++    }
++
++    fn release(&self) -> bool {
++        // SAFETY: This call only queries the WGL state of the calling thread.
++        if unsafe { wglGetCurrentContext() } != self.context {
++            log::warn!("D3D11 video texture was dropped outside its WGL context");
++            return false;
++        }
++
++        let mut object = self.object;
++        // SAFETY: locked is only set after the live object is locked on this
++        // device; the pointer addresses a single object handle.
++        if self.locked && unsafe { (self.interop.unlock_objects)(self.device, 1, &mut object) } == 0
++        {
++            log::warn!(
++                "wglDXUnlockObjectsNV failed: {}",
++                io::Error::last_os_error()
++            );
++            return false;
++        }
++        // SAFETY: A non-null object is registered here and is now unlocked.
++        if !self.object.is_null()
++            && unsafe { (self.interop.unregister_object)(self.device, self.object) } == 0
++        {
++            log::warn!(
++                "wglDXUnregisterObjectNV failed: {}",
++                io::Error::last_os_error()
++            );
++            return false;
++        }
++        // SAFETY: id belongs to this context and has no remaining WGL association.
++        unsafe { glDeleteTextures(1, &self.id) };
++        // SAFETY: The interop device was opened successfully and has no registered objects.
++        if unsafe { (self.interop.close_device)(self.device) } == 0 {
++            log::warn!("wglDXCloseDeviceNV failed: {}", io::Error::last_os_error());
++            return false;
++        }
++        true
++    }
++}
++
++impl Drop for LockedTexture {
++    fn drop(&mut self) {
++        if self.release() {
++            // SAFETY: This is the sole owner of the Surface and its WGL handles
++            // have been released. Keep its COM references if cleanup fails.
++            unsafe { ManuallyDrop::drop(&mut self.surface) };
++        }
++    }
++}
 diff --git a/components/media/backends/ohos/lib.rs b/components/media/backends/ohos/lib.rs
 index 790c6192674e0ff1e991a12ddcafc9f513f0640e..ea72b7374869fbef82192f7d7522dcb761d4bac2 100644
 --- a/components/media/backends/ohos/lib.rs
@@ -2186,6 +3424,212 @@ index 790c6192674e0ff1e991a12ddcafc9f513f0640e..ea72b7374869fbef82192f7d7522dcb7
                  warn!("Stream Type currently not supported!");
              },
              StreamType::Seekable => (),
+diff --git a/components/media/media-thread/lib.rs b/components/media/media-thread/lib.rs
+index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..b45fe3fb4ead273465cc041a6491eb215ed9b772 100644
+--- a/components/media/media-thread/lib.rs
++++ b/components/media/media-thread/lib.rs
+@@ -6,6 +6,10 @@
+ #![allow(clippy::type_complexity)]
+ 
+ mod media_thread;
++#[cfg(windows)]
++mod native_video;
++#[cfg(windows)]
++pub use native_video::NativeVideoImage;
+ 
+ use std::sync::Mutex;
+ 
+@@ -144,6 +148,11 @@ impl WindowGLContext {
+     }
+ 
+     pub fn initialize_image_handler(external_image_handlers: &mut WebRenderExternalImageHandlers) {
++        #[cfg(windows)]
++        if std::env::var_os("WEBRUST2_D3D11_INTEROP").as_deref() == Some(std::ffi::OsStr::new("1")) {
++            native_video::install(external_image_handlers);
++            return;
++        }
+         if !pref!(media_glvideo_enabled) {
+             return;
+         }
+diff --git a/components/media/media-thread/native_video.rs b/components/media/media-thread/native_video.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4367dadeb0e1171c0efcd7e784b8cc7cd7a30a36
+--- /dev/null
++++ b/components/media/media-thread/native_video.rs
+@@ -0,0 +1,173 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! In-process D3D11 video presented by the current Windows WebRender context.
++//! There are no synchronous calls from WebRender back into the script thread.
++
++use std::collections::HashMap;
++use std::sync::{Arc, Mutex, Weak};
++
++use euclid::default::Size2D;
++use paint_api::{
++    ExternalImageSource, WebRenderExternalImageApi, WebRenderExternalImageHandlers,
++    WebRenderExternalImageIdManager, WebRenderImageHandlerType,
++};
++use servo_media::player::video::{NativeVideoLock, VideoFrame};
++use webrender_api::ExternalImageId;
++
++// This path is confined to the single-process, single-window media host.
++// A weak reference cannot keep a closed WebRender instance alive.
++static ACTIVE: Mutex<Weak<Registry>> = Mutex::new(Weak::new());
++
++struct Registry {
++    ids: WebRenderExternalImageIdManager,
++    frames: Mutex<HashMap<u64, Weak<Slot>>>,
++}
++
++struct Slot {
++    id: ExternalImageId,
++    registry: Arc<Registry>,
++    frame: Mutex<VideoFrame>,
++}
++
++impl Drop for Slot {
++    fn drop(&mut self) {
++        self.registry.frames.lock().unwrap().remove(&self.id.0);
++        self.registry.ids.clone().remove(&self.id);
++    }
++}
++
++pub struct NativeVideoImage(Arc<Slot>);
++
++impl NativeVideoImage {
++    pub fn new(frame: &VideoFrame) -> Option<Self> {
++        frame.native_surface()?;
++        let registry = ACTIVE.lock().unwrap().upgrade()?;
++        let id = registry
++            .ids
++            .clone()
++            .next_id(WebRenderImageHandlerType::Media);
++        let slot = Arc::new(Slot {
++            id,
++            registry,
++            frame: Mutex::new(frame.clone()),
++        });
++        slot.registry
++            .frames
++            .lock()
++            .unwrap()
++            .insert(id.0, Arc::downgrade(&slot));
++        Some(Self(slot))
++    }
++
++    pub fn replace(&self, frame: &VideoFrame) {
++        // Release the previous GStreamer sample after dropping the slot lock.
++        let old = std::mem::replace(&mut *self.0.frame.lock().unwrap(), frame.clone());
++        drop(old);
++    }
++
++    pub fn id(&self) -> ExternalImageId {
++        self.0.id
++    }
++}
++
++struct Locked {
++    texture: Box<dyn NativeVideoLock>,
++    // Retain the registration until the matching unlock, even if the page
++    // navigates or swaps dimensions while WebRender is drawing.
++    _slot: Arc<Slot>,
++    size: Size2D<i32>,
++    depth: u32,
++}
++
++struct IdleTexture {
++    id: u64,
++    size: Size2D<i32>,
++    native: Box<dyn std::any::Any>,
++}
++
++struct Handler {
++    registry: Arc<Registry>,
++    locked: HashMap<u64, Locked>,
++    // Device identity is checked by the backend. Never reserve more than
++    // three idle surfaces, even across resolution changes and ads.
++    idle: Vec<IdleTexture>,
++}
++
++impl Handler {
++    fn acquire(&mut self, id: u64) -> Option<(u32, Size2D<i32>)> {
++        if let Some(locked) = self.locked.get_mut(&id) {
++            locked.depth = locked.depth.checked_add(1)?;
++            return Some((locked.texture.name(), locked.size));
++        }
++        let slot = self.registry.frames.lock().unwrap().get(&id)?.upgrade()?;
++        let frame = slot.frame.lock().unwrap().clone();
++        let size = Size2D::new(frame.get_width(), frame.get_height());
++        let reuse = self
++            .idle
++            .iter()
++            .rposition(|item| item.id == id && item.size == size)
++            .or_else(|| self.idle.iter().rposition(|item| item.size == size))
++            .map(|index| self.idle.remove(index).native);
++        let texture = frame.native_surface()?.lock(reuse)?;
++        let name = texture.name();
++        self.locked.insert(
++            id,
++            Locked {
++                texture,
++                _slot: slot,
++                size,
++                depth: 1,
++            },
++        );
++        Some((name, size))
++    }
++}
++
++impl WebRenderExternalImageApi for Handler {
++    fn top_down(&self) -> bool {
++        true
++    }
++
++    fn lock(&mut self, id: u64) -> (ExternalImageSource<'_>, Size2D<i32>) {
++        match self.acquire(id) {
++            Some((name, size)) => (ExternalImageSource::NativeTexture(name), size),
++            None => (ExternalImageSource::Invalid, Size2D::zero()),
++        }
++    }
++
++    fn unlock(&mut self, id: u64) {
++        if let Some(lock) = self.locked.get_mut(&id) {
++            lock.depth -= 1;
++            if lock.depth == 0 {
++                if let Some(finished) = self.locked.remove(&id)
++                    && let Some(native) = finished.texture.recycle()
++                {
++                    if self.idle.len() >= 3 {
++                        self.idle.remove(0);
++                    }
++                    self.idle.push(IdleTexture {
++                        id,
++                        size: finished.size,
++                        native,
++                    });
++                }
++            }
++        }
++    }
++}
++
++pub(super) fn install(handlers: &mut WebRenderExternalImageHandlers) {
++    let registry = Arc::new(Registry {
++        ids: handlers.id_manager(),
++        frames: Mutex::new(HashMap::new()),
++    });
++    *ACTIVE.lock().unwrap() = Arc::downgrade(&registry);
++    let handler = Box::new(Handler {
++        registry,
++        locked: HashMap::new(),
++        idle: Vec::with_capacity(3),
++    });
++    handlers.set_handler(handler, WebRenderImageHandlerType::Media);
++}
 diff --git a/components/media/player/lib.rs b/components/media/player/lib.rs
 index 10eac6468648e2303f134bd8a90558b2994fcaf1..00f459403e836eb525f54712d201796837da24cf 100644
 --- a/components/media/player/lib.rs
@@ -2240,10 +3684,10 @@ index 10eac6468648e2303f134bd8a90558b2994fcaf1..00f459403e836eb525f54712d2017968
      fn paused(&self) -> bool;
 diff --git a/components/media/player/mse.rs b/components/media/player/mse.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4bde4d82aa25d528ab2fe52e19a02a8de7974829
+index 0000000000000000000000000000000000000000..def6226b38acef9e53860c9d775d495b71f2564e
 --- /dev/null
 +++ b/components/media/player/mse.rs
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,57 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -2252,6 +3696,9 @@ index 0000000000000000000000000000000000000000..4bde4d82aa25d528ab2fe52e19a02a8d
 +//! All times are in seconds. Buffer identifiers are unique per player, never reused.
 +
 +use std::ops::Range;
++
++/// Bound the synchronous BufferSource snapshot as well as native parser input.
++pub const MAX_APPEND: usize = 16 * 1024 * 1024;
 +
 +#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 +pub enum MseError {
@@ -2299,10 +3746,38 @@ index 0000000000000000000000000000000000000000..4bde4d82aa25d528ab2fe52e19a02a8d
 +    fn detach(&self);
 +}
 diff --git a/components/media/player/video.rs b/components/media/player/video.rs
-index 9fe31023fef2d0a45564df475dd58c84412bce10..e6a665d533729ff39eddc29fbc21ce5b3bf52610 100644
+index 9fe31023fef2d0a45564df475dd58c84412bce10..27c923d858d370f04593f4e84a4d2919dc58f8a1 100644
 --- a/components/media/player/video.rs
 +++ b/components/media/player/video.rs
-@@ -24,17 +24,21 @@ pub struct VideoFrame {
+@@ -12,6 +12,27 @@ pub enum VideoFrameData {
+     Raw(#[conditional_malloc_size_of] Arc<Vec<u8>>),
+     Texture(u32),
+     OESTexture(u32),
++    #[cfg(windows)]
++    Native(#[ignore_malloc_size_of = "GStreamer-owned GPU memory"] Arc<dyn NativeVideoSurface>),
++}
++
++/// A compositor lock owns the GL name until WebRender finishes reading it.
++/// Deliberately !Send at the trait-object boundary: unlock on the same context.
++#[cfg(windows)]
++pub trait NativeVideoLock {
++    fn name(&self) -> u32;
++    /// Release GPU ownership. Only fully unlocked, thread-local registrations
++    /// can return to this WebRender instance's bounded cache.
++    fn recycle(self: Box<Self>) -> Option<Box<dyn std::any::Any>> {
++        None
++    }
++}
++
++/// A BGRA frame retained on its native decoder or color converter device.
++#[cfg(windows)]
++pub trait NativeVideoSurface: Send + Sync {
++    fn lock(&self, idle: Option<Box<dyn std::any::Any>>) -> Option<Box<dyn NativeVideoLock>>;
++    fn readback(&self) -> Option<Arc<Vec<u8>>>;
+ }
+ 
+ pub trait Buffer: Send + Sync + MallocSizeOf {
+@@ -24,17 +45,67 @@ pub struct VideoFrame {
      height: i32,
      data: VideoFrameData,
      #[ignore_malloc_size_of = "Difficult"]
@@ -2323,6 +3798,52 @@ index 9fe31023fef2d0a45564df475dd58c84412bce10..e6a665d533729ff39eddc29fbc21ce5b
              data,
 -            _buffer: buffer,
 +            _buffer: retain_input.then_some(buffer),
++        })
++    }
++
++    #[cfg(windows)]
++    pub fn from_native(width: i32, height: i32, image: Arc<dyn NativeVideoSurface>) -> Self {
++        Self {
++            width,
++            height,
++            data: VideoFrameData::Native(image),
++            _buffer: None,
++        }
++    }
++
++    #[cfg(windows)]
++    pub fn native_surface(&self) -> Option<&dyn NativeVideoSurface> {
++        match &self.data {
++            VideoFrameData::Native(surface) => Some(surface.as_ref()),
++            _ => None,
++        }
++    }
++
++    pub fn is_native(&self) -> bool {
++        #[cfg(windows)]
++        return self.native_surface().is_some();
++        #[cfg(not(windows))]
++        false
++    }
++
++    /// Read GPU surfaces only when script asks for pixels (canvas, snapshots)
++    /// or the compositor cannot accept native images.
++    pub fn try_get_data(&self) -> Option<Arc<Vec<u8>>> {
++        match &self.data {
++            VideoFrameData::Raw(data) => Some(data.clone()),
++            #[cfg(windows)]
++            VideoFrameData::Native(surface) => surface.readback(),
++            _ => None,
++        }
++    }
++
++    #[cfg(windows)]
++    pub fn software_copy(&self) -> Option<Self> {
++        Some(Self {
++            width: self.width,
++            height: self.height,
++            data: VideoFrameData::Raw(self.try_get_data()?),
++            _buffer: None,
          })
      }
  
@@ -3387,7 +4908,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..200088e0136733b2dc41a4a1016f4ebe
              PlayerEvent::MetadataUpdated(ref metadata) => {
                  element.playback_metadata_updated(cx, metadata)
 diff --git a/components/script/dom/html/embedded_content/htmlvideoelement.rs b/components/script/dom/html/embedded_content/htmlvideoelement.rs
-index a74ab804123e40c8704b27373123f75f4fa84b3d..d4c24a60b788f224812031b65e222ad9c0fe536f 100644
+index a74ab804123e40c8704b27373123f75f4fa84b3d..86602de407fb9b399528e3e9cbd624540a33ecb2 100644
 --- a/components/script/dom/html/embedded_content/htmlvideoelement.rs
 +++ b/components/script/dom/html/embedded_content/htmlvideoelement.rs
 @@ -32,6 +32,7 @@ use style::attr::{AttrValue, LengthOrPercentageOrAuto};
@@ -3406,6 +4927,15 @@ index a74ab804123e40c8704b27373123f75f4fa84b3d..d4c24a60b788f224812031b65e222ad9
  use crate::event_loop::document_loader::{LoadBlocker, LoadType};
  use crate::fetch::fetch::RequestWithGlobalScope;
  use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+@@ -157,7 +159,7 @@ impl HTMLVideoElement {
+                         size.cast(),
+                         SnapshotPixelFormat::BGRA,
+                         alpha_mode,
+-                        frame.get_data().to_vec(),
++                        frame.try_get_data()?.to_vec(),
+                     ))
+                 } else {
+                     // XXX(victor): here we only have the GL texture ID.
 @@ -194,8 +196,8 @@ impl HTMLVideoElement {
              let mut planar_texture = self.planar_texture.borrow_mut();
              match planar_texture.as_ref() {
@@ -3430,6 +4960,237 @@ index a74ab804123e40c8704b27373123f75f4fa84b3d..d4c24a60b788f224812031b65e222ad9
 +
      // <https://html.spec.whatwg.org/multipage/#dom-video-width>
      make_dimension_uint_getter!(Width, "width");
+ 
+diff --git a/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs b/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
+index e549e7043f97a412c9f85e0c2c6febe6500bd468..20507ce00744c596699371ee3e4d38090d24b6ac 100644
+--- a/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
++++ b/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
+@@ -80,6 +80,9 @@ pub(crate) struct MediaFrameRenderer {
+     old_frame: Option<ImageKey>,
+     very_old_frame: Option<ImageKey>,
+     current_frame_holder: Option<FrameHolder>,
++    #[cfg(windows)]
++    #[ignore_malloc_size_of = "Native textures owned by the media backend"]
++    native_images: [Option<media::NativeVideoImage>; 3],
+     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
+     poster_frame: Option<MediaFrame>,
+ }
+@@ -100,10 +103,40 @@ impl MediaFrameRenderer {
+             old_frame: None,
+             very_old_frame: None,
+             current_frame_holder: None,
++            #[cfg(windows)]
++            native_images: [None, None, None],
+             poster_frame: None,
+         }
+     }
+ 
++    fn image_data(&self, frame: &VideoFrame) -> SerializableImageData {
++        #[cfg(windows)]
++        if let Some(image) = &self.native_images[0] {
++            return native_image_data(image);
++        }
++        self.glplayer_id
++            .read()
++            .unwrap()
++            .filter(|_| frame.is_gl_texture())
++            .map(|glplayer_id| {
++                let texture_target = if frame.is_external_oes() {
++                    ImageBufferKind::TextureExternal
++                } else {
++                    ImageBufferKind::Texture2D
++                };
++
++                SerializableImageData::External(ExternalImageData {
++                    id: ExternalImageId(glplayer_id),
++                    channel_index: 0,
++                    image_type: ExternalImageType::TextureHandle(texture_target),
++                    normalized_uvs: false,
++                })
++            })
++            .unwrap_or_else(|| {
++                SerializableImageData::Raw(GenericSharedMemory::from_arc_vec(frame.get_data()))
++            })
++    }
++
+     pub(crate) fn current_frame(&self) -> Option<MediaFrame> {
+         self.current_frame
+     }
+@@ -182,6 +215,10 @@ impl MediaFrameRenderer {
+         }
+ 
+         self.current_frame_holder = None;
++        #[cfg(windows)]
++        {
++            self.native_images = [None, None, None];
++        }
+ 
+         let mut updates = smallvec::smallvec![];
+ 
+@@ -214,6 +251,16 @@ impl MediaFrameRenderer {
+     }
+ }
+ 
++#[cfg(windows)]
++fn native_image_data(image: &media::NativeVideoImage) -> SerializableImageData {
++    SerializableImageData::External(ExternalImageData {
++        id: image.id(),
++        channel_index: 0,
++        image_type: ExternalImageType::TextureHandle(ImageBufferKind::Texture2D),
++        normalized_uvs: false,
++    })
++}
++
+ impl Drop for MediaFrameRenderer {
+     fn drop(&mut self) {
+         self.reset();
+@@ -222,8 +269,8 @@ impl Drop for MediaFrameRenderer {
+ 
+ impl VideoFrameRenderer for MediaFrameRenderer {
+     fn render(&mut self, frame: VideoFrame) {
+-        if self.player_id.is_none() ||
+-            (frame.is_gl_texture() && self.glplayer_id.read().unwrap().is_none())
++        if self.player_id.is_none()
++            || (frame.is_gl_texture() && self.glplayer_id.read().unwrap().is_none())
+         {
+             return;
+         }
+@@ -236,6 +283,36 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+             updates.push(ImageUpdate::DeleteImage(old_image_key));
+         }
+ 
++        // Keep the two retiring surface registrations alive along with their
++        // corresponding old image keys. Switching raw/texture storage needs
++        // a new key even when adaptive playback preserves resolution.
++        #[cfg(windows)]
++        let (frame, new_native) = {
++            self.native_images[2] = self.native_images[1].take();
++            if frame.is_native() {
++                let existing = self.current_frame.as_ref().is_some_and(|image| {
++                    image.width == frame.get_width() && image.height == frame.get_height()
++                }) && self.native_images[0].is_some();
++                if existing {
++                    (frame, None)
++                } else if let Some(image) = media::NativeVideoImage::new(&frame) {
++                    (frame, Some(image))
++                } else if let Some(software) = frame.software_copy() {
++                    (software, None)
++                } else {
++                    self.paint_api
++                        .update_images(self.webview_id.into(), updates);
++                    return;
++                }
++            } else {
++                (frame, None)
++            }
++        };
++        let compatible = self.current_frame_holder.as_ref().is_some_and(|holder| {
++            holder.1.is_native() == frame.is_native()
++                && holder.1.is_gl_texture() == frame.is_gl_texture()
++                && holder.1.is_external_oes() == frame.is_external_oes()
++        });
+         let descriptor = ImageDescriptor::new(
+             frame.get_width(),
+             frame.get_height(),
+@@ -245,10 +322,21 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+ 
+         match &mut self.current_frame {
+             Some(current_frame)
+-                if current_frame.width == frame.get_width() &&
+-                    current_frame.height == frame.get_height() =>
++                if compatible
++                    && current_frame.width == frame.get_width()
++                    && current_frame.height == frame.get_height() =>
+             {
+-                if !frame.is_gl_texture() {
++                #[cfg(windows)]
++                if let Some(image) = &self.native_images[0] {
++                    image.replace(&frame);
++                    updates.push(ImageUpdate::UpdateImage(
++                        current_frame.image_key,
++                        descriptor.clone(),
++                        native_image_data(image),
++                        None,
++                    ));
++                }
++                if !frame.is_gl_texture() && !frame.is_native() {
+                     updates.push(ImageUpdate::UpdateImage(
+                         current_frame.image_key,
+                         descriptor,
+@@ -281,31 +369,12 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+                 current_frame.width = frame.get_width();
+                 current_frame.height = frame.get_height();
+ 
+-                // FIXME: This code is duplicated below this branch
+-                let image_data = self
+-                    .glplayer_id
+-                    .read()
+-                    .unwrap()
+-                    .filter(|_| frame.is_gl_texture())
+-                    .map(|glplayer_id| {
+-                        let texture_target = if frame.is_external_oes() {
+-                            ImageBufferKind::TextureExternal
+-                        } else {
+-                            ImageBufferKind::Texture2D
+-                        };
+-
+-                        SerializableImageData::External(ExternalImageData {
+-                            id: ExternalImageId(glplayer_id),
+-                            channel_index: 0,
+-                            image_type: ExternalImageType::TextureHandle(texture_target),
+-                            normalized_uvs: false,
+-                        })
+-                    })
+-                    .unwrap_or_else(|| {
+-                        SerializableImageData::Raw(GenericSharedMemory::from_arc_vec(
+-                            frame.get_data(),
+-                        ))
+-                    });
++                #[cfg(windows)]
++                {
++                    self.native_images[1] = self.native_images[0].take();
++                    self.native_images[0] = new_native;
++                }
++                let image_data = self.image_data(&frame);
+ 
+                 self.current_frame_holder
+                     .get_or_insert_with(|| FrameHolder::new(frame.clone()))
+@@ -330,30 +399,12 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+                     height: frame.get_height(),
+                 });
+ 
+-                let image_data = self
+-                    .glplayer_id
+-                    .read()
+-                    .unwrap()
+-                    .filter(|_| frame.is_gl_texture())
+-                    .map(|glplayer_id| {
+-                        let texture_target = if frame.is_external_oes() {
+-                            ImageBufferKind::TextureExternal
+-                        } else {
+-                            ImageBufferKind::Texture2D
+-                        };
+-
+-                        SerializableImageData::External(ExternalImageData {
+-                            id: ExternalImageId(glplayer_id),
+-                            channel_index: 0,
+-                            image_type: ExternalImageType::TextureHandle(texture_target),
+-                            normalized_uvs: false,
+-                        })
+-                    })
+-                    .unwrap_or_else(|| {
+-                        SerializableImageData::Raw(GenericSharedMemory::from_arc_vec(
+-                            frame.get_data(),
+-                        ))
+-                    });
++                #[cfg(windows)]
++                {
++                    self.native_images[1] = self.native_images[0].take();
++                    self.native_images[0] = new_native;
++                }
++                let image_data = self.image_data(&frame);
+ 
+                 self.current_frame_holder = Some(FrameHolder::new(frame));
  
 diff --git a/components/script/dom/mediasource.rs b/components/script/dom/mediasource.rs
 new file mode 100644
@@ -3813,10 +5574,10 @@ index 3f66350b673c4b5edf0db16cfda464482ab76002..6ef7b81dc0ebb370faf7919d5803c483
  pub(crate) use self::wakelock::*;
 diff --git a/components/script/dom/msetypes.rs b/components/script/dom/msetypes.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b0e3d2d03445e1d42eb9b2863b7722d71bb2f635
+index 0000000000000000000000000000000000000000..662d52a1b6e8933be28a4f1d36a31f7fdba8b9d2
 --- /dev/null
 +++ b/components/script/dom/msetypes.rs
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,268 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -3877,6 +5638,7 @@ index 0000000000000000000000000000000000000000..b0e3d2d03445e1d42eb9b2863b7722d7
 +        ("audio/mp4" | "video/mp4", "mp4a.40.2")
 +        | ("audio/webm" | "video/webm", "opus" | "vorbis")
 +        | ("video/webm", "vp8" | "vp8.0" | "vp9" | "vp9.0") => true,
++        ("video/mp4" | "video/webm", codec) if codec.starts_with("av01.") => valid_av1(codec),
 +        ("video/mp4", codec) => valid_avc(codec),
 +        ("video/webm", codec) => valid_vp9(codec),
 +        _ => false,
@@ -3913,6 +5675,53 @@ index 0000000000000000000000000000000000000000..b0e3d2d03445e1d42eb9b2863b7722d7
 +                | "3d"
 +                | "3e"
 +        )
++}
++
++fn valid_av1(codec: &str) -> bool {
++    // AV1 ISOBMFF binding, section 5. Accept Main profile with 8- or 10-bit 4:2:0.
++    let fields: Vec<_> = codec.splitn(11, '.').collect();
++    let ["av01", "0", level_and_tier, "08" | "10", color @ ..] = fields.as_slice() else {
++        return false;
++    };
++    let Some((level, tier)) = level_and_tier.split_at_checked(2) else {
++        return false;
++    };
++    // AV1 Annex A defines these levels. High tier starts at level 4.0 (index 08).
++    if !matches!(
++        (level, tier),
++        ("00" | "01" | "04" | "05", "m")
++            | (
++                "08" | "09" | "12" | "13" | "14" | "15" | "16" | "17" | "18" | "19",
++                "m" | "h"
++            )
++    ) {
++        return false;
++    }
++
++    match color {
++        [] => true,
++        [
++            "0",
++            "110" | "111" | "112",
++            primaries,
++            transfer,
++            matrix,
++            "0" | "1",
++        ] => {
++            // Use AV1's assigned CICP values. Identity matrix requires 4:4:4.
++            matches!(av1_color_value(primaries), Some(1 | 2 | 4..=12 | 22))
++                && matches!(av1_color_value(transfer), Some(1 | 2 | 4..=18))
++                && matches!(av1_color_value(matrix), Some(1 | 2 | 4..=14))
++        },
++        _ => false,
++    }
++}
++
++fn av1_color_value(field: &str) -> Option<u8> {
++    if field.len() != 2 || !field.bytes().all(|b| b.is_ascii_digit()) {
++        return None;
++    }
++    field.parse().ok()
 +}
 +
 +fn valid_vp9(codec: &str) -> bool {
@@ -3968,6 +5777,22 @@ index 0000000000000000000000000000000000000000..b0e3d2d03445e1d42eb9b2863b7722d7
 +                "video/webm;codecs=\"vp09.00.41.08.01.01.01.01.00,opus\"",
 +                "video/webm;codecs=\"vp09.00.41.08.01.01.01.01.00,opus\"",
 +            ),
++            (
++                "video/mp4;codecs=av01.0.08M.08",
++                "video/mp4;codecs=\"av01.0.08m.08\"",
++            ),
++            (
++                " VIDEO/MP4; CODECS=\"AV01.0.08M.08.0.110.01.01.01.0, mp4a.40.2\" ",
++                "video/mp4;codecs=\"av01.0.08m.08.0.110.01.01.01.0,mp4a.40.2\"",
++            ),
++            (
++                "video/mp4;codecs=av01.0.08H.08.0.111.01.01.01.1",
++                "video/mp4;codecs=\"av01.0.08h.08.0.111.01.01.01.1\"",
++            ),
++            (
++                "video/webm;codecs=\"av01.0.04M.10.0.112.09.16.09.0, opus\"",
++                "video/webm;codecs=\"av01.0.04m.10.0.112.09.16.09.0,opus\"",
++            ),
 +        ] {
 +            assert_eq!(normalize_type(input).as_deref(), Some(expected), "{input}");
 +        }
@@ -3991,6 +5816,31 @@ index 0000000000000000000000000000000000000000..b0e3d2d03445e1d42eb9b2863b7722d7
 +            "video/webm;codecs=vp09.02.41.10",
 +            "video/webm;codecs=vp09.00.41.10",
 +            "video/webm;codecs=vp09.00.41.08.01",
++            "audio/mp4;codecs=av01.0.08M.08",
++            "audio/webm;codecs=av01.0.08M.08",
++            "video/mp4;codecs=av01",
++            "video/mp4;codecs=av01.1.08M.08",
++            "video/webm;codecs=av01.2.08M.10",
++            "video/mp4;codecs=av01.00.08M.08",
++            "video/mp4;codecs=av01.0.8M.08",
++            "video/mp4;codecs=av01.0.08X.08",
++            "video/mp4;codecs=av01.0.04H.08",
++            "video/mp4;codecs=av01.0.02M.08",
++            "video/mp4;codecs=av01.0.20M.08",
++            "video/mp4;codecs=av01.0.24M.08",
++            "video/mp4;codecs=av01.0.31M.08",
++            "video/mp4;codecs=av01.0.08M.12",
++            "video/mp4;codecs=av01.0.08M.8",
++            "video/mp4;codecs=av01.0.08M.08.0",
++            "video/mp4;codecs=av01.0.08M.08.1.110.01.01.01.0",
++            "video/mp4;codecs=av01.0.08M.08.0.000.01.01.01.0",
++            "video/mp4;codecs=av01.0.08M.08.0.100.01.01.01.0",
++            "video/mp4;codecs=av01.0.08M.08.0.113.01.01.01.0",
++            "video/mp4;codecs=av01.0.08M.08.0.110.03.01.01.0",
++            "video/mp4;codecs=av01.0.08M.08.0.110.01.19.01.0",
++            "video/mp4;codecs=av01.0.08M.08.0.110.01.13.00.1",
++            "video/mp4;codecs=av01.0.08M.08.0.110.01.01.01.00",
++            "video/mp4;codecs=av01.0.08M.08.0.110.01.01.01.0.0",
 +        ] {
 +            assert_eq!(normalize_type(input), None, "{input}");
 +        }
@@ -3998,10 +5848,10 @@ index 0000000000000000000000000000000000000000..b0e3d2d03445e1d42eb9b2863b7722d7
 +}
 diff --git a/components/script/dom/sourcebuffer.rs b/components/script/dom/sourcebuffer.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4cfb1f07fca7754c854a4ea06910eafd89521225
+index 0000000000000000000000000000000000000000..80cd79792a7d13949074f4f9b80ca63af4a1265b
 --- /dev/null
 +++ b/components/script/dom/sourcebuffer.rs
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,273 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -4011,7 +5861,7 @@ index 0000000000000000000000000000000000000000..4cfb1f07fca7754c854a4ea06910eafd
 +use dom_struct::dom_struct;
 +use js::context::JSContext;
 +use script_bindings::reflector::reflect_dom_object;
-+use servo_media::player::mse::MseOptions;
++use servo_media::player::mse::{MAX_APPEND, MseError, MseOptions};
 +use stylo_atoms::Atom;
 +
 +use crate::dom::bindings::buffer_source::get_buffer_source_copy;
@@ -4208,6 +6058,15 @@ index 0000000000000000000000000000000000000000..4cfb1f07fca7754c854a4ea06910eafd
 +        let source = self.idle_source()?;
 +        source.reopen()?;
 +        let backend = source.backend()?;
++        // Both WebIDL variants use u8 views. Check the submitted view, not
++        // its backing buffer, before allocating a potentially large snapshot.
++        let len = match &data {
++            ArrayBufferViewOrArrayBuffer::ArrayBufferView(view) => view.len(),
++            ArrayBufferViewOrArrayBuffer::ArrayBuffer(buffer) => buffer.len(),
++        };
++        if len > MAX_APPEND {
++            return Err(mse_error(MseError::QuotaExceeded));
++        }
 +        // Copy precisely the supplied view before returning control to JavaScript.
 +        let bytes = get_buffer_source_copy((&data).into());
 +        let has_data = !bytes.is_empty();
@@ -4484,6 +6343,25 @@ index 0000000000000000000000000000000000000000..03030b8d38b0074b16c11ad8b93d9b1c
 +        self.dropped
 +    }
 +}
+diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
+index df0f992f4e599b915b1371467c0a3ff9586497bc..ff17f7db1dcaa74f36aacb653115f8c97b51abec 100644
+--- a/components/script/runtime/script_runtime.rs
++++ b/components/script/runtime/script_runtime.rs
+@@ -850,6 +850,14 @@ impl Runtime {
+             if let Some(val) = in_range(pref!(js_mem_gc_malloc_threshold_base_mb), 0, 10_000) {
+                 JS_SetGCParameter(cx, JSGCParamKey::JSGC_MALLOC_THRESHOLD_BASE, val as u32);
+             }
++            let max_nursery_mb = pref!(js_mem_gc_max_nursery_mb);
++            if (1..=128).contains(&max_nursery_mb) {
++                JS_SetGCParameter(
++                    cx,
++                    JSGCParamKey::JSGC_MAX_NURSERY_BYTES,
++                    max_nursery_mb as u32 * 1024 * 1024,
++                );
++            }
+             if let Some(val) = in_range(pref!(js_mem_gc_urgent_threshold_mb), 0, 10_000) {
+                 JS_SetGCParameter(cx, JSGCParamKey::JSGC_URGENT_THRESHOLD_MB, val as u32);
+             }
 diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
 index 8c9c17aa7a7ed6c0ef439b525be81c915c492713..beeee9de33d9bcc8edb07c4e54034dc34f5f0620 100644
 --- a/components/script_bindings/codegen/Bindings.conf
@@ -4679,3 +6557,79 @@ index 702b156d6644e3f5067a4664a9a1f843d4ebd1ce..e39410fbb64b82b40a67eb434a58c496
  
              if cfg!(target_os = "macos") {
                  plugin_dir.push("lib");
+diff --git a/components/shared/paint/lib.rs b/components/shared/paint/lib.rs
+index 7f63ee4bffaef1b855b983233369036c640bfa89..30c5e28f72a5adbb3c0169177eb8780aeb951239 100644
+--- a/components/shared/paint/lib.rs
++++ b/components/shared/paint/lib.rs
+@@ -551,6 +551,12 @@ impl PainterSurfmanDetailsMap {
+ /// This trait is used to notify lock/unlock messages and get the
+ /// required info that WR needs.
+ pub trait WebRenderExternalImageApi {
++    /// Native D3D11 images have their first scanline at the top. Other GL
++    /// sources keep the established bottom-left texture coordinate mapping.
++    fn top_down(&self) -> bool {
++        false
++    }
++
+     fn lock(&mut self, id: u64) -> (ExternalImageSource<'_>, UntypedSize2D<i32>);
+     fn unlock(&mut self, id: u64);
+ }
+@@ -647,10 +653,14 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
+         _channel_index: u8,
+         _is_composited: bool,
+     ) -> ExternalImage<'_> {
+-        let handler_type = self
+-            .id_manager()
+-            .get(&key)
+-            .expect("Tried to get unknown external image");
++        // A queued scene can still refer to an external image retired by
++        // navigation or a decoder format switch.
++        let Some(handler_type) = self.id_manager().get(&key) else {
++            return ExternalImage {
++                uv: TexelRect::new(0.0, 0.0, 0.0, 0.0),
++                source: ExternalImageSource::Invalid,
++            };
++        };
+         match handler_type {
+             WebRenderImageHandlerType::WebGl => {
+                 let (source, size) = self.webgl_handler.as_mut().unwrap().lock(key.0);
+@@ -664,15 +674,17 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
+                 }
+             },
+             WebRenderImageHandlerType::Media => {
+-                let (source, size) = self.media_handler.as_mut().unwrap().lock(key.0);
+-                let texture_id = match source {
+-                    ExternalImageSource::NativeTexture(b) => b,
+-                    _ => panic!("Wrong type"),
++                let handler = self.media_handler.as_mut().unwrap();
++                let top_down = handler.top_down();
++                let (source, size) = handler.lock(key.0);
++                let width = size.width as f32;
++                let height = size.height as f32;
++                let uv = if top_down {
++                    TexelRect::new(0.0, 0.0, width, height)
++                } else {
++                    TexelRect::new(0.0, height, width, 0.0)
+                 };
+-                ExternalImage {
+-                    uv: TexelRect::new(0.0, size.height as f32, size.width as f32, 0.0),
+-                    source: ExternalImageSource::NativeTexture(texture_id),
+-                }
++                ExternalImage { uv, source }
+             },
+             WebRenderImageHandlerType::WebGpu => {
+                 let (source, size) = self.webgpu_handler.as_mut().unwrap().lock(key.0);
+@@ -687,10 +699,9 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
+     /// Unlock the external image. The WR should not read the image
+     /// content after this call.
+     fn unlock(&mut self, key: ExternalImageId, _channel_index: u8) {
+-        let handler_type = self
+-            .id_manager()
+-            .get(&key)
+-            .expect("Tried to get unknown external image");
++        let Some(handler_type) = self.id_manager().get(&key) else {
++            return;
++        };
+         match handler_type {
+             WebRenderImageHandlerType::WebGl => self.webgl_handler.as_mut().unwrap().unlock(key.0),
+             WebRenderImageHandlerType::Media => self.media_handler.as_mut().unwrap().unlock(key.0),

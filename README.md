@@ -2,7 +2,7 @@
 
 ## Native YouTube and Twitch playback on Windows
 
-[WebRust2 MSE](mse/README.md) embeds a patched Servo engine in a Rust window and connects MediaSource to GStreamer. It uses each site's official player. Short Windows runs showed VP9 hardware decoding on YouTube and H.264 hardware decoding on Twitch. The host never starts WebView2. This is an unsandboxed experiment for public test media only. Avoid sign-ins, private links and sensitive data.
+[WebRust2 MSE](mse/README.md) embeds a patched Servo engine in a Rust window and connects MediaSource to GStreamer. It uses each site's official player. Short Windows runs showed AV1 and VP9 hardware decoding on YouTube and H.264 hardware decoding on Twitch. On a Radeon RX 9070 XT the host also presented video through reusable D3D11 textures. The host never starts WebView2. This is an unsandboxed experiment for public test media only. Avoid sign-ins, private links and sensitive data.
 
 After [installing the Windows package](mse/package/INSTALL.md), try a public video or channel. Use the provider's Play control if playback does not start.
 
@@ -20,7 +20,7 @@ After [installing the Windows package](mse/package/INSTALL.md), try a public vid
 
 ## WebView2 compatibility player
 
-[Download WebRust2 Player](https://github.com/FahadArfin/WebRust2/releases/tag/player-v0.1.0) or use the same media library in [Astra 0.1.14](https://github.com/FahadArfin/Astra-Browser). The standalone player starts one WebView2 window, requests the D3D11 graphics path and skips the Astra shell and Servo. Microsoft Edge WebView2 Evergreen is required.
+[Download WebRust2 Player](https://github.com/FahadArfin/WebRust2/releases/tag/player-v0.1.0) or use the same media library in [Astra Browser](https://github.com/FahadArfin/Astra-Browser). The standalone player starts one WebView2 window, requests the D3D11 graphics path and skips the Astra shell and Servo. Microsoft Edge WebView2 Evergreen is required.
 
 ~~~powershell
 ./webrust2-player.exe https://www.twitch.tv/crittervision

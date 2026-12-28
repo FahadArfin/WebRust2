@@ -7106,6 +7106,7 @@ dependencies = [
  "servo-media-traits",
  "servo-media-webrtc",
  "url",
+ "winapi",
 ]
 
 [[package]]

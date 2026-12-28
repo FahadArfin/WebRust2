@@ -8,9 +8,9 @@ on:
         default: false
   push:
     branches: [main]
-    paths: ["mse/**", "media/**", "native/src/**", "native/build.rs", ".github/workflows/mse.yml"]
+    paths: ["mse/**", "media/**", "native/src/**", "native/build.rs", "native/segment-heap.manifest", ".github/workflows/mse.yml"]
   pull_request:
-    paths: ["mse/**", "media/**", "native/src/**", "native/build.rs", ".github/workflows/mse.yml"]
+    paths: ["mse/**", "media/**", "native/src/**", "native/build.rs", "native/segment-heap.manifest", ".github/workflows/mse.yml"]
 permissions:
   contents: read
 concurrency:
@@ -27,6 +27,7 @@ jobs:
       CARGO_TARGET_DIR: D:\wr2
       CARGO_BUILD_JOBS: 3
       CARGO_INCREMENTAL: 0
+      WEBRUST2_SEGMENT_HEAP: "1"
       CARGO_TERM_COLOR: never
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
     defaults:
@@ -109,6 +110,9 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -X utf8 notices/collect.py @options --check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Package the verified host and corresponding source
+        if: env.PROFILE == 'release'
+        run: |
           $options = @{
             Executable = 'D:\app\webrust2-mse.exe'
             MseLibrary = 'D:\gst-out\gstmse-1.0-0.dll'
@@ -116,8 +120,15 @@ jobs:
             MseSource = 'D:\gst-out\gstmse-source.zip'
             PlaySource = 'D:\gst-out\gstplay-source.zip'
           }
-          foreach ($key in @($options.Keys)) {
-            $options["$($key)Sha256"] = (Get-FileHash -LiteralPath $options[$key]).Hash
+          $pinNames = @{
+            Executable = 'ExecutableSha256'
+            MseLibrary = 'MseSha256'
+            PlayLibrary = 'PlaySha256'
+            MseSource = 'MseSourceSha256'
+            PlaySource = 'PlaySourceSha256'
+          }
+          foreach ($key in $pinNames.Keys) {
+            $options[$pinNames[$key]] = (Get-FileHash -LiteralPath $options[$key]).Hash
           }
           ./package/build.ps1 @options -NoticesDirectory D:\notices -Output D:\bundle\WebRust2-MSE-windows-x64.zip
       - name: Archive the verified installer inputs and source
