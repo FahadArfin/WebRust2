@@ -4,12 +4,27 @@
 
 [WebRust2 MSE](mse/README.md) embeds a patched Servo engine in a Rust window and connects MediaSource to GStreamer. It uses each site's official player. Short Windows runs showed AV1 and VP9 hardware decoding on YouTube and H.264 hardware decoding on Twitch. On a Radeon RX 9070 XT the host also presented video through reusable D3D11 textures. The Windows streaming build uses ANGLE for D3D11 compositing, with compact JavaScript enabled for the focused player. The host never starts WebView2. This is an unsandboxed experiment for public test media only. Avoid sign-ins, private links and sensitive data.
 
-After [installing the Windows package](mse/package/INSTALL.md), try a public video or channel. Use the provider's Play control if playback does not start.
+**[Download WebRust2 MSE 0.1.0 for Windows x64](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.0)** and follow the [verification and installation instructions](mse/package/INSTALL.md). Open a public video or channel from the installed folder. Use the provider's Play control if playback does not start.
 
 ~~~powershell
 ./webrust2-mse.exe --lightweight 'https://www.youtube.com/watch?v=8aGhZQkoFbQ'
 ./webrust2-mse.exe --lightweight 'https://www.twitch.tv/crittervision'
 ~~~
+
+Press **F8** to show memory readings in the title bar. Press it again to turn off the monitor. Sampling pauses while the window is minimized.
+
+### What changed on a Radeon RX 9070 XT
+
+On this Windows 11 system the largest measured change came from switching Servo composition from WGL to ANGLE on D3D11. Both builds already had D3D11 video decoding and a GPU presentation bridge. The release also uses smaller JavaScript nurseries for focused players.
+
+| Official player | Earlier WGL private RAM | Release private RAM | Release private commit | Dedicated VRAM | Shared GPU memory |
+|---|---:|---:|---:|---:|---:|
+| YouTube, 720p AV1 | 393.7 | 204.1 | 509.0 | 276.2 | 6.8 |
+| Twitch, 1080p H.264 | 637.9 | 325.4 | 605.7 | 255.2 | 13.8 |
+
+Values are MiB. Each [earlier build](https://github.com/FahadArfin/WebRust2/actions/runs/52231728218) and [release](https://github.com/FahadArfin/WebRust2/actions/runs/52240802523) ran the links above on an isolated Windows desktop. Each figure is the median of three one-second samples during video playback. The release reported zero dropped frames, zero video-surface readbacks and no detected Chromium process. The bridge still makes copies between GPU textures. The sites chose matching resolutions and codecs, but the live content changed. These short comparisons do not predict long sessions. Memory counters can overlap and should not be added.
+
+### Other hosts
 
 | Windows host | Engine and purpose |
 | --- | --- |
