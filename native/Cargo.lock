@@ -8422,7 +8422,6 @@ dependencies = [
  "euclid",
  "rustls",
  "servo",
- "surfman",
  "url",
  "winit",
 ]

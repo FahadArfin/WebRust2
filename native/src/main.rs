@@ -6,7 +6,14 @@ mod input;
 
 // Export the discrete-GPU hints that surfman checks on hybrid Windows PCs.
 // Windows and the driver still determine which adapter is actually used.
-surfman::declare_surfman!();
+// lld discards the macro's .drectve section, so pass the export
+// arguments via Cargo and retain only the two actual data symbols here.
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+pub static mut NvOptimusEnablement: u32 = 1;
+#[cfg(target_os = "windows")]
+#[unsafe(no_mangle)]
+pub static mut AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 use std::error::Error;
 use std::rc::Rc;
