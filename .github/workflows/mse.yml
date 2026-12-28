@@ -14,7 +14,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: mse-angle-${{ github.ref }}
+  group: mse-angle-${{ github.ref }}-${{ (github.event_name == 'push' || inputs.release) && 'release' || 'dev' }}
   cancel-in-progress: true
 
 jobs:
@@ -22,8 +22,8 @@ jobs:
     runs-on: windows-2022
     timeout-minutes: 90
     env:
-      PROFILE: ${{ github.event_name == 'workflow_dispatch' && inputs.release && 'release' || 'dev' }}
-      PROFILE_DIR: ${{ github.event_name == 'workflow_dispatch' && inputs.release && 'release' || 'debug' }}
+      PROFILE: ${{ (github.event_name == 'push' || inputs.release) && 'release' || 'dev' }}
+      PROFILE_DIR: ${{ (github.event_name == 'push' || inputs.release) && 'release' || 'debug' }}
       CARGO_TARGET_DIR: D:\wr2
       CARGO_BUILD_JOBS: 3
       CARGO_INCREMENTAL: 0
@@ -73,18 +73,28 @@ jobs:
           key: mse-v3-angle-msvc-1.101.0-${{ env.PROFILE }}-${{ hashFiles('mse/Cargo.lock', 'mse/.cargo/config.toml') }}-${{ github.sha }}
           restore-keys: |
             mse-v3-angle-msvc-1.101.0-${{ env.PROFILE }}-${{ hashFiles('mse/Cargo.lock', 'mse/.cargo/config.toml') }}-
-      - name: Compile the patched Servo engine and Rust host
+            mse-v3-angle-msvc-1.101.0-${{ env.PROFILE }}-
+      - name: Compile Servo, the native host and its tests together
         id: build
         run: |
           ./sdk/activate.ps1 -Destination D:\sdk
-          # Cargo reports OUT_DIR for the build scripts used by this invocation, even when cached.
-          $buildScripts = @(cargo +1.101.0 build --profile $env:PROFILE --locked --features angle --message-format=json-render-diagnostics |
+          # Keep a single library search path throughout compilation. Add ANGLE only when executing built artifacts.
+          $buildScripts = @(cargo +1.101.0 build --profile $env:PROFILE --locked --bins --tests --features angle --message-format=json-render-diagnostics |
             ForEach-Object {
-              if ($_ -match '"reason"\s*:\s*"build-script-executed"') {
+              if ($_ -match '"reason"\s*:\s*"build-script-executed"' -or
+                  ($_ -match '"reason"\s*:\s*"compiler-artifact"' -and $_ -match '"name"\s*:\s*"webrust2-mse"')) {
                 $_ | ConvertFrom-Json
               }
             })
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          $tests = @($buildScripts | Where-Object {
+            $_.reason -ceq 'compiler-artifact' -and $_.target.name -ceq 'webrust2-mse' -and $_.profile.test -and $_.executable
+          })
+          if ($tests.Count -ne 1 -or !(Test-Path -LiteralPath $tests[0].executable -PathType Leaf)) {
+            throw 'Expected one built MSE host test binary.'
+          }
+          "HOST_TESTS=$($tests[0].executable)" >> $env:GITHUB_ENV
 
           $angle = @($buildScripts | Where-Object package_id -CEQ 'registry+https://github.com/rust-lang/crates.io-index#mozangle@0.7.1')
           if ($angle.Count -ne 1 -or !$angle[0].out_dir) {
@@ -107,16 +117,24 @@ jobs:
             "MOZJS_ARCHIVE=$archive" >> $env:GITHUB_ENV
           }
       - name: Check host arguments and input handling
+        timeout-minutes: 2
         run: |
           ./sdk/activate.ps1 -Destination D:\sdk
           $env:Path = "$env:ANGLE_OUT_DIR;$env:Path"
-          cargo +1.101.0 test --profile $env:PROFILE --locked --features angle
+          & $env:HOST_TESTS
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Stage the private runtime and ANGLE DLLs
+        timeout-minutes: 3
+        run: |
+          ./sdk/activate.ps1 -Destination D:\sdk
           ./runtime.ps1 -Sdk D:\sdk -MseLibrary D:\gst-out\gstmse-1.0-0.dll -PlayLibrary D:\gst-out\gstplay-1.0-0.dll -Destination D:\app
           Copy-Item "D:\wr2\$env:PROFILE_DIR\webrust2-mse.exe" D:\app\
           foreach ($name in @('libGLESv2.dll', 'libEGL.dll')) {
             [IO.File]::Copy((Join-Path $env:ANGLE_OUT_DIR $name), (Join-Path 'D:\app' $name), $false)
           }
+      - name: Reject unsafe URL schemes in the staged executable
+        timeout-minutes: 1
+        run: |
           & D:\app\webrust2-mse.exe 'file:///invalid'
           if ($LASTEXITCODE -ne 2) { throw "Expected URL rejection" }
           exit 0

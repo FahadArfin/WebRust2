@@ -67,7 +67,7 @@ index 8a5c43a40df0cab049bee642c4a232a5df5d0271..94c19112ee247e33dc2d0d635e7241b5
              .add_many([&appsrc, &resample, &convert, &sink])
              .map_err(|error| AudioSinkError::Backend(error.to_string()))?;
 diff --git a/components/media/backends/gstreamer/lib.rs b/components/media/backends/gstreamer/lib.rs
-index e72c84e89cfe9f115dc77d776b0ae29728c94c59..26f88745d11118f354bc3754e1ebe4797f59ccc8 100644
+index e72c84e89cfe9f115dc77d776b0ae29728c94c59..555e6e2fe135f7c8c8e0a127d64d9b934e329a53 100644
 --- a/components/media/backends/gstreamer/lib.rs
 +++ b/components/media/backends/gstreamer/lib.rs
 @@ -10,6 +10,8 @@ mod device_monitor;
@@ -79,7 +79,7 @@ index e72c84e89cfe9f115dc77d776b0ae29728c94c59..26f88745d11118f354bc3754e1ebe479
  pub mod player;
  mod registry_scanner;
  mod render;
-@@ -283,6 +285,10 @@ impl Backend for GStreamerBackend {
+@@ -283,10 +285,24 @@ impl Backend for GStreamerBackend {
          media_capture::create_videoinput_stream(set)
      }
  
@@ -90,6 +90,21 @@ index e72c84e89cfe9f115dc77d776b0ae29728c94c59..26f88745d11118f354bc3754e1ebe479
      fn can_play_type(&self, media_type: &str) -> SupportsMediaType {
          if let Ok(mime) = media_type.parse::<Mime>() {
              let mime_type = format!("{}/{}", mime.type_, mime.subtype);
+-            let codecs = match mime.get_parameter("codecs") {
++            let codecs = mime.get_parameter("codecs");
++            if let Some(codecs) = codecs
++                && let Some(supported) = mse::supports_profiled_file_codecs(&mime_type, codecs)
++            {
++                return if supported {
++                    SupportsMediaType::Probably
++                } else {
++                    SupportsMediaType::No
++                };
++            }
++            let codecs = match codecs {
+                 Some(codecs) => codecs.split(',').map(|codec| codec.trim()).collect(),
+                 None => vec![],
+             };
 diff --git a/components/media/backends/gstreamer/mse/buffer.rs b/components/media/backends/gstreamer/mse/buffer.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..b19e803947c551f680f43eea584e821442b45108
@@ -484,10 +499,10 @@ index 0000000000000000000000000000000000000000..331fbb4ac80d34e2f0985167e3ce6934
 +}
 diff --git a/components/media/backends/gstreamer/mse/mod.rs b/components/media/backends/gstreamer/mse/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4b75cd1f1a71aabd9e7fd7ca84e0c6cc95e2d1ec
+index 0000000000000000000000000000000000000000..aaa2bf08ad80961d7188ccdec82008e4711cdce3
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse/mod.rs
-@@ -0,0 +1,586 @@
+@@ -0,0 +1,640 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -511,7 +526,9 @@ index 0000000000000000000000000000000000000000..4b75cd1f1a71aabd9e7fd7ca84e0c6cc
 +use gstreamer::prelude::*;
 +use servo_base::generic_channel::GenericCallback;
 +use servo_media_player::PlayerEvent;
-+use servo_media_player::mse::{MAX_APPEND, MediaSourceBackend, MseEnd, MseError, MseOptions};
++use servo_media_player::mse::{
++    MAX_APPEND, MediaSourceBackend, MseEnd, MseError, MseOptions, av1_bit_depth,
++};
 +
 +use self::updates::Updates;
 +use crate::registry_scanner::GSTREAMER_REGISTRY_SCANNER;
@@ -564,7 +581,9 @@ index 0000000000000000000000000000000000000000..4b75cd1f1a71aabd9e7fd7ca84e0c6cc
 +        list.split(',')
 +            .map(|codec| {
 +                let codec = codec.trim();
-+                if codec.starts_with("vp09.00.") {
++                if codec_is(codec, "vp09")
++                    && vp9_parameters(codec).is_some_and(|(profile, ..)| profile == "0")
++                {
 +                    "vp9"
 +                } else {
 +                    codec
@@ -572,13 +591,6 @@ index 0000000000000000000000000000000000000000..4b75cd1f1a71aabd9e7fd7ca84e0c6cc
 +            })
 +            .collect()
 +    });
-+    if codecs
-+        .iter()
-+        .filter(|codec| codec.starts_with("av01."))
-+        .any(|codec| container != "video/mp4" || !supports_av1(codec))
-+    {
-+        return false;
-+    }
 +    if codecs.iter().any(|codec| matches!(*codec, "vp9" | "vp9.0")) {
 +        let caps = gstreamer::Caps::builder("video/x-vp9")
 +            .field("profile", "0")
@@ -594,8 +606,57 @@ index 0000000000000000000000000000000000000000..4b75cd1f1a71aabd9e7fd7ca84e0c6cc
 +            return false;
 +        }
 +    }
-+    GSTREAMER_REGISTRY_SCANNER.are_all_codecs_supported(&codecs)
-+        && native::supports_type(media_type)
++    codecs.iter().all(|codec| {
++        if codec_is(codec, "av01") {
++            container == "video/mp4" && supports_av1(codec)
++        } else {
++            GSTREAMER_REGISTRY_SCANNER.is_codec_supported(codec)
++        }
++    }) && native::supports_type(media_type)
++}
++
++fn codec_is(codec: &str, identifier: &str) -> bool {
++    codec
++        .split_once('.')
++        .map_or(codec, |(name, _)| name)
++        .eq_ignore_ascii_case(identifier)
++}
++
++// Ordinary playback needs a loadable file demuxer and decoder. The same
++// decoder caps apply here without requiring the native MediaSource API.
++pub(super) fn supports_profiled_file_codecs(container: &str, codecs: &str) -> Option<bool> {
++    let codecs_list = || codecs.split(',').map(str::trim_ascii);
++    if !codecs_list().any(|codec| codec_is(codec, "vp09") || codec_is(codec, "av01")) {
++        return None;
++    }
++
++    let caps = match container {
++        "video/webm" => return Some(supports_webm(container, Some(codecs))),
++        "video/mp4" | "video/x-m4v" => gstreamer::Caps::builder("video/quicktime")
++            .field("variant", "iso")
++            .build(),
++        "video/x-matroska" => gstreamer::Caps::builder(container).build(),
++        _ => return Some(false),
++    };
++    Some(
++        has_loadable_demuxer(&caps)
++            && codecs_list().all(|codec| {
++                if codec_is(codec, "av01") {
++                    supports_av1(codec)
++                } else {
++                    GSTREAMER_REGISTRY_SCANNER.is_codec_supported(codec)
++                }
++            }),
++    )
++}
++
++fn has_loadable_demuxer(caps: &gstreamer::Caps) -> bool {
++    gstreamer::ElementFactory::factories_with_type(
++        gstreamer::ElementFactoryType::DEMUXER,
++        gstreamer::Rank::MARGINAL,
++    )
++    .iter()
++    .any(|factory| factory.can_sink_any_caps(caps) && factory.load().is_ok())
 +}
 +
 +fn supports_webm(container: &str, codecs: Option<&str>) -> bool {
@@ -603,10 +664,7 @@ index 0000000000000000000000000000000000000000..4b75cd1f1a71aabd9e7fd7ca84e0c6cc
 +
 +    let is_video = container == "video/webm";
 +    let container_caps = gstreamer::Caps::builder(container).build();
-+    if !gstreamer::ElementFactory::factories_with_type(Factory::DEMUXER, gstreamer::Rank::MARGINAL)
-+        .iter()
-+        .any(|factory| factory.can_sink_any_caps(&container_caps) && factory.load().is_ok())
-+    {
++    if !has_loadable_demuxer(&container_caps) {
 +        return false;
 +    }
 +
@@ -616,7 +674,7 @@ index 0000000000000000000000000000000000000000..4b75cd1f1a71aabd9e7fd7ca84e0c6cc
 +            "opus" | "x-opus" => (Factory::MEDIA_AUDIO, "audio/x-opus"),
 +            "vorbis" | "x-vorbis" => (Factory::MEDIA_AUDIO, "audio/x-vorbis"),
 +            "vp8" | "vp8.0" | "x-vp8" if is_video => (Factory::MEDIA_VIDEO, "video/x-vp8"),
-+            _ if is_video && codec.starts_with("av01.") => return supports_av1(codec),
++            _ if is_video && codec_is(codec, "av01") => return supports_av1(codec),
 +            _ if is_video => return supports_webm_vp9(codec),
 +            _ => return false,
 +        };
@@ -629,25 +687,24 @@ index 0000000000000000000000000000000000000000..4b75cd1f1a71aabd9e7fd7ca84e0c6cc
 +        .any(|factory| factory.can_sink_any_caps(&caps) && factory.load().is_ok())
 +    };
 +    match codecs {
-+        Some(list) => list.split(',').all(|codec| supports_codec(codec.trim())),
++        Some(list) => list.split(',').all(|codec| supports_codec(codec.trim_ascii())),
 +        None if is_video => supports_codec("vp8") || supports_codec("vp9"),
 +        None => supports_codec("opus") || supports_codec("vorbis"),
 +    }
 +}
 +
-+// The DOM has already validated the complete codecs string. The parser and
-+// a loadable decoder must agree on the requested profile, alignment and bit
-+// depth. A generic AV1 registration alone does not establish 10-bit support.
++// The parser and a loadable decoder must agree on the requested profile,
++// alignment and bit depth after checking the complete AV1 declaration.
 +fn supports_av1(codec: &str) -> bool {
 +    use gstreamer::ElementFactoryType as Factory;
-+    let mut fields = codec.split('.');
-+    if fields.next() != Some("av01") || fields.next() != Some("0") {
++
++    let Some(depth) = av1_bit_depth(codec) else {
 +        return false;
-+    }
-+    let (depth, formats): (i32, &[&str]) = match fields.nth(1) {
-+        Some("08") => (8, &["I420", "YV12", "NV12", "NV21"]),
-+        Some("10") => (10, &["I420_10LE", "I420_10BE", "P010_10LE", "P010_10BE"]),
-+        _ => return false,
++    };
++    let formats: &[&str] = if depth == 8 {
++        &["I420", "YV12", "NV12", "NV21"]
++    } else {
++        &["I420_10LE", "I420_10BE", "P010_10LE", "P010_10BE"]
 +    };
 +    let parsed = gstreamer::Caps::builder("video/x-av1")
 +        .field("profile", "main")
@@ -714,7 +771,16 @@ index 0000000000000000000000000000000000000000..4b75cd1f1a71aabd9e7fd7ca84e0c6cc
 +        .build();
 +    // WebM carries VP9 superframes. vp9parse can also provide frame alignment.
 +    let alignment = if gstreamer::ElementFactory::find("vp9parse").is_some_and(|factory| {
-+        factory.rank() >= gstreamer::Rank::MARGINAL && factory.load().is_ok()
++        let input = gstreamer::Caps::builder("video/x-vp9")
++            .field("alignment", "super-frame")
++            .build();
++        let output = gstreamer::Caps::builder("video/x-vp9")
++            .field("alignment", "frame")
++            .build();
++        factory.rank() >= gstreamer::Rank::MARGINAL
++            && factory.can_sink_any_caps(&input)
++            && factory.can_src_any_caps(&output)
++            && factory.load().is_ok()
 +    }) {
 +        gstreamer::List::new(["super-frame", "frame"])
 +    } else {
@@ -745,10 +811,13 @@ index 0000000000000000000000000000000000000000..4b75cd1f1a71aabd9e7fd7ca84e0c6cc
 +    }
 +
 +    // vp09.PP.LL.DD[.CC.cp.tc.mc.FF] uses two decimal digits for every field.
-+    let parts = codec.split('.').collect::<Vec<_>>();
-+    let ["vp09", profile, level, bit_depth, color @ ..] = parts.as_slice() else {
++    let parts = codec.splitn(10, '.').collect::<Vec<_>>();
++    let [identifier, profile, level, bit_depth, color @ ..] = parts.as_slice() else {
 +        return None;
 +    };
++    if !identifier.eq_ignore_ascii_case("vp09") {
++        return None;
++    }
 +    let parse_field = |field: &str| {
 +        if field.len() != 2 || !field.bytes().all(|byte| byte.is_ascii_digit()) {
 +            return None;
@@ -757,7 +826,7 @@ index 0000000000000000000000000000000000000000..4b75cd1f1a71aabd9e7fd7ca84e0c6cc
 +    };
 +    if !matches!(
 +        parse_field(level)?,
-+        0 | 10..=11 | 20..=21 | 30..=31 | 40..=41 | 50..=52 | 60..=62
++        10..=11 | 20..=21 | 30..=31 | 40..=41 | 50..=52 | 60..=62
 +    ) {
 +        return None;
 +    }
@@ -2133,6 +2202,32 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..899546995f39dc9cce874815d3aede6d
          let (tx_ack, rx_ack) = mpsc::channel();
          let _ = self
              .backend_chan
+diff --git a/components/media/backends/gstreamer/registry_scanner.rs b/components/media/backends/gstreamer/registry_scanner.rs
+index b9ac9c700593f240599bd83a137a8f548e22679b..6b4f43e9e43a2c6b24146f590098009526df2086 100644
+--- a/components/media/backends/gstreamer/registry_scanner.rs
++++ b/components/media/backends/gstreamer/registry_scanner.rs
+@@ -31,7 +31,7 @@ impl GStreamerRegistryScanner {
+         self.supported_mime_types.contains(container_type)
+     }
+ 
+-    fn is_codec_supported(&self, codec: &str) -> bool {
++    pub(super) fn is_codec_supported(&self, codec: &str) -> bool {
+         self.supported_codecs
+             .iter()
+             .any(|entry| match entry.strip_suffix('*') {
+@@ -243,12 +243,6 @@ impl GStreamerRegistryScanner {
+                 self.supported_mime_types.insert("video/webm");
+             }
+         }
+-
+-        if (is_matroska_supported || self.is_container_type_supported("video/mp4")) &&
+-            has_element_for_media_type(&video_decoder_factories, "video/x-av1")
+-        {
+-            self.supported_codecs.insert("av01*");
+-        }
+     }
+ }
+ 
 diff --git a/components/media/backends/gstreamer/render.rs b/components/media/backends/gstreamer/render.rs
 index 1da16df270e1c3b2f2899c54299375942ae8770e..fc6bfec35b4039a153abdc155f06d6efc68593de 100644
 --- a/components/media/backends/gstreamer/render.rs
@@ -4751,10 +4846,10 @@ index 10eac6468648e2303f134bd8a90558b2994fcaf1..00f459403e836eb525f54712d2017968
      fn paused(&self) -> bool;
 diff --git a/components/media/player/mse.rs b/components/media/player/mse.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..def6226b38acef9e53860c9d775d495b71f2564e
+index 0000000000000000000000000000000000000000..af4c5476635a676dcee8bdc9523a8476ed629f49
 --- /dev/null
 +++ b/components/media/player/mse.rs
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,105 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -4811,6 +4906,54 @@ index 0000000000000000000000000000000000000000..def6226b38acef9e53860c9d775d495b
 +    fn end(&self, reason: MseEnd) -> Result<(), MseError>;
 +    fn set_live_seekable_range(&self, range: Option<Range<f64>>) -> Result<(), MseError>;
 +    fn detach(&self);
++}
++
++/// Parse a Main profile AV1 codec declaration and return its bit depth.
++pub fn av1_bit_depth(codec: &str) -> Option<i32> {
++    // AV1 ISOBMFF binding, section 5. Accept Main profile with 8- or 10-bit 4:2:0.
++    let codec = codec.to_ascii_lowercase();
++    let fields: Vec<_> = codec.splitn(11, '.').collect();
++    let ["av01", "0", level_and_tier, depth @ ("08" | "10"), color @ ..] = fields.as_slice() else {
++        return None;
++    };
++    let (level, tier) = level_and_tier.split_at_checked(2)?;
++    // AV1 Annex A defines these levels. High tier starts at level 4.0 (index 08).
++    if !matches!(
++        (level, tier),
++        ("00" | "01" | "04" | "05", "m")
++            | (
++                "08" | "09" | "12" | "13" | "14" | "15" | "16" | "17" | "18" | "19",
++                "m" | "h"
++            )
++    ) {
++        return None;
++    }
++
++    let valid_color = match color {
++        [] => true,
++        [
++            "0",
++            "110" | "111" | "112",
++            primaries,
++            transfer,
++            matrix,
++            "0" | "1",
++        ] => {
++            // Use AV1's assigned CICP values. Identity matrix requires 4:4:4.
++            matches!(av1_color_value(primaries), Some(1 | 2 | 4..=12 | 22))
++                && matches!(av1_color_value(transfer), Some(1 | 2 | 4..=18))
++                && matches!(av1_color_value(matrix), Some(1 | 2 | 4..=14))
++        },
++        _ => false,
++    };
++    valid_color.then_some(if *depth == "08" { 8 } else { 10 })
++}
++
++fn av1_color_value(field: &str) -> Option<u8> {
++    if field.len() != 2 || !field.bytes().all(|b| b.is_ascii_digit()) {
++        return None;
++    }
++    field.parse().ok()
 +}
 diff --git a/components/media/player/video.rs b/components/media/player/video.rs
 index 9fe31023fef2d0a45564df475dd58c84412bce10..27c923d858d370f04593f4e84a4d2919dc58f8a1 100644
@@ -6641,10 +6784,10 @@ index 3f66350b673c4b5edf0db16cfda464482ab76002..6ef7b81dc0ebb370faf7919d5803c483
  pub(crate) use self::wakelock::*;
 diff --git a/components/script/dom/msetypes.rs b/components/script/dom/msetypes.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..662d52a1b6e8933be28a4f1d36a31f7fdba8b9d2
+index 0000000000000000000000000000000000000000..5a8460d48601a0a165a3157cd6e6c5ecf3586187
 --- /dev/null
 +++ b/components/script/dom/msetypes.rs
-@@ -0,0 +1,268 @@
+@@ -0,0 +1,224 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -6653,6 +6796,7 @@ index 0000000000000000000000000000000000000000..662d52a1b6e8933be28a4f1d36a31f7f
 +
 +use mime::Mime;
 +use servo_media::ServoMedia;
++use servo_media::player::mse::av1_bit_depth;
 +
 +pub(crate) fn is_type_supported(media_type: &str) -> bool {
 +    supported_type(media_type).is_some()
@@ -6705,7 +6849,9 @@ index 0000000000000000000000000000000000000000..662d52a1b6e8933be28a4f1d36a31f7f
 +        ("audio/mp4" | "video/mp4", "mp4a.40.2")
 +        | ("audio/webm" | "video/webm", "opus" | "vorbis")
 +        | ("video/webm", "vp8" | "vp8.0" | "vp9" | "vp9.0") => true,
-+        ("video/mp4" | "video/webm", codec) if codec.starts_with("av01.") => valid_av1(codec),
++        ("video/mp4" | "video/webm", codec) if codec.starts_with("av01.") => {
++            av1_bit_depth(codec).is_some()
++        },
 +        ("video/mp4", codec) => valid_avc(codec),
 +        ("video/webm", codec) => valid_vp9(codec),
 +        _ => false,
@@ -6742,53 +6888,6 @@ index 0000000000000000000000000000000000000000..662d52a1b6e8933be28a4f1d36a31f7f
 +                | "3d"
 +                | "3e"
 +        )
-+}
-+
-+fn valid_av1(codec: &str) -> bool {
-+    // AV1 ISOBMFF binding, section 5. Accept Main profile with 8- or 10-bit 4:2:0.
-+    let fields: Vec<_> = codec.splitn(11, '.').collect();
-+    let ["av01", "0", level_and_tier, "08" | "10", color @ ..] = fields.as_slice() else {
-+        return false;
-+    };
-+    let Some((level, tier)) = level_and_tier.split_at_checked(2) else {
-+        return false;
-+    };
-+    // AV1 Annex A defines these levels. High tier starts at level 4.0 (index 08).
-+    if !matches!(
-+        (level, tier),
-+        ("00" | "01" | "04" | "05", "m")
-+            | (
-+                "08" | "09" | "12" | "13" | "14" | "15" | "16" | "17" | "18" | "19",
-+                "m" | "h"
-+            )
-+    ) {
-+        return false;
-+    }
-+
-+    match color {
-+        [] => true,
-+        [
-+            "0",
-+            "110" | "111" | "112",
-+            primaries,
-+            transfer,
-+            matrix,
-+            "0" | "1",
-+        ] => {
-+            // Use AV1's assigned CICP values. Identity matrix requires 4:4:4.
-+            matches!(av1_color_value(primaries), Some(1 | 2 | 4..=12 | 22))
-+                && matches!(av1_color_value(transfer), Some(1 | 2 | 4..=18))
-+                && matches!(av1_color_value(matrix), Some(1 | 2 | 4..=14))
-+        },
-+        _ => false,
-+    }
-+}
-+
-+fn av1_color_value(field: &str) -> Option<u8> {
-+    if field.len() != 2 || !field.bytes().all(|b| b.is_ascii_digit()) {
-+        return None;
-+    }
-+    field.parse().ok()
 +}
 +
 +fn valid_vp9(codec: &str) -> bool {

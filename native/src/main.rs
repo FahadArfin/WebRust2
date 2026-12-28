@@ -11,6 +11,12 @@ mod memory_report;
 mod mse_args;
 #[cfg(feature = "mse")]
 mod probe;
+#[cfg(all(windows, feature = "mse"))]
+mod usage;
+#[cfg(all(windows, feature = "mse"))]
+mod usage_title;
+
+const WINDOW_TITLE: &str = "WebRust2 • Experimental Servo";
 
 // Export the discrete-GPU hints that surfman checks on hybrid Windows PCs.
 // Windows and the driver still determine which adapter is actually used.
@@ -204,6 +210,8 @@ struct Page {
     wake_pending: Arc<AtomicBool>,
     input: input::Input,
     occluded: bool,
+    #[cfg(all(windows, feature = "mse"))]
+    usage: usage_title::Display,
     #[cfg(feature = "mse")]
     embed: Option<servo::UrlRequest>,
 }
@@ -217,7 +225,7 @@ impl Page {
     fn open(event_loop: &ActiveEventLoop, launch: Launch) -> Result<Self, Failure> {
         let Launch { url, proxy, .. } = launch;
         let attributes = Window::default_attributes()
-            .with_title("WebRust2 • Experimental Servo")
+            .with_title(WINDOW_TITLE)
             .with_inner_size(LogicalSize::new(1100, 760));
         let window = event_loop.create_window(attributes)?;
         // Servo rejects empty surfaces. A window launched minimized may have no client area yet.
@@ -252,15 +260,24 @@ impl Page {
             #[cfg(feature = "mse")]
             js_wasm_ion_enabled: !compact_js,
             #[cfg(feature = "mse")]
-            // Cap per-worker nursery growth in focused mode. This does not
-            // impose a limit on the runtime's tenured heap or WASM memory.
-            js_mem_gc_max_nursery_mb: if launch.lightweight { 12 } else { 0 },
+            js_native_regex_enabled: !compact_js,
+            // Each player worker can have its own runtime. Reduce the
+            // young generation and trigger collection earlier without a
+            // hard cap on live JS objects or WebAssembly allocations.
             #[cfg(feature = "mse")]
-            js_mem_gc_low_frequency_heap_growth: 130,
+            js_mem_gc_max_nursery_mb: if compact_js {
+                4
+            } else if launch.lightweight {
+                12
+            } else {
+                0
+            },
             #[cfg(feature = "mse")]
-            js_mem_gc_high_frequency_heap_growth_min: 125,
+            js_mem_gc_low_frequency_heap_growth: if compact_js { 115 } else { 130 },
             #[cfg(feature = "mse")]
-            js_mem_gc_high_frequency_heap_growth_max: 175,
+            js_mem_gc_high_frequency_heap_growth_min: if compact_js { 115 } else { 125 },
+            #[cfg(feature = "mse")]
+            js_mem_gc_high_frequency_heap_growth_max: if compact_js { 140 } else { 175 },
             #[cfg(feature = "mse")]
             js_mem_gc_high_frequency_low_limit_mb: 32,
             #[cfg(feature = "mse")]
@@ -268,7 +285,7 @@ impl Page {
             #[cfg(feature = "mse")]
             js_mem_gc_empty_chunk_count_min: 0,
             #[cfg(feature = "mse")]
-            js_mem_gc_malloc_threshold_base_mb: 24,
+            js_mem_gc_malloc_threshold_base_mb: if compact_js { 12 } else { 24 },
             network_local_directory_listing_enabled: false,
             #[cfg(feature = "mse")]
             layout_threads: if launch.lightweight { 1 } else { 2 },
@@ -349,6 +366,8 @@ impl Page {
             wake_pending,
             input: input::Input::default(),
             occluded: false,
+            #[cfg(all(windows, feature = "mse"))]
+            usage: usage_title::Display::default(),
             #[cfg(feature = "mse")]
             embed,
         };
@@ -413,6 +432,16 @@ impl Page {
                 self.view
                     .set_hidpi_scale_factor(Scale::new(scale_factor as f32));
                 self.delegate.redraw();
+            }
+            #[cfg(all(windows, feature = "mse"))]
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } if event.logical_key == winit::keyboard::NamedKey::F8 => {
+                if !is_synthetic && event.state.is_pressed() && !event.repeat {
+                    self.usage.toggle(&self.delegate.window);
+                }
             }
             WindowEvent::Focused(focused) => {
                 self.view.set_focused(focused);
@@ -506,6 +535,10 @@ impl ApplicationHandler<Signal> for App {
         } else {
             next
         };
+        #[cfg(all(windows, feature = "mse"))]
+        let next = page
+            .usage
+            .poll(&page.delegate.window, page.delegate.visible.get(), next);
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 

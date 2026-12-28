@@ -9666,6 +9666,7 @@ dependencies = [
  "servo-media-gstreamer",
  "url",
  "webrust2-media",
+ "windows-sys 0.61.2",
  "winit",
 ]
 

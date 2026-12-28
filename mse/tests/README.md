@@ -7,6 +7,7 @@ python mse/tests/smoke.py --exe .\mse\target\release\webrust2-mse.exe --require-
 python mse/tests/smoke.py --exe .\mse\target\release\webrust2-mse.exe --case all --timeout 15 --require-frames
 python mse/tests/smoke.py --exe .\mse\target\release\webrust2-mse.exe --case webm --require-frames --isolated-desktop
 python mse/tests/smoke.py --exe .\mse\target\release\webrust2-mse.exe --case vp9 --require-frames --isolated-desktop
+python mse/tests/typed.py --exe .\mse\target\release\webrust2-mse.exe --json typed.json
 ```
 
 | Case | Coverage | FFmpeg encoders |
@@ -15,6 +16,8 @@ python mse/tests/smoke.py --exe .\mse\target\release\webrust2-mse.exe --case vp9
 | `all` | All MP4 cases (`muxed`, `lifecycle`, `negative`, `multi`), including invalid operations, recovery, and separate audio and video buffers | libx264, AAC |
 | `webm` | Segmented VP8/Opus playback | libvpx, libopus |
 | `vp9` | Segmented VP9 profile 0/Opus playback using `vp09.00.10.08` | libvpx-vp9, libopus |
+
+The separate typed-source test checks direct HTML video with VP9 and AV1 in WebM. It compares full codec declarations, verifies rejection of malformed values, then measures playback time and moving frames from both files. It uses a local server and a private Windows desktop.
 
 The WebM cases append an initialization segment and individual clusters for a 160×90, 3.5-second moving pattern with an Opus tone. They check for a nearly full continuous range before ending the stream so a regression that fragments the timeline between consecutive Opus packets fails before playback.
 

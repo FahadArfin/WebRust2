@@ -58,6 +58,12 @@ The probe samples the main player for up to 15 seconds, or 21 seconds for the fo
 
 Adding --memory to a probe requests one Servo memory report. It returns a fixed set of byte categories and a count of reporting JavaScript runtimes. This measurement can affect timing. On recent Windows versions the probe also requests a [default process heap summary](https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsummary). Categories can overlap or include nonresident storage and only cover part of process memory. Do not sum them as a working set.
 
+## Check the player while watching
+
+Press **F8** in the Windows MSE window to show process memory in the title bar. Press it again to turn sampling off. The display refreshes every two seconds while visible. Minimizing suspends the monitor. It reads Windows process and GPU counters locally, without injecting a page script. Values are for this player process only. Desktop composition, the video driver and a separate Astra window can have additional allocations.
+
+Private RAM is resident memory private to the process. Commit includes private allocations that may be paged out. Dedicated GPU memory and shared GPU memory are separate counters. An unavailable reading is left unknown. These numbers can overlap and should not be added.
+
 ## Graphics and memory settings
 
 The focused player requests D3D11 decode and color conversion. With the `angle` feature, the producer copies the BGRA frame to a shared texture on the same GPU. The ANGLE device copies it into a local texture imported by WebRender through EGLImage. A keyed mutex protects the shared texture with bounded waits. This trades extra VRAM and GPU copies for avoiding CPU staging. The WGL build uses a separate GPU copy with WGL interop on compatible drivers. The process can keep up to three idle presentation textures. Software paths remain available. For a controlled comparison, set these variables in the standalone host's environment.
@@ -67,11 +73,11 @@ The focused player requests D3D11 decode and color conversion. With the `angle` 
 | `WEBRUST2_D3D11_INTEROP=1` | Request GPU presentation on general pages. This is the default for `--lightweight`. |
 | `WEBRUST2_D3D11_INTEROP=0` | Disable interop while keeping hardware decode eligible. Add `WEBRUST2_D3D11_CONVERT=1` for GPU color conversion followed by CPU staging. |
 | `WEBRUST2_ALL_PLUGINS=1` | Scan the full private plugin directory. The focused path first tries 38 playback plugins and checks that the necessary decoders and parsers loaded. |
-| `WEBRUST2_COMPACT_JS=0` | Restore optimizing JavaScript and WebAssembly compilers for focused players. The default uses baseline compilation, which can increase script CPU usage. |
+| `WEBRUST2_COMPACT_JS=0` | Restore optimizing JavaScript, WebAssembly and regular expression compilers and the previous collection thresholds for focused players. The compact default uses the baseline compilers and can increase CPU use. |
 | `WEBRUST2_MSE_BACK_SECONDS=6` | Focused default. Trim played groups on new appends during steady playback. A seek to older material may require the site to fetch it again. Set 0 for quota-only eviction. |
 | `WEBRUST2_SEGMENT_HEAP=1` | Build-time option used by Windows CI. Embeds the Windows [segment heap manifest](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype). |
 
-Focused players use one layout worker and cap each JavaScript runtime's nursery at 12 MiB. This does not limit the tenured heap or the page's WebAssembly memory. Only explicit GPU counters and advancing frames can confirm the path for a given stream. Video-surface readbacks count transfers performed by the native presentation bridge. They do not measure all driver activity. Dedicated VRAM is reported separately from system RAM.
+Focused players use one layout worker. In compact mode the maximum nursery is 4 MiB per JavaScript runtime, with earlier garbage collection under allocation pressure. With compact mode disabled the maximum nursery is 12 MiB. These settings leave the tenured heap and WebAssembly memory uncapped. Only explicit GPU counters and advancing frames can confirm the path for a given stream. Video-surface readbacks count transfers performed by the native presentation bridge. They do not measure all driver activity. Dedicated VRAM is reported separately from system RAM.
 
 ## Limits
 
