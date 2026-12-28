@@ -4,7 +4,7 @@
 
 [WebRust2 MSE](mse/README.md) embeds a patched Servo engine in a Rust window and connects MediaSource to GStreamer. It uses each site's official player. Short Windows runs showed AV1 and VP9 hardware decoding on YouTube and H.264 hardware decoding on Twitch. On a Radeon RX 9070 XT the host also presented video through reusable D3D11 textures. The Windows streaming build uses ANGLE for D3D11 compositing, with compact JavaScript enabled for the focused player. The host never starts WebView2. This is an unsandboxed experiment for public test media only. Avoid sign-ins, private links and sensitive data.
 
-**[Download WebRust2 MSE 0.1.1 for Windows x64](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.1)** and follow the [verification and installation instructions](mse/package/INSTALL.md). Open a public video or channel from the installed folder. Use the provider's Play control if playback does not start.
+**[Download WebRust2 MSE 0.1.3 for Windows x64](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.3)** and follow the [verification and installation instructions](mse/package/INSTALL.md). Open a public video or channel from the installed folder. Use the provider's Play control if playback does not start.
 
 ~~~powershell
 ./webrust2-mse.exe --lightweight 'https://www.youtube.com/watch?v=8aGhZQkoFbQ'
@@ -13,7 +13,25 @@
 
 Press **F8** to show memory readings in the title bar. Press it again to turn off the monitor. Sampling pauses while the window is minimized.
 
-### WebRust2 MSE 0.1.1 on a Radeon RX 9070 XT
+### WebRust2 MSE 0.1.3 on a Radeon RX 9070 XT
+
+Astra 0.1.17 pins this [Windows package](https://github.com/FahadArfin/WebRust2/actions/runs/52255131820). For Astra 0.1.16, keep the [0.1.1 bundle](https://github.com/FahadArfin/WebRust2/releases/tag/mse-v0.1.1) with the older browser. Use a new folder for each pair.
+
+The current package includes the MediaSource sample lifetime fix from 0.1.2. A replay of 42 compressed samples through the old GStreamer plugin left 42 samples live at shutdown. The fixed plugin delivered all 42 with zero left live. The [ownership check](mse/tests/check-mse-sample-ownership.ps1) measures that particular leak.
+
+In the focused player, completed HTTP body allocations are subject to a 32 MiB limit per in-memory cache, including at most 512 KiB per URL. Active responses, JavaScript and media buffers are accounted separately. Set `WEBRUST2_COMPACT_CACHE=0` for the ordinary-cache control when launching the standalone player. The comparisons below used `WEBRUST2_STARTUP_GC=1` for both configurations. This requests a single shrinking collection for each participating JavaScript runtime after playback starts. Collection may briefly pause a script.
+
+| Official player | Ordinary cache | Bounded cache | Private commit, bounded | Dedicated GPU, bounded | Shared GPU, bounded |
+|---|---:|---:|---:|---:|---:|
+| YouTube 720p AV1 | 176.8 | 176.2 | 480.5 | 277.0 | 6.8 |
+| Twitch 1080p H.264, first pair | 262.1 | 308.9 | 590.0 | 255.2 | 13.8 |
+| Twitch 1080p H.264, reversed order | 261.8 | 257.3 | 581.1 | 255.2 | 13.8 |
+
+The two cache columns are private resident RAM in MiB. All figures are medians of three one-second playback samples near the end of short runs on Windows 11 with a Radeon RX 9070 XT. Each run used a fresh muted process, compact JavaScript, a one-time startup collection per eligible runtime and no heap diagnostics. Measurements exclude the Astra shell and observer. GPU counters may overlap other counters.
+
+All six runs showed advancing frames, D3D11 hardware decoding, zero reported drops, no detected Chromium process and no video bridge readbacks. The bridge still copies textures on the GPU. The variation between Twitch runs is larger than the effect we can attribute to the cache. The limit bounds what the cache retains and can increase network traffic. It does not establish a lower steady working set.
+
+### Previous measurements from WebRust2 MSE 0.1.1
 
 This release reuses unchanged frames on redraw, frees a redundant response buffer after JavaScript receives an ArrayBuffer and streams eligible uncached requests without retaining a second response body. Use Astra 0.1.16 for browser integration. Older Astra builds pin a different executable.
 
