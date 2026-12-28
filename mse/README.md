@@ -15,6 +15,12 @@ Use the [Windows installation instructions](package/INSTALL.md). Run these comma
 
 YouTube receives the [desktop app identity](https://developers.google.com/youtube/terms/required-minimum-functionality) only on the official initial embed request. Twitch receives its [player iframe](https://dev.twitch.tv/docs/embed/video-and-clips/) inside an ephemeral loopback document. A bounded local listener serves this one document on 127.0.0.1 and closes with the host. Only validated YouTube video and Twitch channel or recording URLs enter lightweight mode. Without that switch, the standalone host opens the public page directly.
 
+### Compact JavaScript experiments
+
+Version 0.1.9 accepts one optional `--compact-gc` setting before the URL with `--lightweight`. The `malloc` setting reduces the initial allocation threshold from 12 to 8 MiB. The `nursery` setting reduces the young generation limit from 4 to 2 MiB. The `growth` setting reduces low-frequency heap growth from 150% to 130%. They can increase collection time or CPU usage. None of the three changes is enabled by default. The host records the selected mode as `compactGc` in its startup diagnostic.
+
+Keep the player, rendition, startup collection, cache and graphics settings fixed when comparing runs. Compare steady private resident memory, commit, CPU, playback progress and frame drops. Report dedicated GPU usage separately. Memory diagnostics can also count fully active and inactive documents without recording URLs.
+
 ### AppContainer launch from Astra
 
 Astra builds that expose `--webrust2-mse-sandboxed` can launch their matching pinned MSE executable and private runtime in a disposable Windows AppContainer. Run `astra.exe --webrust2-mse-sandboxed` with a public HTTPS URL. Direct YouTube video links use the lightweight player. Twitch uses its public page because the lightweight wrapper requires a loopback connection. The command is an Astra option and uses the same GStreamer and D3D11 code as the standalone build. Windows policy, graphics drivers, audio and site behavior determine playback compatibility.
@@ -76,6 +82,8 @@ The focused player requests D3D11 decode and color conversion. With the `angle` 
 
 With compact media caching, the HTTP decoder budgets 512 KiB per eligible media response while passing chunks to the fetch dispatcher. An oversized chunk can occupy the full budget by itself and one additional read can be pending. The script task queue, decoder surfaces and total process memory are outside this budget.
 
+The standalone host accepts `--compact-gc malloc` with `--lightweight` to try an 8 MiB JavaScript malloc GC base. The focused default is 12 MiB. `--compact-gc nursery` independently tries a 2 MiB nursery maximum per JavaScript runtime, down from 4 MiB. `--compact-gc growth` independently tries a 130% low-frequency heap growth factor, down from the effective 150%. Each flag value changes one setting. The flags require compact JavaScript. Set `WEBRUST2_STARTUP_GC=0` in both arms to isolate the experiment from startup shrinking GC. Use matching playback and measure private working set, CPU, collection counts and frame delivery before drawing conclusions.
+
 For a controlled comparison, set these variables in the standalone host’s environment.
 
 | Setting | Effect |
@@ -83,6 +91,7 @@ For a controlled comparison, set these variables in the standalone host’s envi
 | `WEBRUST2_D3D11_INTEROP=1` | Request GPU presentation on general pages. This is the default for `--lightweight`. |
 | `WEBRUST2_D3D11_INTEROP=0` | Disable interop while keeping hardware decode eligible. Add `WEBRUST2_D3D11_CONVERT=1` for GPU color conversion followed by CPU staging. |
 | `WEBRUST2_ALL_PLUGINS=1` | Scan the full private plugin directory. The focused path first tries 38 playback plugins and checks that the necessary decoders and parsers loaded. |
+| `WEBRUST2_DISCARD_HISTORY=1` | Diagnostic runtime control. Release inactive session-history documents in MSE windows. Navigating back or forward to those entries reloads them. The focused YouTube player already uses this history policy. |
 | `WEBRUST2_COMPACT_JS=0` | Restore optimizing JavaScript, WebAssembly and regular expression compilers and the previous collection thresholds for focused players. The compact default uses the baseline compilers and can increase CPU use. |
 | `WEBRUST2_COMPACT_CACHE=0` | Restore normal cache admission. By default the focused player admits only completed bodies to its memory cache, with a 32 MiB body budget divided among the cache slots. At 64 slots a URL and its variants share 512 KiB. Requests over that limit can use more bandwidth on replay. Active transfers, external readers and cache metadata are outside this limit. |
 | `WEBRUST2_COMPACT_MEDIA_CACHE=0` | Allow eligible encoded audio and video replays to use the ordinary 512 KiB compact cache. By default the focused player streams eligible cacheable MP4, WebM and MPEG-TS fetch/XHR responses without a replay copy, including byte ranges. Repeat requests can use more bandwidth. The probe reports `skippedMediaReplays` and `skippedMediaReplayBytes` as completed transfers and traffic. |

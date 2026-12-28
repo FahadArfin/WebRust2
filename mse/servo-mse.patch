@@ -7407,7 +7407,7 @@ index 75d8758bdddb90589aba576292e3eebeb630fd4d..944c968453662e5536517fe6155c18e0
 +    }
 +}
 diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
-index cd37583373b575aae5ad2566cdc9c6743a427388..5a651fcd4a07d5f8a3baec57f69e35beb7e28baa 100644
+index cd37583373b575aae5ad2566cdc9c6743a427388..d8d41ba2afcf85c964ebb49df6c8e06e92f574f5 100644
 --- a/components/net/http_loader.rs
 +++ b/components/net/http_loader.rs
 @@ -5,7 +5,7 @@
@@ -7481,7 +7481,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..5a651fcd4a07d5f8a3baec57f69e35be
                  Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
                  Some(Data::Cancelled) => {
                      // The response was cancelled while the fetch was ongoing.
-@@ -2181,6 +2198,176 @@ impl Drop for ResponseEndTimer {
+@@ -2181,6 +2198,234 @@ impl Drop for ResponseEndTimer {
      }
  }
  
@@ -7585,6 +7585,22 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..5a651fcd4a07d5f8a3baec57f69e35be
 +}
 +
 +impl ResponseReplay {
++    fn bounded(limit: usize, headers: &HeaderMap, encoded: bool) -> Self {
++        // The original Content-Length establishes the replay size only for an
++        // unencoded message without Transfer-Encoding. Do not use the
++        // allocation hint, which can include an estimated decompression ratio.
++        if !encoded
++            && !headers.contains_key(CONTENT_ENCODING)
++            && !headers.contains_key(TRANSFER_ENCODING)
++            && headers
++                .typed_get::<ContentLength>()
++                .is_some_and(|length| length.0 > limit as u64)
++        {
++            return Self::OverBudget;
++        }
++        Self::Bounded(limit)
++    }
++
 +    fn capacity(self, prealloc_size: usize) -> usize {
 +        match self {
 +            Self::Full => prealloc_size,
@@ -7625,7 +7641,9 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..5a651fcd4a07d5f8a3baec57f69e35be
 +#[cfg(test)]
 +mod replay_tests {
 +    use super::{
-+        MEDIA_PAYLOAD_BLOCK, MEDIA_PAYLOAD_CREDITS, ResponseReplay, media_payload_credits,
++        CONTENT_ENCODING, ContentLength, HeaderMap, HeaderMapExt, HeaderValue,
++        MEDIA_PAYLOAD_BLOCK, MEDIA_PAYLOAD_CREDITS, ResponseReplay, TRANSFER_ENCODING,
++        media_payload_credits,
 +    };
 +
 +    #[test]
@@ -7637,6 +7655,46 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..5a651fcd4a07d5f8a3baec57f69e35be
 +            media_payload_credits(usize::MAX),
 +            MEDIA_PAYLOAD_CREDITS as u32
 +        );
++    }
++
++    #[test]
++    fn bounded_replay_skips_allocation_for_an_exact_oversized_body() {
++        let limit = 7;
++        let mut headers = HeaderMap::new();
++        assert!(matches!(
++            ResponseReplay::bounded(limit, &headers, false),
++            ResponseReplay::Bounded(7)
++        ));
++
++        headers.typed_insert(ContentLength(7));
++        assert!(matches!(
++            ResponseReplay::bounded(limit, &headers, false),
++            ResponseReplay::Bounded(7)
++        ));
++
++        headers.typed_insert(ContentLength(8));
++        let mut replay = ResponseReplay::bounded(limit, &headers, false);
++        assert!(matches!(replay, ResponseReplay::OverBudget));
++        let mut body = Vec::with_capacity(replay.capacity(8));
++        replay.append(&mut body, &[1, 2, 3, 4]);
++        assert_eq!(body.capacity(), 0);
++
++        assert!(matches!(
++            ResponseReplay::bounded(limit, &headers, true),
++            ResponseReplay::Bounded(7)
++        ));
++        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
++        assert!(matches!(
++            ResponseReplay::bounded(limit, &headers, false),
++            ResponseReplay::Bounded(7)
++        ));
++
++        headers.remove(CONTENT_ENCODING);
++        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
++        assert!(matches!(
++            ResponseReplay::bounded(limit, &headers, false),
++            ResponseReplay::Bounded(7)
++        ));
 +    }
 +
 +    #[test]
@@ -7658,7 +7716,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..5a651fcd4a07d5f8a3baec57f69e35be
  /// [HTTP network fetch](https://fetch.spec.whatwg.org/#http-network-fetch)
  #[servo_tracing::instrument(skip_all,fields(url=fetch_params.request.url().as_str()))]
  async fn http_network_fetch(
-@@ -2190,6 +2377,9 @@ async fn http_network_fetch(
+@@ -2190,6 +2435,9 @@ async fn http_network_fetch(
      context: &FetchContext,
  ) -> Response {
      let mut response_end_timer = ResponseEndTimer(Some(fetch_params.timing_info.clone()));
@@ -7668,7 +7726,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..5a651fcd4a07d5f8a3baec57f69e35be
  
      // Step 1: Let request be fetchParams’s request.
      let request = &mut fetch_params.request;
-@@ -2412,50 +2602,158 @@ async fn http_network_fetch(
+@@ -2412,50 +2660,162 @@ async fn http_network_fetch(
      }
      .min(pref!(network_max_content_length) as usize);
      let _ = done_sender.send(Data::ContentLength(prealloc_size));
@@ -7714,7 +7772,11 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..5a651fcd4a07d5f8a3baec57f69e35be
 +            // Keep one copy with the consumer and skip replay allocation.
 +            ResponseReplay::Media(0)
 +        } else {
-+            ResponseReplay::Bounded(limit)
++            ResponseReplay::bounded(
++                limit,
++                response_stream.headers(),
++                response_stream.body().is_encoded(),
++            )
 +        }
 +    } else {
 +        ResponseReplay::Full
@@ -7863,7 +7925,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..5a651fcd4a07d5f8a3baec57f69e35be
                  #[cfg(feature = "devtools")]
                  send_response_values_to_devtools(
                      Some(headers),
-@@ -2467,7 +2765,7 @@ async fn http_network_fetch(
+@@ -2467,7 +2827,7 @@ async fn http_network_fetch(
                  );
                  timing_ptr2.set_attribute(ResourceAttribute::ResponseEnd);
                  let _ = done_sender2.send(Data::Done);
@@ -10674,9 +10736,27 @@ index be6202515a837f0e2d99a6d43ef68fc63181e78c..abd4a1d33b2eb461dc19f9e0a06ef73b
              // Go on...
              debug!("Running script thread.");
          }
-@@ -2876,7 +2879,14 @@ impl ScriptThread {
+@@ -2876,7 +2879,32 @@ impl ScriptThread {
              }
  
++            let (mut fully_active, mut non_fully_active) = (0usize, 0usize);
++            for (_, document) in documents.iter() {
++                if document.is_fully_active() {
++                    fully_active += 1;
++                } else {
++                    non_fully_active += 1;
++                }
++            }
++            reports.push(profile_traits::mem::Report {
++                path: vec![
++                    "document-activity".into(),
++                    fully_active.to_string(),
++                    non_fully_active.to_string(),
++                ],
++                kind: profile_traits::mem::ReportKind::NonExplicitSize,
++                size: 0,
++            });
++
              let prefix = format!("url({urls})");
 -            reports.extend(get_reports(cx, prefix, ops, computed_objects));
 +            reports.extend(get_reports(

@@ -1,30 +1,43 @@
 // SPDX-License-Identifier: MPL-2.0
 
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::path::Path;
 
 use url::Url;
 
-use super::destination;
+use super::{compact_playback, destination};
 
-pub const USAGE: &str = "Usage: webrust2-mse [--lightweight] [--muted] <URL>\n       webrust2-mse --probe [--memory] [--lightweight] [--muted] --report <new absolute .jsonl path> <URL>";
+pub const USAGE: &str = "Usage: webrust2-mse [--lightweight [--compact-gc <malloc|nursery|growth>]] [--muted] <URL>\n       webrust2-mse --probe [--memory] [--lightweight [--compact-gc <malloc|nursery|growth>]] [--muted] --report <new absolute .jsonl path> <URL>";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompactGc {
+    Malloc,
+    Nursery,
+    Growth,
+}
 
 pub struct Args {
     pub url: Url,
     pub muted: bool,
     pub lightweight: bool,
+    pub compact_gc: Option<CompactGc>,
     pub memory: bool,
     pub report: Option<File>,
 }
 
 pub fn parse() -> Result<Args, String> {
-    parse_from(std::env::args_os().skip(1))
+    parse_from(std::env::args_os().skip(1), compact_playback(true))
 }
 
-fn parse_from(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args, String> {
+fn parse_from(
+    mut args: impl Iterator<Item = OsString>,
+    compact_js_enabled: bool,
+) -> Result<Args, String> {
     let mut probe = false;
     let mut muted = false;
     let mut lightweight = false;
+    let mut compact_gc = None;
     let mut memory = false;
     let mut report_path = None;
 
@@ -34,6 +47,15 @@ fn parse_from(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args
             Some("--probe") if !probe => probe = true,
             Some("--memory") if !memory => memory = true,
             Some("--lightweight") if !lightweight => lightweight = true,
+            Some("--compact-gc") if compact_gc.is_none() => {
+                let setting = args.next().ok_or("Missing --compact-gc setting")?;
+                compact_gc = Some(match setting.to_str() {
+                    Some("malloc") => CompactGc::Malloc,
+                    Some("nursery") => CompactGc::Nursery,
+                    Some("growth") => CompactGc::Growth,
+                    _ => return Err("Expected --compact-gc malloc, nursery, or growth".into()),
+                });
+            }
             Some("--muted") if !muted => muted = true,
             Some("--report") if report_path.is_none() => {
                 report_path = Some(args.next().ok_or("Missing --report path")?);
@@ -47,6 +69,10 @@ fn parse_from(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args
     };
     if args.next().is_some() {
         return Err("Destination URL must be the last argument".into());
+    }
+
+    if compact_gc.is_some() && !(lightweight && compact_js_enabled) {
+        return Err("--compact-gc requires --lightweight and compact JavaScript".into());
     }
 
     // Bind the app identifier only to a validated official embed request.
@@ -81,6 +107,7 @@ fn parse_from(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args
         url,
         muted,
         lightweight,
+        compact_gc,
         memory,
         report,
     })
@@ -160,7 +187,7 @@ mod tests {
     const URL: &str = "http://127.0.0.1:8080/video";
 
     fn arguments(values: &[&str]) -> Result<Args, String> {
-        parse_from(values.iter().copied().map(std::ffi::OsString::from))
+        parse_from(values.iter().copied().map(OsString::from), true)
     }
 
     #[test]
@@ -198,6 +225,37 @@ mod tests {
             "https://youtube.com/watch?v=8aGhZQkoFbQ&session=x",
         ] {
             assert!(arguments(&["--lightweight", raw]).is_err());
+        }
+    }
+
+    #[test]
+    fn compact_gc_requires_an_explicit_focused_player_experiment() {
+        let video = "https://youtu.be/8aGhZQkoFbQ";
+        let focused = arguments(&["--lightweight", video]).unwrap();
+        assert_eq!(focused.compact_gc, None);
+        for (flag, profile) in [
+            ("malloc", CompactGc::Malloc),
+            ("nursery", CompactGc::Nursery),
+            ("growth", CompactGc::Growth),
+        ] {
+            let args = ["--lightweight", "--compact-gc", flag, video];
+            assert_eq!(arguments(&args).unwrap().compact_gc, Some(profile));
+            assert!(parse_from(args.into_iter().map(OsString::from), false).is_err());
+        }
+        for invalid in [
+            &["--compact-gc", "malloc", video][..],
+            &["--lightweight", "--compact-gc", "invalid", video],
+            &[
+                "--lightweight",
+                "--compact-gc",
+                "malloc",
+                "--compact-gc",
+                "growth",
+                video,
+            ],
+            &["--lightweight", "--compact-gc"],
+        ] {
+            assert!(arguments(invalid).is_err(), "{invalid:?}");
         }
     }
 

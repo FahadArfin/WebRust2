@@ -89,6 +89,7 @@ impl Probe {
         expected: &str,
         request_memory: bool,
         direct: bool,
+        compact_gc: Option<crate::mse_args::CompactGc>,
     ) -> io::Result<Self> {
         writeln!(
             report,
@@ -97,10 +98,16 @@ impl Probe {
                 "event": "start",
                 "muted": muted,
                 "compactJs": crate::compact_playback(!direct),
+                "compactGc": compact_gc.map(|selector| match selector {
+                    crate::mse_args::CompactGc::Malloc => "malloc",
+                    crate::mse_args::CompactGc::Growth => "growth",
+                    crate::mse_args::CompactGc::Nursery => "nursery",
+                }),
                 "angleBuild": cfg!(feature = "angle"),
                 "streamUncached": crate::stream_uncached(!direct),
                 "compactCache": crate::compact_cache(!direct),
                 "compactMediaCache": crate::compact_media_cache(!direct),
+                "discardHistoryDocuments": crate::discard_history_documents(),
                 "startupGc": crate::startup_gc(!direct),
             })
         )?;

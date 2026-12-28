@@ -87,6 +87,9 @@ impl MemoryReport {
                 event["status"] = json!(status);
                 event["bytes"] = json!(totals.bytes);
                 event["jsRuntimesReported"] = json!(totals.js_runtimes);
+                if let Some(activity) = totals.document_activity {
+                    event["documentActivity"] = json!(activity);
+                }
                 if !totals.js_runtime_breakdown.is_empty() {
                     event["jsRuntimeBreakdown"] = json!(totals.js_runtime_breakdown);
                 }
@@ -156,8 +159,17 @@ impl RuntimeBreakdown {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DocumentActivity {
+    fully_active: u64,
+    non_fully_active: u64,
+    inactive_only_runtimes: u64,
+}
+
 #[derive(Default)]
 struct Totals {
+    document_activity: Option<DocumentActivity>,
     bytes: BTreeMap<&'static str, u64>,
     js_runtimes: u32,
     js_runtime_breakdown: Vec<RuntimeBreakdown>,
@@ -180,6 +192,21 @@ impl Totals {
                 totals.truncated = true;
                 break;
             }
+            if let [section, active, inactive] = entry.path.as_slice()
+                && section == "document-activity"
+                && let (Ok(active), Ok(inactive)) = (active.parse::<u64>(), inactive.parse::<u64>())
+            {
+                let activity = totals
+                    .document_activity
+                    .get_or_insert_with(DocumentActivity::default);
+                activity.fully_active = activity.fully_active.saturating_add(active);
+                activity.non_fully_active = activity.non_fully_active.saturating_add(inactive);
+                if active == 0 && inactive != 0 {
+                    activity.inactive_only_runtimes += 1;
+                }
+                continue;
+            }
+
             let size = entry.size as u64;
             if let Some(runtime) = RuntimeBreakdown::from_header(&entry.path, size) {
                 pending_runtime = Some(runtime);

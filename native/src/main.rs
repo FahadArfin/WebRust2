@@ -39,6 +39,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use euclid::Scale;
+#[cfg(feature = "mse")]
+use mse_args::CompactGc;
 use servo::{
     EventLoopWaker, NavigationRequest, Preferences, RenderingContext, Servo, ServoBuilder, WebView,
     WebViewBuilder, WebViewDelegate, WindowRenderingContext,
@@ -76,6 +78,7 @@ fn main() -> Result<(), Failure> {
         url,
         muted,
         lightweight,
+        compact_gc,
         memory,
         report,
     } = mse_args::parse().unwrap_or_else(|message| {
@@ -111,6 +114,8 @@ fn main() -> Result<(), Failure> {
             #[cfg(feature = "mse")]
             lightweight,
             #[cfg(feature = "mse")]
+            compact_gc,
+            #[cfg(feature = "mse")]
             youtube_embed: lightweight && wrapper.is_none(),
             #[cfg(feature = "mse")]
             frame_script: wrapper
@@ -120,7 +125,7 @@ fn main() -> Result<(), Failure> {
         }),
         #[cfg(feature = "mse")]
         probe: report
-            .map(|file| probe::Probe::new(file, muted, &expected, memory, !lightweight))
+            .map(|file| probe::Probe::new(file, muted, &expected, memory, !lightweight, compact_gc))
             .transpose()?,
         page: None,
         error: None,
@@ -200,6 +205,8 @@ struct Launch {
     #[cfg(feature = "mse")]
     lightweight: bool,
     #[cfg(feature = "mse")]
+    compact_gc: Option<CompactGc>,
+    #[cfg(feature = "mse")]
     youtube_embed: bool,
     #[cfg(feature = "mse")]
     frame_script: Option<String>,
@@ -253,6 +260,11 @@ fn compact_media_cache(focused: bool) -> bool {
 }
 
 #[cfg(feature = "mse")]
+fn discard_history_documents() -> bool {
+    std::env::var("WEBRUST2_DISCARD_HISTORY").as_deref() == Ok("1")
+}
+
+#[cfg(feature = "mse")]
 fn stream_uncached(focused: bool) -> bool {
     // The diagnostic override allows matched runs on a loopback fixture.
     match std::env::var("WEBRUST2_STREAM_UNCACHED").as_deref() {
@@ -295,10 +307,15 @@ impl Page {
             servo::observe_startup_playback_for_heap_optimization();
         }
         let preferences = Preferences {
-            // The official YouTube embed follows an initial blank document.
-            // Keep only the active pipeline for that single-purpose window.
+            // The YouTube embed follows an initial blank document. The
+            // experiment applies its existing reload-on-history policy to any
+            // MSE launch, including instrumented loopback navigation.
             #[cfg(feature = "mse")]
-            session_history_max_length: if launch.youtube_embed { 0 } else { 1 },
+            session_history_max_length: if launch.youtube_embed || discard_history_documents() {
+                0
+            } else {
+                1
+            },
             #[cfg(not(feature = "mse"))]
             session_history_max_length: 1,
             // Servo 0.9 measures the HTTP cache using UnitWeighter.
@@ -322,17 +339,29 @@ impl Page {
             // young generation and trigger collection earlier without a
             // hard cap on live JS objects or WebAssembly allocations.
             #[cfg(feature = "mse")]
-            js_mem_gc_max_nursery_mb: if compact_js {
+            js_mem_gc_max_nursery_mb: if launch.compact_gc == Some(CompactGc::Nursery) {
+                2
+            } else if compact_js {
                 4
             } else if launch.lightweight {
                 12
             } else {
                 0
             },
+            // SpiderMonkey 153.8 rejects 115%. The effective compact defaults
+            // in 0.1.8 are 150% at low frequency and 140% at high frequency
+            // for both heap classes, because setting the small-heap factor
+            // to 140% also clamps the large-heap factor.
             #[cfg(feature = "mse")]
-            js_mem_gc_low_frequency_heap_growth: if compact_js { 115 } else { 130 },
+            js_mem_gc_low_frequency_heap_growth: if compact_js
+                && launch.compact_gc != Some(CompactGc::Growth)
+            {
+                150
+            } else {
+                130
+            },
             #[cfg(feature = "mse")]
-            js_mem_gc_high_frequency_heap_growth_min: if compact_js { 115 } else { 125 },
+            js_mem_gc_high_frequency_heap_growth_min: if compact_js { 140 } else { 125 },
             #[cfg(feature = "mse")]
             js_mem_gc_high_frequency_heap_growth_max: if compact_js { 140 } else { 175 },
             #[cfg(feature = "mse")]
@@ -344,7 +373,13 @@ impl Page {
             #[cfg(feature = "mse")]
             js_mem_gc_shrink_after_playback: startup_gc,
             #[cfg(feature = "mse")]
-            js_mem_gc_malloc_threshold_base_mb: if compact_js { 12 } else { 24 },
+            js_mem_gc_malloc_threshold_base_mb: if launch.compact_gc == Some(CompactGc::Malloc) {
+                8
+            } else if compact_js {
+                12
+            } else {
+                24
+            },
             network_local_directory_listing_enabled: false,
             #[cfg(feature = "mse")]
             layout_threads: if launch.lightweight { 1 } else { 2 },
