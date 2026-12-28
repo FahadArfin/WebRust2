@@ -18,6 +18,7 @@ path = "../native/src/main.rs"
 [features]
 default = ["mse"]
 mse = []
+angle = ["servo/no-wgl", "servo-media-gstreamer/angle-interop"]
 
 [dependencies]
 webrust2-media = { path = "../media" }

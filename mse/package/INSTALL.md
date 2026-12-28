@@ -43,9 +43,11 @@ The installer checks the extracted package and stages the pinned GStreamer
 are downloaded and verified before administrative extraction. Pass `-Sdk`
 with an existing staged SDK to reuse it, or pass `-PackageDirectory` with
 both matching upstream MSIs to install offline. The app directory receives
-the verified private DLLs and plugins, executable, and notices. Its
-`SHA256SUMS` describes the installed files. Preserve the extracted package
-if you want local copies of the corresponding library sources.
+the verified private DLLs and plugins, executable, and notices. A package
+with ANGLE includes both `libEGL.dll` and `libGLESv2.dll`. The installer
+verifies their hashes and places them beside the executable. The app
+directory's `SHA256SUMS` describes the installed files. Preserve the extracted
+package if you want local copies of the corresponding library sources.
 
 Use public media while testing. Availability and decoder selection depend on
 the provider, stream, and graphics driver. Close the app window to end its

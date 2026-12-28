@@ -21,6 +21,10 @@ The experiment uses a locally modified checkout of [Servo v0.9.0](https://github
 
 For any distribution of the modified executable, record the upstream revision, the exact patched source revision, and the Cargo lockfile used for the build. Publish the matching MPL-covered source, including the modifications, under MPL 2.0 as an immutable source archive or accessible commit. Include the license and a direct source link in the package notices and on the release page. Check that recipients can obtain the source and license without signing in. [Mozilla MPL 2.0 §§3.1–3.4](https://www.mozilla.org/en-US/MPL/2.0/) · [Mozilla distribution FAQ](https://www.mozilla.org/en-US/MPL/2.0/FAQ/)
 
+## ANGLE
+
+The Windows streaming build uses `mozangle 0.7.1` to produce `libEGL.dll` and `libGLESv2.dll` from the locked source. Build with `ZLIB_NO_VCPKG=1` for the bundled zlib source. Package these DLLs from the same Cargo invocation as the executable. The [notice collector](notices/README.md) records both SHA-256 hashes and includes the relevant upstream notices.
+
 ## Backend limits
 
 This is a developer backend for clear media on the experimental Servo host. `msesrc` supplies media samples to GStreamer. The installed demuxers and decoders determine which MP4 and WebM streams can play. Use fixture playback to confirm the supported combinations. [GStreamer MSE source](https://gstreamer.freedesktop.org/documentation/mse/index.html)

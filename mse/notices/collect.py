@@ -34,6 +34,31 @@ MPL_HEADER = re.compile(
 )
 RUST_COPYRIGHT = "RUST-STANDARD-LIBRARY-COPYRIGHT.html"
 NOTICE_DIR = Path(__file__).resolve().parent
+ANGLE_VERSION = "0.7.1"
+ANGLE_ZLIB_VERSION = "1.1.33"
+ANGLE_DLLS = ("libEGL.dll", "libGLESv2.dll")
+ANGLE_CHECKOUT = "gfx/angle/checkout/"
+ANGLE_NOTICE_MARKERS = {
+    "src/common/third_party/smhasher/src/PMurHash.cpp": b"MurmurHash3 was written",
+    "src/common/third_party/xxhash/xxhash.c": b"BSD 2-Clause License",
+    "src/common/third_party/xxhash/xxhash.h": b"BSD 2-Clause License",
+    "src/common/vulkan/vk_google_filtering_precision.h": b"The SwiftShader Authors",
+    "src/third_party/systeminfo/SystemInfo.cpp": b"Apple Inc. All Rights Reserved",
+    "src/third_party/trace_event/trace_event.h": b"The Chromium Authors",
+    "src/third_party/volk/volk.h": b"Copyright (c) 2018-2019 Arseny Kapoulkine",
+}
+ANGLE_NOTICE_PREFIXES = {
+    "include/": b"The Khronos Group Inc.",
+    "src/common/third_party/base/": b"The Chromium Authors",
+    "third_party/vulkan-deps/vulkan-headers/": b"The Khronos Group Inc.",
+    "third_party/zlib/google/": b"The Chromium Authors",
+}
+ANGLE_BISON_OUTPUTS = {
+    "src/compiler/preprocessor/preprocessor_tab_autogen.cpp",
+    "src/compiler/translator/glslang_tab_autogen.cpp",
+    "src/compiler/translator/glslang_tab_autogen.h",
+}
+SOURCE_COMMENTS = re.compile(rb"/\*.*?\*/|(?m:^(?://[^\r\n]*\r?\n)+)", re.DOTALL)
 
 
 def run(command, directory):
@@ -103,6 +128,39 @@ def package_graph(metadata):
     ]
 
 
+def angle_source_notice(relative, archive, member):
+    if not relative.startswith(ANGLE_CHECKOUT):
+        return None
+    path = relative.removeprefix(ANGLE_CHECKOUT)
+    marker = ANGLE_NOTICE_MARKERS.get(path)
+    if marker is None:
+        marker = next(
+            (
+                marker
+                for prefix, marker in ANGLE_NOTICE_PREFIXES.items()
+                if path.startswith(prefix)
+            ),
+            None,
+        )
+    if marker is None and path not in ANGLE_BISON_OUTPUTS:
+        return None
+
+    with archive.extractfile(member) as source:
+        # volk embeds its complete notice near the end of the header.
+        contents = source.read(-1 if path == "src/third_party/volk/volk.h" else 4096)
+    comments = SOURCE_COMMENTS.findall(contents)
+    if path in ANGLE_BISON_OUTPUTS:
+        if (
+            len(comments) < 3
+            or b"GNU Bison 3.8.2" not in comments[0]
+            or b"Free Software Foundation" not in comments[1]
+            or b"As a special exception" not in comments[2]
+        ):
+            raise ValueError(f"Review the Bison skeleton notice in {relative}.")
+        return b"\n\n".join(comments[:3])
+    return next((comment for comment in comments if marker in comment), None)
+
+
 def archive_notices(cache, package, checksum):
     stem = f"{package['name']}-{package['version']}"
     for candidate in sorted(cache.glob(f"*/{stem}.crate")):
@@ -116,6 +174,9 @@ def archive_notices(cache, package, checksum):
     vcs = None
     manifest = None
     mpl_header = None
+    is_angle = package["name"] == "mozangle"
+    if is_angle and package["version"] != ANGLE_VERSION:
+        raise ValueError(f"Review native notice coverage for {stem}.")
     license_file = package["license_file"]
     if license_file:
         license_file = PurePosixPath(license_file).as_posix()
@@ -128,6 +189,12 @@ def archive_notices(cache, package, checksum):
             name = str(relative)
             if name == license_file or notice_path(relative):
                 documents[name] = archive.extractfile(member).read()
+            if is_angle:
+                if name == "UPSTREAM":
+                    documents[name] = archive.extractfile(member).read()
+                native_notice = angle_source_notice(name, archive, member)
+                if native_notice:
+                    documents[f"{name} (source notice)"] = native_notice
             if name == ".cargo_vcs_info.json":
                 vcs = json.load(archive.extractfile(member))
             if name == "Cargo.toml":
@@ -155,6 +222,23 @@ def archive_notices(cache, package, checksum):
                 documents[
                     f"{name} (SQLite {version[1].decode()} copyright dedication)"
                 ] = disclaimer[0]
+    if is_angle:
+        required = {"LICENSE", "UPSTREAM", ANGLE_CHECKOUT + "LICENSE"}
+        required.update(
+            f"{ANGLE_CHECKOUT}{path} (source notice)"
+            for path in (
+                *ANGLE_NOTICE_MARKERS,
+                *ANGLE_BISON_OUTPUTS,
+                "include/EGL/egl.h",
+                "include/GLES2/gl2.h",
+                "include/KHR/khrplatform.h",
+                "src/common/third_party/base/anglebase/sha1.cc",
+                "third_party/vulkan-deps/vulkan-headers/src/include/vulkan/vulkan_core.h",
+                "third_party/zlib/google/compression_utils_portable.cc",
+            )
+        )
+        if missing := sorted(required - documents.keys()):
+            raise ValueError(f"Missing {stem} native notices: {', '.join(missing)}")
     has_license = license_file in documents or any(
         license_path(PurePosixPath(name)) for name in documents
     )
@@ -241,9 +325,64 @@ def servo_inputs(args, workspace):
     return upstream, sha256(data), gaps
 
 
+def angle_provenance(graph, metadata, dll_dir):
+    nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
+    builders = [
+        package
+        for package, _ in graph
+        if package["name"] == "mozangle"
+        and "build_dlls" in nodes[package["id"]]["features"]
+    ]
+    if not builders and dll_dir is None:
+        return []
+    if len(builders) != 1:
+        raise ValueError("Expected one resolved mozangle package with build_dlls.")
+    if dll_dir is None:
+        raise ValueError("Pass --angle-dll-dir with both DLLs from the ANGLE build.")
+
+    package = builders[0]
+    if (package["version"], package["source"]) != (ANGLE_VERSION, REGISTRY):
+        raise ValueError(f"Expected registry mozangle {ANGLE_VERSION} for the DLLs.")
+    dependency_ids = {dep["pkg"] for dep in nodes[package["id"]]["deps"]}
+    zlibs = [
+        dependency
+        for dependency, _ in graph
+        if dependency["id"] in dependency_ids and dependency["name"] == "libz-sys"
+    ]
+    if len(zlibs) != 1:
+        raise ValueError("Expected one libz-sys dependency for mozangle.")
+    zlib = zlibs[0]
+    if (
+        (zlib["version"], zlib["source"]) != (ANGLE_ZLIB_VERSION, REGISTRY)
+        or "stock-zlib" not in nodes[zlib["id"]]["features"]
+    ):
+        raise ValueError(
+            f"Expected registry libz-sys {ANGLE_ZLIB_VERSION} with stock-zlib."
+        )
+
+    provenance = [
+        f"ANGLE DLL source: mozangle {ANGLE_VERSION} (registry crate in inventory)",
+        f"ANGLE zlib source: libz-sys {ANGLE_ZLIB_VERSION} (src/zlib/LICENSE in inventory)",
+    ]
+    for dll in ANGLE_DLLS:
+        contents = (dll_dir / dll).read_bytes()
+        pe = int.from_bytes(contents[60:64], "little")
+        if (
+            contents[:2] != b"MZ"
+            or pe < 64
+            or len(contents) < pe + 24
+            or contents[pe : pe + 6] != b"PE\0\0\x64\x86"
+            or not (contents[pe + 23] & 0x20)
+        ):
+            raise ValueError(f"Expected an x64 Windows DLL at {dll_dir / dll}.")
+        provenance.append(f"ANGLE {dll} SHA-256: {sha256(contents)}")
+    return provenance
+
+
 def render(args):
     workspace = args.manifest.parent
     command = [str(args.cargo), f"+{args.toolchain}"]
+    feature_args = ["--features", ",".join(args.features)] if args.features else []
     metadata = json.loads(
         run(
             command
@@ -257,7 +396,8 @@ def render(args):
                 "1",
                 "--filter-platform",
                 TARGET,
-            ],
+            ]
+            + feature_args,
             workspace,
         )
     )
@@ -314,6 +454,7 @@ def render(args):
         gaps.append("Servo's vendored PLY BSD notice needs review.")
 
     graph = package_graph(metadata)
+    provenance = angle_provenance(graph, metadata, args.angle_dll_dir)
     supplements = supplemental_notices()
     declared = json.loads((NOTICE_DIR / "declared-licenses.json").read_bytes())
     for label, item in declared["servo_resource_licenses"].items():
@@ -355,6 +496,17 @@ def render(args):
             files, has_license, vcs, mpl_header, manifest = archive_notices(
                 cache, package, checksum
             )
+            if name == "mozangle":
+                for license_name in ("Apache-2.0", "MIT"):
+                    item = declared["licenses"][license_name]
+                    label = f"Standard {license_name} terms ({item['url']})"
+                    files[label] = read_pinned(item)
+            if (
+                args.angle_dll_dir
+                and (name, version) == ("libz-sys", ANGLE_ZLIB_VERSION)
+                and "src/zlib/LICENSE" not in files
+            ):
+                raise ValueError(f"Missing bundled zlib license in {name} {version}.")
             license_file = package["license_file"]
             if license_file and PurePosixPath(license_file).as_posix() not in files:
                 gaps.append(f"{name} {version}: declared license-file is absent.")
@@ -426,7 +578,6 @@ def render(args):
         gaps.append(
             "Provide the public URL to the corresponding modified Servo and host source."
         )
-    provenance = []
     if args.mozjs_archive:
         provenance.append(
             f"SpiderMonkey prebuilt archive SHA-256: "
@@ -441,6 +592,7 @@ def render(args):
         else "Cargo notices",
         "",
         f"Target: {TARGET}",
+        *(["Cargo features: " + ", ".join(args.features)] if args.features else []),
         f"Cargo.lock SHA-256: {sha256(lock)}",
         f"Servo upstream revision: https://github.com/servo/servo/tree/{SERVO_REVISION}",
         f"WebRust2 Servo patch SHA-256: {patch_sha}",
@@ -488,6 +640,17 @@ def main():
     )
     parser.add_argument("--cargo-home", type=Path, default=default_cargo_home)
     parser.add_argument("--toolchain", default="1.101.0")
+    parser.add_argument(
+        "--features",
+        action="append",
+        default=[],
+        help="Forward the build's Cargo feature selection to metadata. Repeat as needed.",
+    )
+    parser.add_argument(
+        "--angle-dll-dir",
+        type=Path,
+        help="Directory containing the exact libEGL.dll and libGLESv2.dll for an ANGLE build.",
+    )
     parser.add_argument(
         "--servo-patch",
         type=Path,

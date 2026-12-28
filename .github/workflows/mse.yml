@@ -14,7 +14,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: mse-${{ github.ref }}
+  group: mse-angle-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -30,6 +30,7 @@ jobs:
       WEBRUST2_SEGMENT_HEAP: "1"
       CARGO_TERM_COLOR: never
       LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      ZLIB_NO_VCPKG: "1"
     defaults:
       run:
         working-directory: mse
@@ -69,24 +70,53 @@ jobs:
           path: |
             ~/.cargo/registry
             D:\wr2
-          key: mse-v2-msvc-${{ env.PROFILE }}-${{ hashFiles('mse/Cargo.lock') }}-${{ github.sha }}
+          key: mse-v3-angle-msvc-1.101.0-${{ env.PROFILE }}-${{ hashFiles('mse/Cargo.lock', 'mse/.cargo/config.toml') }}-${{ github.sha }}
           restore-keys: |
-            mse-v2-msvc-${{ env.PROFILE }}-
-            mse-v1-msvc-${{ hashFiles('mse/Cargo.lock') }}-
-            mse-v1-msvc-
-            msvc-servo-1.101-
+            mse-v3-angle-msvc-1.101.0-${{ env.PROFILE }}-${{ hashFiles('mse/Cargo.lock', 'mse/.cargo/config.toml') }}-
       - name: Compile the patched Servo engine and Rust host
         id: build
         run: |
           ./sdk/activate.ps1 -Destination D:\sdk
-          cargo +1.101.0 build --profile $env:PROFILE --locked
+          # Cargo reports OUT_DIR for the build scripts used by this invocation, even when cached.
+          $buildScripts = @(cargo +1.101.0 build --profile $env:PROFILE --locked --features angle --message-format=json-render-diagnostics |
+            ForEach-Object {
+              if ($_ -match '"reason"\s*:\s*"build-script-executed"') {
+                $_ | ConvertFrom-Json
+              }
+            })
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          $angle = @($buildScripts | Where-Object package_id -CEQ 'registry+https://github.com/rust-lang/crates.io-index#mozangle@0.7.1')
+          if ($angle.Count -ne 1 -or !$angle[0].out_dir) {
+            throw 'Expected one build-script output directory for mozangle 0.7.1.'
+          }
+          foreach ($name in @('libGLESv2.dll', 'libEGL.dll')) {
+            $dll = Get-Item -LiteralPath (Join-Path $angle[0].out_dir $name) -Force
+            if ($dll.PSIsContainer -or !$dll.Length -or ($dll.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw "Expected a regular, nonempty mozangle output file for $name."
+            }
+          }
+          "ANGLE_OUT_DIR=$($angle[0].out_dir)" >> $env:GITHUB_ENV
+
+          if ($env:PROFILE -eq 'release') {
+            $mozjs = @($buildScripts | Where-Object package_id -CEQ 'registry+https://github.com/rust-lang/crates.io-index#mozjs_sys@153.8.0-0')
+            if ($mozjs.Count -ne 1 -or !$mozjs[0].out_dir) {
+              throw 'Expected one build-script output directory for mozjs_sys 153.8.0-0.'
+            }
+            $archive = Join-Path $mozjs[0].out_dir 'libmozjs-x86_64-pc-windows-msvc.tar.gz'
+            "MOZJS_ARCHIVE=$archive" >> $env:GITHUB_ENV
+          }
       - name: Check host arguments and input handling
         run: |
           ./sdk/activate.ps1 -Destination D:\sdk
-          cargo +1.101.0 test --profile $env:PROFILE --locked
+          $env:Path = "$env:ANGLE_OUT_DIR;$env:Path"
+          cargo +1.101.0 test --profile $env:PROFILE --locked --features angle
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./runtime.ps1 -Sdk D:\sdk -MseLibrary D:\gst-out\gstmse-1.0-0.dll -PlayLibrary D:\gst-out\gstplay-1.0-0.dll -Destination D:\app
           Copy-Item "D:\wr2\$env:PROFILE_DIR\webrust2-mse.exe" D:\app\
+          foreach ($name in @('libGLESv2.dll', 'libEGL.dll')) {
+            [IO.File]::Copy((Join-Path $env:ANGLE_OUT_DIR $name), (Join-Path 'D:\app' $name), $false)
+          }
           & D:\app\webrust2-mse.exe 'file:///invalid'
           if ($LASTEXITCODE -ne 2) { throw "Expected URL rejection" }
           exit 0
@@ -96,16 +126,12 @@ jobs:
           ./sdk/activate.ps1 -Destination D:\sdk
           cargo +1.101.0 fetch --target x86_64-pc-windows-msvc --locked
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $archives = @(Get-ChildItem -Path "D:\wr2\release\build\mozjs_sys\*\out\libmozjs-x86_64-pc-windows-msvc.tar.gz")
-          if (!$archives) { throw 'The SpiderMonkey static archive is missing.' }
-          foreach ($file in $archives) {
-            if ((Get-FileHash -LiteralPath $file.FullName).Hash -ine '0c27eeb99fdf441f38c67f7eee84bbfc47ec095d2e52f0773ef8724571c182bd') {
-              throw 'SpiderMonkey archive differs from mozjs-sys-v153.8.0-0.'
-            }
+          if ((Get-FileHash -LiteralPath $env:MOZJS_ARCHIVE).Hash -ine '0c27eeb99fdf441f38c67f7eee84bbfc47ec095d2e52f0773ef8724571c182bd') {
+            throw 'SpiderMonkey archive differs from mozjs-sys-v153.8.0-0.'
           }
           $sourceUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA"
-          $options = @('--source-url', $sourceUrl, '--mozjs-archive', $archives[0].FullName,
-            '--output', 'D:\notices\THIRD_PARTY_NOTICES.txt')
+          $options = @('--source-url', $sourceUrl, '--mozjs-archive', $env:MOZJS_ARCHIVE,
+            '--features', 'angle', '--angle-dll-dir', 'D:\app', '--output', 'D:\notices\THIRD_PARTY_NOTICES.txt')
           python -X utf8 notices/collect.py @options
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -X utf8 notices/collect.py @options --check
@@ -117,6 +143,8 @@ jobs:
             Executable = 'D:\app\webrust2-mse.exe'
             MseLibrary = 'D:\gst-out\gstmse-1.0-0.dll'
             PlayLibrary = 'D:\gst-out\gstplay-1.0-0.dll'
+            GlesLibrary = 'D:\app\libGLESv2.dll'
+            EglLibrary = 'D:\app\libEGL.dll'
             MseSource = 'D:\gst-out\gstmse-source.zip'
             PlaySource = 'D:\gst-out\gstplay-source.zip'
           }
@@ -124,6 +152,8 @@ jobs:
             Executable = 'ExecutableSha256'
             MseLibrary = 'MseSha256'
             PlayLibrary = 'PlaySha256'
+            GlesLibrary = 'GlesSha256'
+            EglLibrary = 'EglSha256'
             MseSource = 'MseSourceSha256'
             PlaySource = 'PlaySourceSha256'
           }
@@ -144,12 +174,14 @@ jobs:
           name: WebRust2-GStreamer-MSE-windows-x64
           path: D:\gst-out
           if-no-files-found: error
-      - name: Archive the developer executable
+      - name: Archive the developer executable and ANGLE libraries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: WebRust2-Servo-MSE-windows-x64
           path: |
             D:\app\webrust2-mse.exe
+            D:\app\libGLESv2.dll
+            D:\app\libEGL.dll
           if-no-files-found: error
       - name: Save compilation work for the next native build
         if: "!cancelled() && github.event_name != 'pull_request' && steps.build.outcome != 'skipped' && steps.restore.outputs.cache-hit != 'true'"

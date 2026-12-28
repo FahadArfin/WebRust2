@@ -208,6 +208,11 @@ struct Page {
     embed: Option<servo::UrlRequest>,
 }
 
+#[cfg(feature = "mse")]
+fn compact_playback(focused: bool) -> bool {
+    focused && std::env::var_os("WEBRUST2_COMPACT_JS").as_deref() != Some(std::ffi::OsStr::new("0"))
+}
+
 impl Page {
     fn open(event_loop: &ActiveEventLoop, launch: Launch) -> Result<Self, Failure> {
         let Launch { url, proxy, .. } = launch;
@@ -229,9 +234,7 @@ impl Page {
             .make_current()
             .map_err(|e| format!("Failed to activate OpenGL: {e:?}"))?;
         #[cfg(feature = "mse")]
-        let compact_js = launch.lightweight
-            && std::env::var_os("WEBRUST2_COMPACT_JS").as_deref()
-                == Some(std::ffi::OsStr::new("1"));
+        let compact_js = compact_playback(launch.lightweight);
         let preferences = Preferences {
             // The official YouTube embed follows an initial blank document.
             // Keep only the active pipeline for that single-purpose window.
@@ -242,7 +245,7 @@ impl Page {
             // Servo 0.9 measures the HTTP cache using UnitWeighter.
             network_http_cache_size: if cfg!(feature = "mse") { 64 } else { 256 },
             // Use the supported SpiderMonkey growth parameters for a
-            // single media session. The optional compact profile keeps both
+            // single media session. The compact player profile keeps both
             // baseline tiers, including the WebAssembly baseline compiler.
             #[cfg(feature = "mse")]
             js_ion_enabled: !compact_js,

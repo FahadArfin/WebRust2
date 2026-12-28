@@ -20,15 +20,23 @@ index 290d7348de7dda3372efbbea0311cf065e0d3d38..c4fe2f8bd3434ba6488b55f96d415435
              js_mem_gc_urgent_threshold_mb: 16,
              js_mem_gc_zeal_frequency: 100,
 diff --git a/components/media/backends/gstreamer/Cargo.toml b/components/media/backends/gstreamer/Cargo.toml
-index f8c07efc688c3d42db6ee6286b2dcdedbe319e33..b2b51f584f9c9a92a1d7d2fcc99e1923826d4e49 100644
+index f8c07efc688c3d42db6ee6286b2dcdedbe319e33..fa89f78668285cd960d6cf62288eb68089022b7d 100644
 --- a/components/media/backends/gstreamer/Cargo.toml
 +++ b/components/media/backends/gstreamer/Cargo.toml
-@@ -53,5 +53,8 @@ servo-media-gstreamer-render-unix = { workspace = true, features = [
+@@ -14,6 +14,7 @@ name = "servo_media_gstreamer"
+ path = "lib.rs"
+ 
+ [features]
++angle-interop = []
+ glx = ["servo-media-gstreamer-render-unix/gl-x11"]
+ wayland = ["servo-media-gstreamer-render-unix/gl-wayland"]
+ v1_28 = ["gstreamer/v1_28"]
+@@ -53,5 +54,8 @@ servo-media-gstreamer-render-unix = { workspace = true, features = [
  [target.'cfg(target_os = "android")'.dependencies]
  servo-media-gstreamer-render-android = { workspace = true }
  
 +[target.'cfg(windows)'.dependencies]
-+winapi = { workspace = true, features = ["d3d11", "dxgiformat", "dxgitype", "unknwnbase"] }
++winapi = { workspace = true, features = ["d3d11", "d3d11_1", "dxgi", "dxgi1_2", "winerror", "libloaderapi", "dxgiformat", "dxgitype", "unknwnbase"] }
 +
  [lints]
  workspace = true
@@ -2348,21 +2356,31 @@ index 0000000000000000000000000000000000000000..0eacb19333874555cd883c8488163fc5
 +}
 diff --git a/components/media/backends/gstreamer/render/interop.rs b/components/media/backends/gstreamer/render/interop.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1fb938e35efb489915e5ffa9d0c7a943317c111f
+index 0000000000000000000000000000000000000000..f520026b0c479764b911abf689db56d71ab3a8f0
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop.rs
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,147 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 +
 +//! Keep the GStreamer BGRA sample device-resident until WebRender requests it.
-+//! A GPU copy isolates the converter's pool from WGL ownership. Failure
++//! A GPU copy isolates the converter's pool from compositor ownership. Failure
 +//! disables new imports for the rest of this one-window media session.
 +
++#[cfg(feature = "angle-interop")]
++mod angle;
++#[cfg(feature = "angle-interop")]
++mod gles_upload;
 +mod surface;
++#[cfg(feature = "angle-interop")]
++use {angle as platform, gles_upload as upload};
++#[cfg(not(feature = "angle-interop"))]
 +mod upload;
++#[cfg(not(feature = "angle-interop"))]
 +mod wgl;
++#[cfg(not(feature = "angle-interop"))]
++use wgl as platform;
 +
 +use std::any::Any;
 +use std::ffi::OsStr;
@@ -2399,7 +2417,7 @@ index 0000000000000000000000000000000000000000..1fb938e35efb489915e5ffa9d0c7a943
 +    )
 +}
 +
-+impl NativeVideoLock for wgl::LockedTexture {
++impl NativeVideoLock for platform::LockedTexture {
 +    fn name(&self) -> u32 {
 +        self.id()
 +    }
@@ -2424,8 +2442,10 @@ index 0000000000000000000000000000000000000000..1fb938e35efb489915e5ffa9d0c7a943
 +    fn lock(&self, idle: Option<Box<dyn Any>>) -> Option<Box<dyn NativeVideoLock>> {
 +        let (w, h) = (self.info.width(), self.info.height());
 +        if !DISABLED.load(Ordering::Acquire) {
-+            let recycled = idle.and_then(|value| value.downcast::<wgl::LockedTexture>().ok());
-+            let existing = recycled.as_deref().and_then(wgl::LockedTexture::reusable);
++            let recycled = idle.and_then(|value| value.downcast::<platform::LockedTexture>().ok());
++            let existing = recycled
++                .as_deref()
++                .and_then(platform::LockedTexture::reusable);
 +            let acquired = match surface::copy(&self.buffer, w, h, existing) {
 +                Ok(surface::Transfer::Updated) => {
 +                    mse_probe::REUSED.fetch_add(1, Ordering::Relaxed);
@@ -2433,11 +2453,15 @@ index 0000000000000000000000000000000000000000..1fb938e35efb489915e5ffa9d0c7a943
 +                },
 +                Ok(surface::Transfer::Fresh(surface)) => {
 +                    mse_probe::CREATED.fetch_add(1, Ordering::Relaxed);
-+                    wgl::lock(surface).map(Box::new)
++                    platform::lock(surface).map(Box::new)
 +                },
 +                Err(reason) => {
-+                    // A single bad sample during renegotiation should not
-+                    // permanently disable interop for the next stream.
++                    // Never retry a timed out keyed mutex or keep allocating
++                    // shared surfaces after a producer-side failure.
++                    #[cfg(feature = "angle-interop")]
++                    if reason.starts_with("producer-") || reason == "allocation" {
++                        DISABLED.store(true, Ordering::Release);
++                    }
 +                    mse_probe::record_transfer_error(reason);
 +                    mse_probe::COPY_FAILED.fetch_add(1, Ordering::Relaxed);
 +                    let pixels = self.readback()?;
@@ -2483,12 +2507,991 @@ index 0000000000000000000000000000000000000000..1fb938e35efb489915e5ffa9d0c7a943
 +        Some(pixels)
 +    }
 +}
+diff --git a/components/media/backends/gstreamer/render/interop/angle/bridge.rs b/components/media/backends/gstreamer/render/interop/angle/bridge.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b6f52a4d1649fb766e07eb0d0b8f529eb2b62be8
+--- /dev/null
++++ b/components/media/backends/gstreamer/render/interop/angle/bridge.rs
+@@ -0,0 +1,221 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::mem::MaybeUninit;
++use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
++use std::ptr::{NonNull, null, null_mut};
++
++use winapi::Interface;
++use winapi::shared::dxgi::{IDXGIDevice, IDXGIKeyedMutex};
++use winapi::shared::dxgi1_2::{
++    DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1,
++};
++use winapi::shared::dxgiformat::DXGI_FORMAT_B8G8R8A8_UNORM;
++use winapi::shared::winerror::S_OK;
++use winapi::um::d3d11::{
++    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
++    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device,
++    ID3D11DeviceContext, ID3D11Texture2D,
++};
++use winapi::um::d3d11_1::ID3D11Device1;
++use winapi::um::unknwnbase::IUnknown;
++
++use super::super::surface::Surface;
++
++const PRODUCER_KEY: u64 = 0;
++const CONSUMER_KEY: u64 = 1;
++const ACQUIRE_TIMEOUT_MS: u32 = 8;
++const BIND_FLAGS: u32 = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
++const SHARED_FLAGS: u32 =
++    D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
++
++// Owns one COM reference and keeps the native resource on the render thread.
++struct ComPtr<T>(NonNull<T>);
++
++impl<T> ComPtr<T> {
++    // A non-null pointer must be a live COM interface with one owned reference.
++    unsafe fn from_raw(ptr: *mut T) -> Option<Self> {
++        NonNull::new(ptr).map(Self)
++    }
++
++    fn as_ptr(&self) -> *mut T {
++        self.0.as_ptr()
++    }
++
++    fn as_ref(&self) -> &T {
++        // SAFETY: The wrapper's owned reference keeps the interface alive.
++        unsafe { self.0.as_ref() }
++    }
++}
++
++impl<T> Drop for ComPtr<T> {
++    fn drop(&mut self) {
++        // SAFETY: The IUnknown methods form the prefix of each owned COM interface.
++        unsafe { self.0.cast::<IUnknown>().as_ref().Release() };
++    }
++}
++
++fn query<T: Interface>(object: &IUnknown) -> Option<ComPtr<T>> {
++    let mut ptr = null_mut();
++    // SAFETY: This live interface returns one owned reference for T's IID on success.
++    unsafe {
++        if object.QueryInterface(&T::uuidof(), &mut ptr) != S_OK {
++            return None;
++        }
++        ComPtr::from_raw(ptr.cast())
++    }
++}
++
++fn adapter_luid(device: &ID3D11Device) -> Option<(i32, u32)> {
++    let dxgi = query::<IDXGIDevice>(device)?;
++    let mut adapter = null_mut();
++    let mut desc = MaybeUninit::uninit();
++    // SAFETY: GetAdapter returns one owned reference and GetDesc initializes desc on success.
++    unsafe {
++        if dxgi.as_ref().GetAdapter(&mut adapter) != S_OK {
++            return None;
++        }
++        let adapter = ComPtr::from_raw(adapter)?;
++        if adapter.as_ref().GetDesc(desc.as_mut_ptr()) != S_OK {
++            return None;
++        }
++        let luid = desc.assume_init().AdapterLuid;
++        Some((luid.HighPart, luid.LowPart))
++    }
++}
++
++fn shared_desc(texture: &ID3D11Texture2D) -> Option<D3D11_TEXTURE2D_DESC> {
++    let mut desc = MaybeUninit::uninit();
++    // SAFETY: The live texture writes a complete descriptor.
++    let desc = unsafe {
++        texture.GetDesc(desc.as_mut_ptr());
++        desc.assume_init()
++    };
++    (desc.Width > 0
++        && desc.Height > 0
++        && desc.MipLevels == 1
++        && desc.ArraySize == 1
++        && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
++        && desc.SampleDesc.Count == 1
++        && desc.SampleDesc.Quality == 0
++        && desc.Usage == D3D11_USAGE_DEFAULT
++        && desc.BindFlags == BIND_FLAGS
++        && desc.CPUAccessFlags == 0
++        && desc.MiscFlags == SHARED_FLAGS)
++        .then_some(desc)
++}
++
++/// Copies keyed producer frames into a private texture on ANGLE's D3D11 device.
++pub(super) struct Bridge {
++    mutex: ComPtr<IDXGIKeyedMutex>,
++    shared: ComPtr<ID3D11Texture2D>,
++    local: ComPtr<ID3D11Texture2D>,
++    context: ComPtr<ID3D11DeviceContext>,
++    device: ComPtr<ID3D11Device1>,
++}
++
++impl Bridge {
++    /// Open a producer surface on ANGLE's device. Create one bridge per producer surface.
++    ///
++    /// # Safety
++    ///
++    /// A non-null consumer must point to ANGLE's live D3D11 device for this render thread.
++    /// All bridge use must be serialized with ANGLE's use of that device's immediate context.
++    pub(super) unsafe fn new(producer: &Surface, consumer: *mut ID3D11Device) -> Option<Self> {
++        // SAFETY: Surface owns both producer interfaces; the caller supplies the live consumer.
++        let (producer_device, producer_texture, consumer) = unsafe {
++            (
++                producer.device().cast::<ID3D11Device>().as_ref()?,
++                producer.texture().cast::<ID3D11Texture2D>().as_ref()?,
++                consumer.as_ref()?,
++            )
++        };
++        if adapter_luid(producer_device)? != adapter_luid(consumer)? {
++            return None;
++        }
++
++        let mut desc = shared_desc(producer_texture)?;
++        let device = query::<ID3D11Device1>(consumer)?;
++        let resource = query::<IDXGIResource1>(producer_texture)?;
++        let mut handle = null_mut();
++        let mut shared = null_mut();
++        let mut local = null_mut();
++        let mut context = null_mut();
++        // SAFETY: Both devices share an adapter. The checked resource was created with
++        // the NT-handle and keyed-mutex flags. Successful calls transfer owned handles
++        // or COM references, each immediately wrapped for cleanup.
++        unsafe {
++            if resource.as_ref().CreateSharedHandle(
++                null(),
++                DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
++                null(),
++                &mut handle,
++            ) != S_OK
++                || handle.is_null()
++            {
++                return None;
++            }
++            let handle = OwnedHandle::from_raw_handle(handle.cast());
++            if device.as_ref().OpenSharedResource1(
++                handle.as_raw_handle().cast(),
++                &ID3D11Texture2D::uuidof(),
++                &mut shared,
++            ) != S_OK
++            {
++                return None;
++            }
++            let shared = ComPtr::<ID3D11Texture2D>::from_raw(shared.cast())?;
++            drop(handle);
++
++            let opened_desc = shared_desc(shared.as_ref())?;
++            if (opened_desc.Width, opened_desc.Height) != (desc.Width, desc.Height) {
++                return None;
++            }
++            let mutex = query::<IDXGIKeyedMutex>(shared.as_ref())?;
++
++            desc.MiscFlags = 0;
++            if device.as_ref().CreateTexture2D(&desc, null(), &mut local) != S_OK {
++                return None;
++            }
++            let local = ComPtr::from_raw(local)?;
++            device.as_ref().GetImmediateContext(&mut context);
++            let context = ComPtr::from_raw(context)?;
++            Some(Self {
++                mutex,
++                shared,
++                local,
++                context,
++                device,
++            })
++        }
++    }
++
++    /// Borrow the private texture for EGLImage import. Keep the bridge alive while using it.
++    pub(super) fn texture(&self) -> *mut ID3D11Texture2D {
++        self.local.as_ptr()
++    }
++
++    /// Copy after the producer releases key 1, including before first sampling.
++    /// Discard this bridge and its producer surface if the transfer fails.
++    pub(super) fn update(&self) -> bool {
++        // SAFETY: Both compatible textures belong to this immediate context's device.
++        // ANGLE operations on that context are ordered with the copy on the render thread.
++        unsafe {
++            // Timeout and abandoned waits are non-negative HRESULTs.
++            if self
++                .mutex
++                .as_ref()
++                .AcquireSync(CONSUMER_KEY, ACQUIRE_TIMEOUT_MS)
++                != S_OK
++            {
++                return false;
++            }
++            self.context
++                .as_ref()
++                .CopyResource(self.local.as_ptr().cast(), self.shared.as_ptr().cast());
++            self.mutex.as_ref().ReleaseSync(PRODUCER_KEY) == S_OK
++                && self.device.as_ref().GetDeviceRemovedReason() == S_OK
++        }
++    }
++}
+diff --git a/components/media/backends/gstreamer/render/interop/angle/image.rs b/components/media/backends/gstreamer/render/interop/angle/image.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9aa3e0e4a48a8f35ba11b6dd37e4cba0409ced9
+--- /dev/null
++++ b/components/media/backends/gstreamer/render/interop/angle/image.rs
+@@ -0,0 +1,341 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Expose a texture from the current ANGLE device as a GLES texture.
++
++use std::ffi::{CStr, c_char, c_void};
++use std::mem;
++use std::os::windows::ffi::OsStrExt;
++use std::path::Path;
++use std::ptr::{NonNull, null_mut};
++
++use winapi::shared::minwindef::HMODULE;
++use winapi::um::d3d11::{ID3D11Device, ID3D11Texture2D};
++use winapi::um::libloaderapi::{GetModuleHandleW, GetProcAddress};
++
++type Handle = *mut c_void;
++
++const EGL_EXTENSIONS: i32 = 0x3055;
++const EGL_NONE: i32 = 0x3038;
++const EGL_DEVICE_EXT: i32 = 0x322C;
++const EGL_D3D11_DEVICE_ANGLE: i32 = 0x33A1;
++const EGL_D3D11_TEXTURE_ANGLE: u32 = 0x3484;
++const EGL_IMAGE_PRESERVED_KHR: i32 = 0x30D2;
++const EGL_TRUE: i32 = 1;
++
++const GL_NO_ERROR: u32 = 0;
++const GL_EXTENSIONS: u32 = 0x1F03;
++const GL_TEXTURE_2D: u32 = 0x0DE1;
++const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
++const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
++const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
++const GL_TEXTURE_WRAP_S: u32 = 0x2802;
++const GL_TEXTURE_WRAP_T: u32 = 0x2803;
++const GL_LINEAR: i32 = 0x2601;
++const GL_CLAMP_TO_EDGE: i32 = 0x812F;
++
++#[derive(Clone, Copy)]
++struct Egl {
++    current_display: unsafe extern "system" fn() -> Handle,
++    current_context: unsafe extern "system" fn() -> Handle,
++    get_error: unsafe extern "system" fn() -> i32,
++    query_string: unsafe extern "system" fn(Handle, i32) -> *const c_char,
++    get_proc_address: unsafe extern "system" fn(*const c_char) -> *const c_void,
++}
++
++#[derive(Clone, Copy)]
++struct Gl {
++    get_string: unsafe extern "system" fn(u32) -> *const c_char,
++    get_error: unsafe extern "system" fn() -> u32,
++    flush: unsafe extern "system" fn(),
++    get_integer: unsafe extern "system" fn(u32, *mut i32),
++    gen_textures: unsafe extern "system" fn(i32, *mut u32),
++    delete_textures: unsafe extern "system" fn(i32, *const u32),
++    bind_texture: unsafe extern "system" fn(u32, u32),
++    texture_parameter: unsafe extern "system" fn(u32, u32, i32),
++}
++
++type QueryDisplayAttrib = unsafe extern "system" fn(Handle, i32, *mut isize) -> u32;
++type QueryDeviceAttrib = unsafe extern "system" fn(Handle, i32, *mut isize) -> u32;
++
++fn loaded_module(path: &Path) -> Option<HMODULE> {
++    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
++    // SAFETY: The full path is NUL-terminated. Servo links its app-local ANGLE
++    // DLLs for the process lifetime, so these handles are borrowed.
++    NonNull::new(unsafe { GetModuleHandleW(path.as_ptr()) }).map(NonNull::as_ptr)
++}
++
++fn exported_address(module: HMODULE, name: &CStr) -> Option<*const c_void> {
++    // SAFETY: The module is a loaded app-local ANGLE DLL and the name is terminated.
++    let address = unsafe { GetProcAddress(module, name.as_ptr()) }.cast::<c_void>();
++    (!address.is_null()).then_some(address.cast_const())
++}
++
++macro_rules! function {
++    ($address:expr) => {{
++        let address: *const c_void = $address?;
++        // SAFETY: Each call site resolves the corresponding ANGLE entry point
++        // and specifies its signature from the EGL or GLES headers.
++        unsafe { mem::transmute::<*const c_void, _>(address) }
++    }};
++}
++
++// ANGLE owns the queried strings. Inspect each one before making another call.
++unsafe fn has_extension(extensions: *const c_char, name: &[u8]) -> bool {
++    !extensions.is_null()
++        && unsafe { CStr::from_ptr(extensions) }
++            .to_bytes()
++            .split(|byte| byte.is_ascii_whitespace())
++            .any(|extension| extension == name)
++}
++
++impl Egl {
++    fn load(module: HMODULE) -> Option<Self> {
++        let address = |name| exported_address(module, name);
++        Some(Self {
++            current_display: function!(address(c"eglGetCurrentDisplay")),
++            current_context: function!(address(c"eglGetCurrentContext")),
++            get_error: function!(address(c"eglGetError")),
++            query_string: function!(address(c"eglQueryString")),
++            get_proc_address: function!(address(c"eglGetProcAddress")),
++        })
++    }
++
++    fn extension_address(&self, name: &CStr) -> Option<*const c_void> {
++        // SAFETY: The name is NUL-terminated.
++        let address = unsafe { (self.get_proc_address)(name.as_ptr()) };
++        (!address.is_null()).then_some(address)
++    }
++
++    fn report_error(&self, operation: &str) {
++        // SAFETY: eglGetError reads this thread's EGL error state.
++        let error = unsafe { (self.get_error)() };
++        log::debug!("ANGLE {operation} failed with EGL error {error:#x}");
++    }
++
++    fn query_device(&self, display: Handle) -> Option<NonNull<ID3D11Device>> {
++        let query_display: QueryDisplayAttrib =
++            function!(self.extension_address(c"eglQueryDisplayAttribEXT"));
++        let query_device: QueryDeviceAttrib =
++            function!(self.extension_address(c"eglQueryDeviceAttribEXT"));
++
++        // SAFETY: The caller supplied the current display, and the extension
++        // queries write only to the provided pointer-sized attribute values.
++        unsafe {
++            let mut device = 0;
++            if query_display(display, EGL_DEVICE_EXT, &mut device) == 0 {
++                self.report_error("eglQueryDisplayAttribEXT");
++                return None;
++            }
++            let device = NonNull::new(device as Handle)?;
++            // Surfman creates an external EGLDevice with no owning display.
++            // mozangle 0.7.1's eglQueryDeviceStringEXT dereferences that absent
++            // owner. Ask directly for the D3D11 attribute, as surfman does.
++            // ANGLE validates both deviceD3D and the precise device type here.
++            let mut d3d11 = 0;
++            if query_device(device.as_ptr(), EGL_D3D11_DEVICE_ANGLE, &mut d3d11) == 0 {
++                self.report_error("eglQueryDeviceAttribEXT");
++                return None;
++            }
++            NonNull::new(d3d11 as *mut ID3D11Device)
++        }
++    }
++}
++
++impl Gl {
++    fn load(module: HMODULE) -> Option<Self> {
++        let address = |name| exported_address(module, name);
++        Some(Self {
++            get_string: function!(address(c"glGetString")),
++            get_error: function!(address(c"glGetError")),
++            flush: function!(address(c"glFlush")),
++            get_integer: function!(address(c"glGetIntegerv")),
++            gen_textures: function!(address(c"glGenTextures")),
++            delete_textures: function!(address(c"glDeleteTextures")),
++            bind_texture: function!(address(c"glBindTexture")),
++            texture_parameter: function!(address(c"glTexParameteri")),
++        })
++    }
++
++    fn succeeded(&self, operation: &str) -> bool {
++        // SAFETY: The context that issued the GL commands is still current.
++        let error = unsafe { (self.get_error)() };
++        if error != GL_NO_ERROR {
++            log::debug!("ANGLE {operation} failed with GLES error {error:#x}");
++        }
++        error == GL_NO_ERROR
++    }
++}
++
++/// A thread-bound EGL display and context that support D3D11 image imports.
++#[derive(Clone, Copy)]
++pub(super) struct Context {
++    egl: Egl,
++    gl: Gl,
++    display: NonNull<c_void>,
++    context: NonNull<c_void>,
++    device: NonNull<ID3D11Device>,
++    create_image: unsafe extern "system" fn(Handle, Handle, u32, Handle, *const i32) -> Handle,
++    destroy_image: unsafe extern "system" fn(Handle, Handle) -> u32,
++    target_image: unsafe extern "system" fn(u32, Handle),
++}
++
++impl Context {
++    pub(super) fn current() -> Option<Self> {
++        let executable = std::env::current_exe().ok()?;
++        let egl = Egl::load(loaded_module(&executable.with_file_name("libEGL.dll"))?)?;
++
++        // SAFETY: These queries inspect the current EGL state of this thread.
++        let (display, context) = unsafe {
++            (
++                NonNull::new((egl.current_display)())?,
++                NonNull::new((egl.current_context)())?,
++            )
++        };
++        let gl = Gl::load(loaded_module(&executable.with_file_name("libGLESv2.dll"))?)?;
++
++        // SAFETY: The display and GLES context are current on this thread and
++        // their extension strings remain readable during these checks.
++        let supported = unsafe {
++            let display_extensions = (egl.query_string)(display.as_ptr(), EGL_EXTENSIONS);
++            has_extension(display_extensions, b"EGL_ANGLE_image_d3d11_texture")
++                && has_extension(display_extensions, b"EGL_KHR_image_base")
++                && has_extension(
++                    (egl.query_string)(null_mut(), EGL_EXTENSIONS),
++                    b"EGL_EXT_device_query",
++                )
++                && has_extension((gl.get_string)(GL_EXTENSIONS), b"GL_OES_EGL_image")
++        };
++        if !supported {
++            return None;
++        }
++
++        Some(Self {
++            egl,
++            gl,
++            display,
++            context,
++            device: egl.query_device(display.as_ptr())?,
++            create_image: function!(egl.extension_address(c"eglCreateImageKHR")),
++            destroy_image: function!(egl.extension_address(c"eglDestroyImageKHR")),
++            target_image: function!(egl.extension_address(c"glEGLImageTargetTexture2DOES")),
++        })
++    }
++
++    /// Borrow the underlying D3D11 device while this context remains current.
++    pub(super) fn device(&self) -> *mut ID3D11Device {
++        if self.is_current() {
++            self.device.as_ptr()
++        } else {
++            null_mut()
++        }
++    }
++
++    pub(super) fn is_current(&self) -> bool {
++        // SAFETY: These queries only inspect the calling thread's EGL bindings.
++        unsafe {
++            (self.egl.current_display)() == self.display.as_ptr()
++                && (self.egl.current_context)() == self.context.as_ptr()
++        }
++    }
++
++    pub(super) fn flush(&self) -> bool {
++        if !self.is_current() {
++            return false;
++        }
++        // SAFETY: The matching GLES context is current on this thread.
++        unsafe { (self.gl.flush)() };
++        self.gl.succeeded("glFlush")
++    }
++
++    /// # Safety
++    /// `texture` must be a live BGRA D3D11 shader resource from this context's
++    /// device. Keep it alive until the image is dropped with this context current.
++    pub(super) unsafe fn import(&self, texture: *mut ID3D11Texture2D) -> Option<Image> {
++        if texture.is_null() || !self.is_current() || !self.gl.succeeded("before image import") {
++            return None;
++        }
++
++        let attributes = [EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE];
++        // SAFETY: The caller supplies a live texture from this display's device.
++        // EGL_ANGLE_image_d3d11_texture requires EGL_NO_CONTEXT for this target.
++        let handle = unsafe {
++            (self.create_image)(
++                self.display.as_ptr(),
++                null_mut(),
++                EGL_D3D11_TEXTURE_ANGLE,
++                texture.cast(),
++                attributes.as_ptr(),
++            )
++        };
++        let Some(handle) = NonNull::new(handle) else {
++            self.egl.report_error("eglCreateImageKHR");
++            return None;
++        };
++        let mut image = Image {
++            context: *self,
++            handle,
++            id: 0,
++        };
++
++        let mut previous = 0;
++        // SAFETY: The context is current, and both outputs have space for one value.
++        unsafe {
++            (self.gl.get_integer)(GL_TEXTURE_BINDING_2D, &mut previous);
++            (self.gl.gen_textures)(1, &mut image.id);
++        }
++        if !self.gl.succeeded("allocate image texture") || image.id == 0 {
++            return None;
++        }
++
++        // SAFETY: The new texture belongs to this context, and the display owns
++        // the live EGL image. Restore the active unit's binding after the import.
++        unsafe {
++            (self.gl.bind_texture)(GL_TEXTURE_2D, image.id);
++            if !self.gl.succeeded("bind image texture") {
++                return None;
++            }
++            (self.target_image)(GL_TEXTURE_2D, handle.as_ptr());
++            (self.gl.texture_parameter)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++            (self.gl.texture_parameter)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++            (self.gl.texture_parameter)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++            (self.gl.texture_parameter)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++            (self.gl.bind_texture)(GL_TEXTURE_2D, previous as u32);
++        }
++        self.gl.succeeded("import image texture").then_some(image)
++    }
++}
++
++/// An EGL image and GLES texture that must be dropped with their context current.
++pub(super) struct Image {
++    context: Context,
++    handle: NonNull<c_void>,
++    id: u32,
++}
++
++impl Image {
++    pub(super) fn id(&self) -> u32 {
++        self.id
++    }
++}
++
++impl Drop for Image {
++    fn drop(&mut self) {
++        if !self.context.is_current() {
++            log::debug!("ANGLE image dropped without its EGL context current");
++            return;
++        }
++        // SAFETY: The original context is current and this guard owns both objects.
++        unsafe {
++            if self.id != 0 {
++                (self.context.gl.delete_textures)(1, &self.id);
++            }
++            if (self.context.destroy_image)(self.context.display.as_ptr(), self.handle.as_ptr())
++                == 0
++            {
++                self.context.egl.report_error("eglDestroyImageKHR");
++            }
++        }
++    }
++}
+diff --git a/components/media/backends/gstreamer/render/interop/angle/mod.rs b/components/media/backends/gstreamer/render/interop/angle/mod.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dcd833987f0c8d2e3a15ba732b380ce439a3c8e5
+--- /dev/null
++++ b/components/media/backends/gstreamer/render/interop/angle/mod.rs
+@@ -0,0 +1,74 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Share only a keyed, GPU-only copy. The compositor consumes it into its
++//! own device-local texture, so no mutex is held while a frame is drawn.
++mod bridge;
++mod image;
++
++use super::surface::Surface;
++use crate::mse_probe;
++
++// Drop the EGL image before its backing texture, then the shared source.
++// All operations including cleanup run on the compositor's GL thread.
++pub(super) struct LockedTexture {
++    image: image::Image,
++    bridge: bridge::Bridge,
++    surface: Surface,
++    context: image::Context,
++    locked: bool,
++}
++
++fn failed<T>(reason: &'static str) -> Option<T> {
++    mse_probe::record_transfer_error(reason);
++    None
++}
++
++pub(super) fn lock(surface: Surface) -> Option<LockedTexture> {
++    let context = image::Context::current().or_else(|| failed("angle-context"))?;
++    // SAFETY: The current display owns the device. The surface and current
++    // context stay live throughout bridge creation and EGL image import.
++    let bridge = unsafe { bridge::Bridge::new(&surface, context.device()) }
++        .or_else(|| failed("angle-bridge"))?;
++    if !bridge.update() {
++        return failed("angle-copy");
++    }
++    // SAFETY: The bridge owns the initialized texture on this display's
++    // device and outlives the image via the field declaration order.
++    let image = unsafe { context.import(bridge.texture()) }.or_else(|| failed("angle-image"))?;
++    Some(LockedTexture {
++        image,
++        bridge,
++        surface,
++        context,
++        locked: true,
++    })
++}
++
++impl LockedTexture {
++    pub(super) fn id(&self) -> u32 {
++        self.image.id()
++    }
++
++    pub(super) fn reusable(&self) -> Option<&Surface> {
++        (!self.locked && self.context.is_current()).then_some(&self.surface)
++    }
++
++    pub(super) fn unlock(&mut self) -> bool {
++        if !self.locked || !self.context.flush() {
++            return false;
++        }
++        self.locked = false;
++        true
++    }
++
++    pub(super) fn relock(&mut self) -> bool {
++        if self.locked || !self.context.is_current() || !self.bridge.update() {
++            mse_probe::record_transfer_error("angle-refresh");
++            return false;
++        }
++        self.locked = true;
++        true
++    }
++}
+diff --git a/components/media/backends/gstreamer/render/interop/gles_upload.rs b/components/media/backends/gstreamer/render/interop/gles_upload.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..8c7b96be5632f493c823104bfbbe6ce3f04cbeb5
+--- /dev/null
++++ b/components/media/backends/gstreamer/render/interop/gles_upload.rs
+@@ -0,0 +1,319 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Upload a temporary BGRA video texture on the ANGLE compositor thread.
++
++use std::ffi::{CStr, c_char, c_void};
++
++const GL_TEXTURE_2D: u32 = 0x0DE1;
++const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
++const GL_MAX_TEXTURE_SIZE: u32 = 0x0D33;
++const GL_TEXTURE_WIDTH: u32 = 0x1000;
++const GL_TEXTURE_HEIGHT: u32 = 0x1001;
++const GL_TEXTURE_MIN_FILTER: u32 = 0x2801;
++const GL_TEXTURE_MAG_FILTER: u32 = 0x2800;
++const GL_TEXTURE_WRAP_S: u32 = 0x2802;
++const GL_TEXTURE_WRAP_T: u32 = 0x2803;
++const GL_LINEAR: i32 = 0x2601;
++const GL_CLAMP_TO_EDGE: i32 = 0x812F;
++const GL_RGBA: u32 = 0x1908;
++const GL_BGRA_EXT: u32 = 0x80E1;
++const GL_UNSIGNED_BYTE: u32 = 0x1401;
++const GL_VERSION: u32 = 0x1F02;
++const GL_EXTENSIONS: u32 = 0x1F03;
++const GL_PIXEL_UNPACK_BUFFER: u32 = 0x88EC;
++const GL_PIXEL_UNPACK_BUFFER_BINDING: u32 = 0x88EF;
++const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5;
++const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2;
++const GL_UNPACK_SKIP_ROWS: u32 = 0x0CF3;
++const GL_UNPACK_SKIP_PIXELS: u32 = 0x0CF4;
++
++// GLES2 core supports alignment. The remaining settings require GLES3 or
++// EXT_unpack_subimage, and all affect 2D client-memory uploads.
++const UNPACK_SETTINGS: [(u32, i32); 4] = [
++    (GL_UNPACK_ALIGNMENT, 1),
++    (GL_UNPACK_ROW_LENGTH, 0),
++    (GL_UNPACK_SKIP_ROWS, 0),
++    (GL_UNPACK_SKIP_PIXELS, 0),
++];
++
++type Module = *mut c_void;
++type CurrentHandle = unsafe extern "system" fn() -> *mut c_void;
++type GetTexLevel = unsafe extern "system" fn(u32, i32, u32, *mut i32);
++
++#[link(name = "kernel32")]
++unsafe extern "system" {
++    fn GetModuleHandleW(name: *const u16) -> Module;
++    fn GetProcAddress(module: Module, name: *const c_char) -> *mut c_void;
++}
++
++fn loaded_module(name: &str) -> Option<Module> {
++    let name: Vec<_> = name.encode_utf16().chain([0]).collect();
++    // SAFETY: name is NUL terminated. Surfman's EGL library and ANGLE's GLES
++    // implementation remain loaded while the compositor uses the context.
++    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
++    (!module.is_null()).then_some(module)
++}
++
++// Keep the exports and their Windows calling conventions together.
++macro_rules! angle_exports {
++    ($table:ident { $($field:ident: $name:literal => $ty:ty,)+ }) => {
++        #[derive(Clone, Copy)]
++        struct $table {
++            $($field: $ty,)+
++        }
++
++        impl $table {
++            /// The matching ANGLE module must remain loaded while the table is used.
++            unsafe fn resolve(module: Module) -> Option<Self> {
++                Some(Self {
++                    $($field: {
++                        // SAFETY: the caller provides the matching live DLL and
++                        // the declaration describes its export's ABI.
++                        let address = unsafe { GetProcAddress(module, $name.as_ptr()) };
++                        if address.is_null() {
++                            return None;
++                        }
++                        unsafe { std::mem::transmute::<*mut c_void, $ty>(address) }
++                    },)+
++                })
++            }
++        }
++    };
++}
++
++angle_exports! {
++    Egl {
++        get_current_context: c"eglGetCurrentContext" => CurrentHandle,
++        get_current_display: c"eglGetCurrentDisplay" => CurrentHandle,
++    }
++}
++
++angle_exports! {
++    Gles {
++        get_string: c"glGetString" => unsafe extern "system" fn(u32) -> *const c_char,
++        get_integer: c"glGetIntegerv" => unsafe extern "system" fn(u32, *mut i32),
++        get_tex_level: c"glGetTexLevelParameterivANGLE" => GetTexLevel,
++        gen_textures: c"glGenTextures" => unsafe extern "system" fn(i32, *mut u32),
++        delete_textures: c"glDeleteTextures" => unsafe extern "system" fn(i32, *const u32),
++        bind_texture: c"glBindTexture" => unsafe extern "system" fn(u32, u32),
++        bind_buffer: c"glBindBuffer" => unsafe extern "system" fn(u32, u32),
++        tex_parameter: c"glTexParameteri" => unsafe extern "system" fn(u32, u32, i32),
++        pixel_store: c"glPixelStorei" => unsafe extern "system" fn(u32, i32),
++        tex_image: c"glTexImage2D" => unsafe extern "system" fn(
++            u32, i32, i32, i32, i32, i32, u32, u32, *const c_void,
++        ),
++    }
++}
++
++#[derive(Clone, Copy)]
++struct Context {
++    egl: Egl,
++    // Raw handles also keep the texture !Send and !Sync.
++    context: *mut c_void,
++    display: *mut c_void,
++}
++
++impl Context {
++    fn is_current(self) -> bool {
++        // SAFETY: the entry points query this thread's current EGL handles.
++        unsafe {
++            (self.egl.get_current_context)() == self.context
++                && (self.egl.get_current_display)() == self.display
++        }
++    }
++}
++
++pub(super) struct UploadedTexture {
++    id: u32,
++    context: Context,
++    gl: Gles,
++}
++
++impl UploadedTexture {
++    pub(super) fn id(&self) -> u32 {
++        self.id
++    }
++}
++
++impl Drop for UploadedTexture {
++    fn drop(&mut self) {
++        if self.context.is_current() {
++            // SAFETY: the creating context is current and owns this texture.
++            unsafe { (self.gl.delete_textures)(1, &self.id) };
++        }
++    }
++}
++
++struct UploadState {
++    context: Context,
++    gl: Gles,
++    texture: u32,
++    unpack_buffer: Option<u32>,
++    unpack_settings: &'static [(u32, i32)],
++    unpack_values: [i32; UNPACK_SETTINGS.len()],
++}
++
++impl Drop for UploadState {
++    fn drop(&mut self) {
++        if !self.context.is_current() {
++            return;
++        }
++        // SAFETY: these values were read from the current compositor context.
++        unsafe {
++            for (&(parameter, _), value) in self.unpack_settings.iter().zip(self.unpack_values) {
++                (self.gl.pixel_store)(parameter, value);
++            }
++            if let Some(buffer) = self.unpack_buffer {
++                (self.gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, buffer);
++            }
++            (self.gl.bind_texture)(GL_TEXTURE_2D, self.texture);
++        }
++    }
++}
++
++/// Upload tightly packed, top-down, straight-alpha BGRA on the current ANGLE context.
++pub(super) fn upload(bgra: &[u8], width: u32, height: u32) -> Option<UploadedTexture> {
++    let width = i32::try_from(width).ok()?;
++    let height = i32::try_from(height).ok()?;
++    let byte_len = (width as usize)
++        .checked_mul(height as usize)?
++        .checked_mul(4)?;
++    if width == 0 || height == 0 || bgra.len() != byte_len {
++        return None;
++    }
++
++    // SAFETY: resolve the already loaded ANGLE modules and use the calling
++    // thread's current context. Verify client unpack state before GL reads pixels.
++    unsafe {
++        let egl = Egl::resolve(loaded_module("libEGL.dll")?)?;
++        let context = Context {
++            egl,
++            context: (egl.get_current_context)(),
++            display: (egl.get_current_display)(),
++        };
++        if context.context.is_null() || context.display.is_null() {
++            return None;
++        }
++        let gl = Gles::resolve(loaded_module("libGLESv2.dll")?)?;
++        let version = (gl.get_string)(GL_VERSION);
++        let extensions = (gl.get_string)(GL_EXTENSIONS);
++        if version.is_null() || extensions.is_null() {
++            return None;
++        }
++        let major: u32 = CStr::from_ptr(version)
++            .to_str()
++            .ok()?
++            .strip_prefix("OpenGL ES ")?
++            .split_once('.')?
++            .0
++            .parse()
++            .ok()?;
++        let extensions = CStr::from_ptr(extensions).to_bytes();
++        let has = |name: &[u8]| {
++            extensions
++                .split(|byte| *byte == b' ')
++                .any(|ext| ext == name)
++        };
++        if major < 2 || !has(b"GL_ANGLE_get_tex_level_parameter") {
++            return None;
++        }
++
++        let integer = |parameter| {
++            let mut value = i32::MIN;
++            (gl.get_integer)(parameter, &mut value);
++            (value != i32::MIN).then_some(value)
++        };
++        let max_size = integer(GL_MAX_TEXTURE_SIZE)?;
++        if width > max_size || height > max_size {
++            return None;
++        }
++
++        let mut rgba = Vec::new();
++        let (format, pixels) = if has(b"GL_EXT_texture_format_BGRA8888") {
++            (GL_BGRA_EXT, bgra)
++        } else {
++            rgba.try_reserve_exact(byte_len).ok()?;
++            rgba.extend_from_slice(bgra);
++            for pixel in rgba.chunks_exact_mut(4) {
++                pixel.swap(0, 2);
++            }
++            (GL_RGBA, rgba.as_slice())
++        };
++
++        let unpack_settings = if major >= 3 || has(b"GL_EXT_unpack_subimage") {
++            &UNPACK_SETTINGS[..]
++        } else {
++            &UNPACK_SETTINGS[..1]
++        };
++        let mut unpack_values = [0; UNPACK_SETTINGS.len()];
++        for (&(parameter, _), value) in unpack_settings.iter().zip(&mut unpack_values) {
++            *value = integer(parameter)?;
++        }
++        let unpack_buffer = if major >= 3 || has(b"GL_NV_pixel_buffer_object") {
++            Some(integer(GL_PIXEL_UNPACK_BUFFER_BINDING)? as u32)
++        } else {
++            None
++        };
++        let previous_texture = integer(GL_TEXTURE_BINDING_2D)? as u32;
++
++        let mut id = 0;
++        (gl.gen_textures)(1, &mut id);
++        if id == 0 {
++            return None;
++        }
++        let texture = UploadedTexture { id, context, gl };
++        let _state = UploadState {
++            context,
++            gl,
++            texture: previous_texture,
++            unpack_buffer,
++            unpack_settings,
++            unpack_values,
++        };
++        (gl.bind_texture)(GL_TEXTURE_2D, id);
++        if integer(GL_TEXTURE_BINDING_2D)? as u32 != id {
++            return None;
++        }
++        if unpack_buffer.is_some() {
++            (gl.bind_buffer)(GL_PIXEL_UNPACK_BUFFER, 0);
++            if integer(GL_PIXEL_UNPACK_BUFFER_BINDING)? != 0 {
++                return None;
++            }
++        }
++        for &(parameter, value) in unpack_settings {
++            (gl.pixel_store)(parameter, value);
++            if integer(parameter)? != value {
++                return None;
++            }
++        }
++
++        (gl.tex_parameter)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        (gl.tex_parameter)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        (gl.tex_parameter)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        (gl.tex_parameter)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        (gl.tex_image)(
++            GL_TEXTURE_2D,
++            0,
++            format as i32,
++            width,
++            height,
++            0,
++            format,
++            GL_UNSIGNED_BYTE,
++            pixels.as_ptr().cast(),
++        );
++
++        // A failed upload leaves the new level undefined. Query its dimensions
++        // without consuming any pending compositor error via glGetError.
++        for (parameter, expected) in [(GL_TEXTURE_WIDTH, width), (GL_TEXTURE_HEIGHT, height)] {
++            let mut actual = 0;
++            (gl.get_tex_level)(GL_TEXTURE_2D, 0, parameter, &mut actual);
++            if actual != expected {
++                return None;
++            }
++        }
++        Some(texture)
++    }
++}
 diff --git a/components/media/backends/gstreamer/render/interop/surface.rs b/components/media/backends/gstreamer/render/interop/surface.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9202b5ba26890d7320176bb8dd824332563c4b99
+index 0000000000000000000000000000000000000000..3b19cac9fc4a291cc469832774c9f0da1daeae47
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/surface.rs
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,432 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -2507,6 +3510,11 @@ index 0000000000000000000000000000000000000000..9202b5ba26890d7320176bb8dd824332
 +    D3D11_RESOURCE_DIMENSION_TEXTURE2D, D3D11_RESOURCE_DIMENSION_UNKNOWN, D3D11_TEXTURE2D_DESC,
 +    D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceChild, ID3D11DeviceContext, ID3D11Resource,
 +    ID3D11Texture2D,
++};
++
++#[cfg(feature = "angle-interop")]
++use winapi::um::d3d11::{
++    D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
 +};
 +
 +const GST_D3D11_MEMORY_NATIVE_TYPE_TEXTURE_2D: c_int = 2;
@@ -2595,6 +3603,58 @@ index 0000000000000000000000000000000000000000..9202b5ba26890d7320176bb8dd824332
 +}
 +
 +impl Surface {
++    #[cfg(not(feature = "angle-interop"))]
++    fn write(&self, copy: impl FnOnce()) -> Result<(), &'static str> {
++        copy();
++        Ok(())
++    }
++
++    #[cfg(feature = "angle-interop")]
++    fn write(&self, copy: impl FnOnce()) -> Result<(), &'static str> {
++        use winapi::Interface;
++        use winapi::shared::dxgi::IDXGIKeyedMutex;
++        use winapi::shared::winerror::S_OK;
++
++        // The converter and compositor use separate D3D11 devices. Only
++        // our own bounded, GPU-only allocation can be shared between them.
++        struct Key(NonNull<IDXGIKeyedMutex>, bool);
++        impl Drop for Key {
++            fn drop(&mut self) {
++                // SAFETY: QueryInterface transferred a reference to this
++                // guard. Release an acquired key on unwinding before drop.
++                unsafe {
++                    if self.1 {
++                        self.0.as_ref().ReleaseSync(1);
++                    }
++                    self.0.as_ref().Release();
++                }
++            }
++        }
++        let mut raw = null_mut();
++        // SAFETY: This surface owns a live keyed texture. QueryInterface
++        // writes the requested interface on success. Never treat an abandoned
++        // wait or timeout as ownership, even though both are positive.
++        unsafe {
++            if self
++                .texture
++                .as_ref()
++                .QueryInterface(&IDXGIKeyedMutex::uuidof(), &mut raw)
++                != S_OK
++            {
++                return Err("producer-mutex");
++            }
++            let mut key = Key(NonNull::new(raw.cast()).ok_or("producer-mutex")?, false);
++            if key.0.as_ref().AcquireSync(0, 8) != S_OK {
++                return Err("producer-wait");
++            }
++            key.1 = true;
++            copy();
++            let result = key.0.as_ref().ReleaseSync(1);
++            key.1 = false;
++            (result == S_OK).then_some(()).ok_or("producer-release")
++        }
++    }
++
 +    pub(super) fn device(&self) -> *mut c_void {
 +        self.device.as_ptr().cast()
 +    }
@@ -2793,6 +3853,9 @@ index 0000000000000000000000000000000000000000..9202b5ba26890d7320176bb8dd824332
 +        Usage: D3D11_USAGE_DEFAULT,
 +        BindFlags: D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET,
 +        CPUAccessFlags: 0,
++        #[cfg(feature = "angle-interop")]
++        MiscFlags: D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
++        #[cfg(not(feature = "angle-interop"))]
 +        MiscFlags: 0,
 +    };
 +    let source_box = D3D11_BOX {
@@ -2808,19 +3871,21 @@ index 0000000000000000000000000000000000000000..9202b5ba26890d7320176bb8dd824332
 +        && reusable.size == (width, height)
 +    {
 +        // SAFETY: Reusable storage came from the exact descriptor below and
-+        // has already been unlocked by WGL. Device, dimensions, source bounds
++        // was released by the compositor. Device, dimensions, source bounds
 +        // and context were verified. The GstD3D11Device lock is held.
 +        unsafe {
-+            context.as_ref().CopySubresourceRegion(
-+                reusable.texture.as_ptr().cast(),
-+                0,
-+                0,
-+                0,
-+                0,
-+                source.as_ptr(),
-+                subresource,
-+                &source_box,
-+            );
++            reusable.write(|| {
++                context.as_ref().CopySubresourceRegion(
++                    reusable.texture.as_ptr().cast(),
++                    0,
++                    0,
++                    0,
++                    0,
++                    source.as_ptr(),
++                    subresource,
++                    &source_box,
++                )
++            })?;
 +            return (device.as_ref().GetDeviceRemovedReason() >= 0)
 +                .then_some(Transfer::Updated)
 +                .ok_or("device-removed");
@@ -2842,16 +3907,18 @@ index 0000000000000000000000000000000000000000..9202b5ba26890d7320176bb8dd824332
 +            device,
 +            size: (width, height),
 +        };
-+        context.as_ref().CopySubresourceRegion(
-+            texture.as_ptr().cast(),
-+            0,
-+            0,
-+            0,
-+            0,
-+            source.as_ptr(),
-+            subresource,
-+            &source_box,
-+        );
++        surface.write(|| {
++            context.as_ref().CopySubresourceRegion(
++                texture.as_ptr().cast(),
++                0,
++                0,
++                0,
++                0,
++                source.as_ptr(),
++                subresource,
++                &source_box,
++            )
++        })?;
 +        (device.as_ref().GetDeviceRemovedReason() >= 0)
 +            .then_some(Transfer::Fresh(surface))
 +            .ok_or("device-removed")

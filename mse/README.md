@@ -2,7 +2,7 @@
 
 Experimental native Rust window using Servo 0.9.0 plus the source changes in [servo-mse.patch](servo-mse.patch). Use public test content only. This build lacks a security sandbox for the native host. It never launches another browser. The page sees the real URL. Do not enter credentials or open private links.
 
-The patch connects MediaSource object URLs, SourceBuffer updates, and HTMLMediaElement to the GStreamer MSE library on Windows. It keeps D3D11 decoders eligible for compatible streams, alongside software decoders. The final Servo compositor uses OpenGL. The focused player can keep decoded frames in GPU memory through D3D11 conversion, a GPU-side copy and WGL interop. The presentation texture is reused. A canvas pixel request or unsupported configuration can still require CPU access.
+The patch connects MediaSource object URLs, SourceBuffer updates, and HTMLMediaElement to the GStreamer MSE library on Windows. It keeps D3D11 decoders eligible for compatible streams, alongside software decoders. The Windows CI build runs Servo's GLES compositor over ANGLE and D3D11. Focused playback can keep decoded frames in GPU memory through D3D11 conversion and a reusable pair of GPU textures. The regular Cargo build retains the WGL implementation for comparisons. A canvas pixel request or unsupported configuration can still require CPU access.
 
 ## Play a public stream
 
@@ -29,9 +29,18 @@ $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
 ./gst/play/prepare.ps1 -Destination D:\wr-gst-play-source
 ./gst/play/build.ps1 -Sdk D:\wr-sdk -Source D:\wr-gst-play-source -Output D:\wr-gst-play
 $env:CARGO_BUILD_JOBS = "2"
-cargo +1.101.0 build --locked
+$env:ZLIB_NO_VCPKG = "1"
+$env:WEBRUST2_SEGMENT_HEAP = "1"
+$build = @(cargo +1.101.0 build --locked --features angle --message-format=json-render-diagnostics |
+    ForEach-Object { if ($_ -match '"reason":"build-script-executed"') { $_ | ConvertFrom-Json } })
+if ($LASTEXITCODE) { throw 'Build failed.' }
+$angle = @($build | Where-Object package_id -CEQ 'registry+https://github.com/rust-lang/crates.io-index#mozangle@0.7.1')
+if ($angle.Count -ne 1) { throw 'Cannot locate the matching ANGLE build.' }
 ./runtime.ps1 -Sdk D:\wr-sdk -MseLibrary D:\wr-gst-mse\gstmse-1.0-0.dll -PlayLibrary D:\wr-gst-play\gstplay-1.0-0.dll -Destination D:\wr-app
 Copy-Item ./target/debug/webrust2-mse.exe D:\wr-app/
+foreach ($dll in 'libEGL.dll', 'libGLESv2.dll') {
+    Copy-Item -LiteralPath (Join-Path $angle[0].out_dir $dll) -Destination D:\wr-app/
+}
 D:\wr-app\webrust2-mse.exe https://example.org/
 ~~~
 
@@ -51,14 +60,14 @@ Adding --memory to a probe requests one Servo memory report. It returns a fixed 
 
 ## Graphics and memory settings
 
-The focused player requests D3D11 decode and conversion, then hands the converted BGRA texture to WebRender through WGL interop on compatible drivers. This uses a GPU copy to separate decoder and compositor ownership. The process can keep up to three idle presentation textures. Software paths remain available. For a controlled comparison, set these variables in the standalone host's environment.
+The focused player requests D3D11 decode and color conversion. With the `angle` feature, the producer copies the BGRA frame to a shared texture on the same GPU. The ANGLE device copies it into a local texture imported by WebRender through EGLImage. A keyed mutex protects the shared texture with bounded waits. This trades extra VRAM and GPU copies for avoiding CPU staging. The WGL build uses a separate GPU copy with WGL interop on compatible drivers. The process can keep up to three idle presentation textures. Software paths remain available. For a controlled comparison, set these variables in the standalone host's environment.
 
 | Setting | Effect |
 | --- | --- |
 | `WEBRUST2_D3D11_INTEROP=1` | Request GPU presentation on general pages. This is the default for `--lightweight`. |
 | `WEBRUST2_D3D11_INTEROP=0` | Disable interop while keeping hardware decode eligible. Add `WEBRUST2_D3D11_CONVERT=1` for GPU color conversion followed by CPU staging. |
 | `WEBRUST2_ALL_PLUGINS=1` | Scan the full private plugin directory. The focused path first tries 38 playback plugins and checks that the necessary decoders and parsers loaded. |
-| `WEBRUST2_COMPACT_JS=1` | Use the baseline JavaScript and WebAssembly compilers only for focused players. This can increase script CPU usage. |
+| `WEBRUST2_COMPACT_JS=0` | Restore optimizing JavaScript and WebAssembly compilers for focused players. The default uses baseline compilation, which can increase script CPU usage. |
 | `WEBRUST2_MSE_BACK_SECONDS=6` | Focused default. Trim played groups on new appends during steady playback. A seek to older material may require the site to fetch it again. Set 0 for quota-only eviction. |
 | `WEBRUST2_SEGMENT_HEAP=1` | Build-time option used by Windows CI. Embeds the Windows [segment heap manifest](https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests#heaptype). |
 

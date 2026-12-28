@@ -29,6 +29,8 @@ $required = @(
     'payload/webrust2-mse.exe', 'payload/gstmse-1.0-0.dll', 'payload/gstplay-1.0-0.dll',
     'sources/gstmse-source.zip', 'sources/gstplay-source.zip'
 ) + @($documents.Keys)
+$angleLibraries = @('libEGL.dll', 'libGLESv2.dll')
+$anglePayload = @($angleLibraries | ForEach-Object { "payload/$_" })
 $manifest = @{}
 foreach ($line in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'SHA256SUMS')) {
     if ($line -cnotmatch '^([0-9a-f]{64})  ([a-zA-Z0-9_./-]+)$') {
@@ -36,12 +38,21 @@ foreach ($line in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'SHA256SUMS'
     }
     $hash = $Matches[1]
     $name = $Matches[2]
-    if ($name -cnotin $required -or $manifest.ContainsKey($name)) {
+    if (($name -cnotin $required -and $name -cnotin $anglePayload) -or $manifest.ContainsKey($name)) {
         throw "Unexpected bundle checksum entry $name."
     }
     $manifest[$name] = $hash
 }
-foreach ($name in $required) {
+$angleEntries = @($anglePayload | Where-Object { $manifest.ContainsKey($_) })
+if ($angleEntries.Count -ne 0 -and $angleEntries.Count -ne $anglePayload.Count) {
+    throw 'The package must list both ANGLE DLLs together.'
+}
+foreach ($name in $anglePayload) {
+    if (!$manifest.ContainsKey($name) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot $name))) {
+        throw "Unexpected unlisted ANGLE payload $name."
+    }
+}
+foreach ($name in ($required + $angleEntries)) {
     $item = Get-Item -LiteralPath (Join-Path $PSScriptRoot $name) -Force
     if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
         (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -ine $manifest[$name]) {
@@ -126,11 +137,24 @@ try {
         }
         $hash = $Matches[1]
         $filename = if ($Matches[2] -eq 'bin') { $Matches[3] } else { "gst/lib/gstreamer-1.0/$($Matches[3])" }
+        $file = Join-Path $app $filename
+        if ($filename -in $angleLibraries) {
+            $name = "payload/$filename"
+            if ($filename -cnotin $angleLibraries -or $manifest[$name] -cne $hash) {
+                throw "The Astra runtime inventory disagrees with the ANGLE payload for $filename."
+            }
+            [IO.File]::Copy((Join-Path $PSScriptRoot $name), $file)
+        }
         if ($installed.ContainsKey($filename) -or
-            (Get-FileHash -LiteralPath (Join-Path $app $filename) -Algorithm SHA256).Hash -ine $hash) {
+            (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ine $hash) {
             throw "Staged runtime verification failed for $filename."
         }
         $installed[$filename] = $hash
+    }
+    foreach ($name in $angleEntries) {
+        if (!$installed.ContainsKey([IO.Path]::GetFileName($name))) {
+            throw "The Astra runtime inventory is missing $name."
+        }
     }
     $names = [string[]] $installed.Keys
     [Array]::Sort($names, [StringComparer]::Ordinal)

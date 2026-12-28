@@ -81,6 +81,24 @@
   },
   {
     "packages": [
+      "mozangle 0.7.1"
+    ],
+    "crate_revision": "eb6c6601ceffc6f3025aa6dd8ab8b95c3e6c8999",
+    "files": [
+      {
+        "url": "https://raw.githubusercontent.com/chromium/chromium/0bc5f81b0765961e1c225ab55f399e3f80522a05/LICENSE",
+        "sha256": "368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b",
+        "path": "upstream/368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b.txt"
+      },
+      {
+        "url": "https://raw.githubusercontent.com/akimd/bison/9beba1919cad5dd08b0cac277c27896808719e4b/COPYING",
+        "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        "path": "upstream/3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986.txt"
+      }
+    ]
+  },
+  {
+    "packages": [
       "nom-language 0.1.0"
     ],
     "crate_revision": "2cec1b3e4c9ccac62c902d60c00de6d1549ccbe1",

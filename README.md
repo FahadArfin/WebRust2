@@ -2,7 +2,7 @@
 
 ## Native YouTube and Twitch playback on Windows
 
-[WebRust2 MSE](mse/README.md) embeds a patched Servo engine in a Rust window and connects MediaSource to GStreamer. It uses each site's official player. Short Windows runs showed AV1 and VP9 hardware decoding on YouTube and H.264 hardware decoding on Twitch. On a Radeon RX 9070 XT the host also presented video through reusable D3D11 textures. The host never starts WebView2. This is an unsandboxed experiment for public test media only. Avoid sign-ins, private links and sensitive data.
+[WebRust2 MSE](mse/README.md) embeds a patched Servo engine in a Rust window and connects MediaSource to GStreamer. It uses each site's official player. Short Windows runs showed AV1 and VP9 hardware decoding on YouTube and H.264 hardware decoding on Twitch. On a Radeon RX 9070 XT the host also presented video through reusable D3D11 textures. The Windows streaming build uses ANGLE for D3D11 compositing, with compact JavaScript enabled for the focused player. The host never starts WebView2. This is an unsandboxed experiment for public test media only. Avoid sign-ins, private links and sensitive data.
 
 After [installing the Windows package](mse/package/INSTALL.md), try a public video or channel. Use the provider's Play control if playback does not start.
 

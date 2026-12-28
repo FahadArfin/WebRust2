@@ -12,10 +12,20 @@ param(
     [Parameter(Mandatory)] [string] $PlaySource,
     [Parameter(Mandatory)] [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $PlaySourceSha256,
     [Parameter(Mandatory)] [string] $NoticesDirectory,
-    [Parameter(Mandatory)] [string] $Output
+    [Parameter(Mandatory)] [string] $Output,
+    [ValidateNotNullOrEmpty()] [string] $GlesLibrary,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $GlesSha256,
+    [ValidateNotNullOrEmpty()] [string] $EglLibrary,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $EglSha256
 )
 
 $ErrorActionPreference = 'Stop'
+$angleParameters = @('GlesLibrary', 'GlesSha256', 'EglLibrary', 'EglSha256')
+$angleParameterCount = @($angleParameters | Where-Object { $PSBoundParameters.ContainsKey($_) }).Count
+if ($angleParameterCount -ne 0 -and $angleParameterCount -ne $angleParameters.Count) {
+    throw 'Supply -GlesLibrary, -GlesSha256, -EglLibrary, and -EglSha256 together.'
+}
+$angleLibraries = @('libEGL.dll', 'libGLESv2.dll')
 $workspace = Split-Path -Parent $PSScriptRoot
 $archivePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
 if ([IO.Path]::GetExtension($archivePath) -ine '.zip') {
@@ -109,6 +119,10 @@ $inputs = @{
     'THIRD_PARTY_NOTICES.txt' = @{ Path = Join-Path $NoticesDirectory 'THIRD_PARTY_NOTICES.txt' }
     'RUST-STANDARD-LIBRARY-COPYRIGHT.html' = @{ Path = Join-Path $NoticesDirectory 'RUST-STANDARD-LIBRARY-COPYRIGHT.html' }
 }
+if ($angleParameterCount) {
+    $inputs['payload/libEGL.dll'] = @{ Path = $EglLibrary; Sha256 = $EglSha256; Type = 'dll' }
+    $inputs['payload/libGLESv2.dll'] = @{ Path = $GlesLibrary; Sha256 = $GlesSha256; Type = 'dll' }
+}
 $textFiles = @{
     'README.md' = Join-Path $PSScriptRoot 'INSTALL.md'
     'install.ps1' = Join-Path $PSScriptRoot 'install.ps1'
@@ -136,6 +150,15 @@ foreach ($name in @('gstmse-1.0-0.dll', 'gstplay-1.0-0.dll')) {
         throw "Supply a reviewed replacement for $name and retain the pinned stock inventory."
     }
     $patchedInventory = $patchedInventory -creplace $pattern, "$approved  bin/$name"
+}
+if ($angleParameterCount) {
+    foreach ($name in $angleLibraries) {
+        if ($patchedInventory -match "(?m)  bin/$([regex]::Escape($name))$") {
+            throw "The stock runtime inventory already contains $name."
+        }
+        $approved = $inputs["payload/$name"].Sha256.ToLowerInvariant()
+        $patchedInventory = $patchedInventory.TrimEnd("`n") + "`n$approved  bin/$name`n"
+    }
 }
 $text['astra-runtime.sha256'] = $patchedInventory
 

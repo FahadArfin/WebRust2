@@ -90,7 +90,16 @@ impl Probe {
         request_memory: bool,
         direct: bool,
     ) -> io::Result<Self> {
-        writeln!(report, "{}", json!({"event": "start", "muted": muted}))?;
+        writeln!(
+            report,
+            "{}",
+            json!({
+                "event": "start",
+                "muted": muted,
+                "compactJs": crate::compact_playback(!direct),
+                "angleBuild": cfg!(feature = "angle"),
+            })
+        )?;
         servo_media_gstreamer::mse_probe::enable();
         let start = Instant::now();
         Ok(Self {
