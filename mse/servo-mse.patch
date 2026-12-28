@@ -70,7 +70,7 @@ index f8c07efc688c3d42db6ee6286b2dcdedbe319e33..fa89f78668285cd960d6cf62288eb680
  workspace = true
 diff --git a/components/media/backends/gstreamer/append_memory.rs b/components/media/backends/gstreamer/append_memory.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8e69a70aae3bbbd72a2fefc951e4955f8c80e8c1
+index 0000000000000000000000000000000000000000..2efc32d8ff9dc3e0dbb1e103a9496eb4b2ff9ee0
 --- /dev/null
 +++ b/components/media/backends/gstreamer/append_memory.rs
 @@ -0,0 +1,181 @@
@@ -132,7 +132,7 @@ index 0000000000000000000000000000000000000000..8e69a70aae3bbbd72a2fefc951e4955f
 +        let limit = self.limit_bytes.unwrap_or(usize::MAX);
 +        let Ok(previous) =
 +            self.retained_bytes
-+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
++                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
 +                    used.checked_add(capacity).filter(|next| *next <= limit)
 +                })
 +        else {
@@ -3428,7 +3428,7 @@ index 0000000000000000000000000000000000000000..78ec7377d47252b8c6a97bce64da95a9
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/converter_pool.rs b/components/media/backends/gstreamer/render/interop/angle/converter_pool.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..413f6e7271b0f48ffa088eea6dc918b705637af5
+index 0000000000000000000000000000000000000000..1a65f6b7a60181aefad3bc3cb3f06a8f0a5914a0
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/angle/converter_pool.rs
 @@ -0,0 +1,134 @@
@@ -3549,7 +3549,7 @@ index 0000000000000000000000000000000000000000..413f6e7271b0f48ffa088eea6dc918b7
 +    };
 +    let mut config = pool.config();
 +    config.add_option(gstreamer_video::BUFFER_POOL_OPTION_VIDEO_META);
-+    config.set_params(Some(caps), u32::try_from(info.size()).ok()?, 0, 0);
++    config.set_params(Some(&caps.to_owned()), u32::try_from(info.size()).ok()?, 0, 0);
 +    unsafe {
 +        let params = NonNull::new(gst_d3d11_allocation_params_new(
 +            raw_device,
