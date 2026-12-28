@@ -7,6 +7,7 @@ use servo::{
 };
 use winit::event::{ElementState, KeyEvent, MouseButton as Button, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{Key as LogicalKey, KeyLocation, NamedKey as Named, PhysicalKey};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 #[derive(Default)]
 pub struct Input {
@@ -74,7 +75,12 @@ impl Input {
             ElementState::Released => KeyState::Up,
         };
         // Both pinned libraries use DOM names for ordinary keys and codes.
-        let key = match event.logical_key {
+        let logical = if matches!(event.logical_key, LogicalKey::Unidentified(_)) {
+            event.key_without_modifiers()
+        } else {
+            event.logical_key
+        };
+        let key = match logical {
             LogicalKey::Character(text) => Key::Character(text.to_string()),
             LogicalKey::Named(Named::Space) => Key::Character(" ".into()),
             LogicalKey::Named(Named::Super) => Key::Named(NamedKey::Meta),

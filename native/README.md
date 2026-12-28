@@ -23,7 +23,7 @@ Supply exactly one HTTPS URL or a plain HTTP URL with a literal loopback IP such
 
 For a manual check, use a local page with a link, a text field, scrollable content and an animation. Check typing, clicks, wheel scrolling, resize, minimize, restore, moving between displays and closing the window. An OpenGL-capable display driver is needed. This build omits media playback via GStreamer, WebGL, WebGPU, clipboard integration and browser chrome. Keyboard mapping covers ordinary keys and does not implement full IME composition.
 
-The host waits for events when idle. It limits the back-forward cache to one step in either direction, reduces the HTTP memory cache weight from 5000 to 512 and sets layout and several worker pools to two threads each. Cache weights are internal units. These settings do not impose an overall memory ceiling or establish a measured saving.
+The host exports Surfman’s AMD and NVIDIA high-performance GPU hints. The Windows adapter selection and driver policy still apply. The host waits for events when idle. It limits the back-forward cache to one step in either direction, reduces the HTTP memory cache weight from 5000 to 512 and sets layout and several worker pools to two threads each. Cache weights are internal units. These settings do not impose an overall memory ceiling or establish a measured saving.
 
 ## License
 

@@ -2,6 +2,7 @@ name: Native Servo embedder
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths: ["native/**", ".github/workflows/native.yml"]
   pull_request:
     paths: ["native/**", ".github/workflows/native.yml"]
@@ -43,8 +44,11 @@ jobs:
             ~/.cargo/registry
             D:\wr2
           key: msvc-servo-1.101-${{ hashFiles('native/Cargo.lock') }}
+          restore-keys: msvc-servo-1.101-
       - name: Compile the Rust embedder and Servo
         run: cargo build --locked
+      - name: Check URL admission
+        run: cargo test --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: webrust2-native-development

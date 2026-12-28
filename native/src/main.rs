@@ -4,6 +4,10 @@
 mod destination;
 mod input;
 
+// Export the discrete-GPU hints that surfman checks on hybrid Windows PCs.
+// Windows and the driver still determine which adapter is actually used.
+surfman::declare_surfman!();
+
 use std::error::Error;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
