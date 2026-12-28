@@ -1,0 +1,9 @@
+[package]
+name = "webrust2-media"
+version = "0.2.0"
+edition = "2021"
+publish = false
+description = "WebRust2 isolated official player documents for Windows media hosts"
+
+[dependencies]
+url = "2.5"
