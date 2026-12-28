@@ -1,10 +1,22 @@
 # WebRust2
 
+## YouTube and Twitch on Windows
+
+[Download WebRust2 Player](https://github.com/FahadArfin/WebRust2/releases/tag/player-v0.1.0) or use the same media library in [Astra 0.1.14](https://github.com/FahadArfin/Astra-Browser). The standalone player starts one WebView2 window, requests the D3D11 graphics path and skips the Astra shell and Servo. Microsoft Edge WebView2 Evergreen is required.
+
+~~~powershell
+./webrust2-player.exe https://www.twitch.tv/crittervision
+~~~
+
+[Playback instructions and measured memory](player/README.md). Native Servo remains experimental. The tested Servo build lacks MediaSource.
+
+## Servo test browser
+
 An experimental Windows x64 Servo backend for [Astra Browser](https://github.com/FahadArfin/Astra-Browser). It runs the [official Servo 0.9.0 engine](https://github.com/servo/servo/releases/tag/v0.9.0) in its own window. The small Rust host starts one Servo session with a fresh configuration directory, a two-thread layout setting and a Windows job that closes the engine with the host.
 
 **For public test pages only.** A job controls process lifetime and provides no security sandbox. This experiment has no WebView2 isolation guarantee, extension support, shared logins, or certified DRM support. The URL is visible in process arguments. Avoid private links and sensitive data. Configuration cleanup is best effort after abnormal termination. The address restrictions govern the starting URL only.
 
-## Try it
+### Try Servo
 
 Download WebRust2-win-x64.zip from Releases or the Windows workflow artifact. Extract the WebRust2 folder next to astra.exe. Open PowerShell 7 in the directory containing astra.exe and run
 
@@ -19,7 +31,7 @@ For a standalone session, run **WebRust2/webrust2.exe https://example.org/**. Th
 
 ## Direct Rust embedding
 
-The [native developer build](native/README.md) links the Servo crate directly into a small Rust window. The [native workflow](https://github.com/FahadArfin/WebRust2/actions/workflows/native.yml) compiles this path separately. It uses OpenGL, has limited input handling and omits the GStreamer media backend. Astra 0.1.12 and 0.1.13 use the official runtime path above. Do not substitute the developer executable for the pinned host.
+The [native developer build](native/README.md) links the Servo crate directly into a small Rust window. The [native workflow](https://github.com/FahadArfin/WebRust2/actions/workflows/native.yml) compiles this path separately. It uses OpenGL, has limited input handling and omits the GStreamer media backend. Astra 0.1.12 through 0.1.14 use the official runtime path above. Do not substitute the developer executable for the pinned host.
 
 ## Build and verify
 
@@ -37,6 +49,6 @@ The Windows workflow compiles the host, stages the official runtime and verifies
 
 The headless workflow records MediaSource, encrypted media and video frame callback availability along with the runtime's H.264, AV1 and VP9 file format claims. Read the JSON in the layout step of each [Windows run](https://github.com/FahadArfin/WebRust2/actions/workflows/windows.yml). Passing requires a real browser measurement. An unavailable API is a valid measurement. Codec claims alone cannot establish playback or acceleration.
 
-In the [Astra 0.1.12 measurements](https://github.com/FahadArfin/Astra-Browser/blob/v0.1.12/docs/RAM-AND-VIDEO.md), a local H.264 clip progressed while AV1 failed. YouTube and Twitch playback in Servo remains unverified. Use the regular Astra player for those sites.
+In the [Astra 0.1.12 measurements](https://github.com/FahadArfin/Astra-Browser/blob/v0.1.12/docs/RAM-AND-VIDEO.md), a local H.264 clip progressed while AV1 failed. YouTube and Twitch playback in Servo remains unverified. Use WebRust2 Player or the Astra player for those sites.
 
 Servo chooses its own rendering and media paths. The stable Astra backend keeps its existing D3D11 path. A lower working set on an incomplete page is not evidence of more efficient video playback. Compare identical content, resolution, frame progress, dropped frames, CPU, private working set, commit and GPU counters before drawing conclusions.
