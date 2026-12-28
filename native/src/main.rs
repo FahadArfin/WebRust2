@@ -221,6 +221,16 @@ fn compact_playback(focused: bool) -> bool {
     focused && std::env::var_os("WEBRUST2_COMPACT_JS").as_deref() != Some(std::ffi::OsStr::new("0"))
 }
 
+#[cfg(feature = "mse")]
+fn stream_uncached(focused: bool) -> bool {
+    // The diagnostic override allows matched runs on a loopback fixture.
+    match std::env::var("WEBRUST2_STREAM_UNCACHED").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => focused,
+    }
+}
+
 impl Page {
     fn open(event_loop: &ActiveEventLoop, launch: Launch) -> Result<Self, Failure> {
         let Launch { url, proxy, .. } = launch;
@@ -252,6 +262,8 @@ impl Page {
             session_history_max_length: 1,
             // Servo 0.9 measures the HTTP cache using UnitWeighter.
             network_http_cache_size: if cfg!(feature = "mse") { 64 } else { 256 },
+            #[cfg(feature = "mse")]
+            network_stream_uncached_bodies: stream_uncached(launch.lightweight),
             // Use the supported SpiderMonkey growth parameters for a
             // single media session. The compact player profile keeps both
             // baseline tiers, including the WebAssembly baseline compiler.

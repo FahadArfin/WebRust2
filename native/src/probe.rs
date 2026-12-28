@@ -98,6 +98,7 @@ impl Probe {
                 "muted": muted,
                 "compactJs": crate::compact_playback(!direct),
                 "angleBuild": cfg!(feature = "angle"),
+                "streamUncached": crate::stream_uncached(!direct),
             })
         )?;
         servo_media_gstreamer::mse_probe::enable();
@@ -198,6 +199,10 @@ impl Probe {
                     line["elapsedMs"] = json!(elapsed);
                     let [avc, vp9, av1, other, converted] =
                         servo_media_gstreamer::mse_probe::counts();
+                    let [responses, bytes] = servo::uncached_stream_counts();
+                    line["networkBuffers"] = json!({
+                        "streamedResponses": responses, "streamedBytes": bytes
+                    });
                     line["nativeBuffers"] = json!({
                         "d3d11Avc": avc, "d3d11Vp9": vp9, "d3d11Av1": av1,
                         "otherVideo": other, "d3d11Convert": converted
@@ -218,6 +223,8 @@ impl Probe {
                         ] = servo_media_gstreamer::mse_probe::texture_counts();
                         line["nativeBuffers"]["createdTextures"] = json!(created);
                         line["nativeBuffers"]["reusedTextures"] = json!(reused);
+                        line["nativeBuffers"]["sameFrameHits"] =
+                            json!(servo_media_gstreamer::mse_probe::same_frame_hits());
                         line["nativeBuffers"]["failedTransfers"] = json!(transfer_failures);
                         line["nativeBuffers"]["failedRegistrations"] = json!(registration_failures);
                         line["nativeBuffers"]["failedUnlocks"] = json!(unlock_failures);

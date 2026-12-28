@@ -1,5 +1,5 @@
 diff --git a/components/config/prefs.rs b/components/config/prefs.rs
-index 290d7348de7dda3372efbbea0311cf065e0d3d38..c4fe2f8bd3434ba6488b55f96d4154351a0ea700 100644
+index 290d7348de7dda3372efbbea0311cf065e0d3d38..afcb49e6aee24cbd032b0ae958aea1a3af829611 100644
 --- a/components/config/prefs.rs
 +++ b/components/config/prefs.rs
 @@ -309,6 +309,8 @@ pub struct Preferences {
@@ -11,7 +11,16 @@ index 290d7348de7dda3372efbbea0311cf065e0d3d38..c4fe2f8bd3434ba6488b55f96d415435
      pub js_mem_gc_per_zone_enabled: bool,
      pub js_mem_gc_urgent_threshold_mb: u64,
      pub js_mem_gc_zeal_frequency: u64,
-@@ -574,6 +576,7 @@ impl Preferences {
+@@ -377,6 +379,8 @@ pub struct Preferences {
+     pub network_enforce_tls_localhost: bool,
+     pub network_enforce_tls_onion: bool,
+     pub network_http_cache_disabled: bool,
++    /// Stream eligible uncached fetch/XHR bodies to the consumer without a replay copy.
++    pub network_stream_uncached_bodies: bool,
+     /// The path to a disk cache file. Empty string disables the disk cache.
+     pub network_http_disk_cache: String,
+     /// Maximum size of the disk cache file in bytes.
+@@ -574,6 +578,7 @@ impl Preferences {
              js_mem_gc_incremental_slice_ms: 10,
              js_mem_gc_low_frequency_heap_growth: 150,
              js_mem_gc_malloc_threshold_base_mb: 38,
@@ -19,6 +28,14 @@ index 290d7348de7dda3372efbbea0311cf065e0d3d38..c4fe2f8bd3434ba6488b55f96d415435
              js_mem_gc_per_zone_enabled: false,
              js_mem_gc_urgent_threshold_mb: 16,
              js_mem_gc_zeal_frequency: 100,
+@@ -609,6 +614,7 @@ impl Preferences {
+             network_enforce_tls_localhost: false,
+             network_enforce_tls_onion: false,
+             network_http_cache_disabled: false,
++            network_stream_uncached_bodies: false,
+             network_http_disk_cache: String::new(),
+             network_http_disk_cache_size: 1024 * 1024 * 100, // Roughtly 100MB
+             network_http_proxy_uri: String::new(),
 diff --git a/components/media/backends/gstreamer/Cargo.toml b/components/media/backends/gstreamer/Cargo.toml
 index f8c07efc688c3d42db6ee6286b2dcdedbe319e33..fa89f78668285cd960d6cf62288eb68089022b7d 100644
 --- a/components/media/backends/gstreamer/Cargo.toml
@@ -1738,10 +1755,10 @@ index 0000000000000000000000000000000000000000..42b8161ff186fdd0dd5399c1c61d0141
 +}
 diff --git a/components/media/backends/gstreamer/mse_probe.rs b/components/media/backends/gstreamer/mse_probe.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1489699a402ee0ed350af8ae87ae4cc059cff2c1
+index 0000000000000000000000000000000000000000..3cf97a2d705c2cb973e68515b5b8d3be42c0bacc
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse_probe.rs
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,137 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -1787,6 +1804,8 @@ index 0000000000000000000000000000000000000000..1489699a402ee0ed350af8ae87ae4cc0
 +#[cfg(windows)]
 +static INTEROP: AtomicU64 = AtomicU64::new(0);
 +#[cfg(windows)]
++static SAME_FRAME_HITS: AtomicU64 = AtomicU64::new(0);
++#[cfg(windows)]
 +static READBACK: AtomicU64 = AtomicU64::new(0);
 +#[cfg(windows)]
 +static FALLBACK: AtomicU64 = AtomicU64::new(0);
@@ -1809,6 +1828,18 @@ index 0000000000000000000000000000000000000000..1489699a402ee0ed350af8ae87ae4cc0
 +#[cfg(windows)]
 +pub fn surface_counts() -> [u64; 3] {
 +    [&INTEROP, &READBACK, &FALLBACK].map(|counter| counter.load(Ordering::Relaxed))
++}
++
++#[cfg(windows)]
++pub fn same_frame_hits() -> u64 {
++    SAME_FRAME_HITS.load(Ordering::Relaxed)
++}
++
++#[cfg(all(windows, feature = "angle-interop"))]
++pub(crate) fn same_frame_hit() {
++    if ACTIVE.load(Ordering::Relaxed) {
++        SAME_FRAME_HITS.fetch_add(1, Ordering::Relaxed);
++    }
 +}
 +
 +#[cfg(windows)]
@@ -2451,10 +2482,10 @@ index 0000000000000000000000000000000000000000..0eacb19333874555cd883c8488163fc5
 +}
 diff --git a/components/media/backends/gstreamer/render/interop.rs b/components/media/backends/gstreamer/render/interop.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..f520026b0c479764b911abf689db56d71ab3a8f0
+index 0000000000000000000000000000000000000000..af32d4b0706191f21d441bacf8be9b2a43c55699
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop.rs
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,163 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -2534,10 +2565,26 @@ index 0000000000000000000000000000000000000000..f520026b0c479764b911abf689db56d7
 +}
 +
 +impl NativeVideoSurface for Sample {
-+    fn lock(&self, idle: Option<Box<dyn Any>>) -> Option<Box<dyn NativeVideoLock>> {
++    fn lock(&self, idle: Option<(Box<dyn Any>, bool)>) -> Option<Box<dyn NativeVideoLock>> {
 +        let (w, h) = (self.info.width(), self.info.height());
 +        if !DISABLED.load(Ordering::Acquire) {
-+            let recycled = idle.and_then(|value| value.downcast::<platform::LockedTexture>().ok());
++            let (recycled, same_frame) = idle.map_or((None, false), |(value, same_frame)| {
++                (value.downcast::<platform::LockedTexture>().ok(), same_frame)
++            });
++            #[cfg(feature = "angle-interop")]
++            let recycled = match (recycled, same_frame) {
++                (Some(mut texture), true) => {
++                    if texture.relock_cached() {
++                        mse_probe::same_frame_hit();
++                        mse_probe::imported();
++                        return Some(texture);
++                    }
++                    Some(texture)
++                },
++                (texture, _) => texture,
++            };
++            #[cfg(not(feature = "angle-interop"))]
++            let _ = same_frame;
 +            let existing = recycled
 +                .as_deref()
 +                .and_then(platform::LockedTexture::reusable);
@@ -2604,10 +2651,10 @@ index 0000000000000000000000000000000000000000..f520026b0c479764b911abf689db56d7
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/bridge.rs b/components/media/backends/gstreamer/render/interop/angle/bridge.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..b6f52a4d1649fb766e07eb0d0b8f529eb2b62be8
+index 0000000000000000000000000000000000000000..49454cf13029819bc01e6f7fafdc2dd09c8fc57f
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/angle/bridge.rs
-@@ -0,0 +1,221 @@
+@@ -0,0 +1,225 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -2806,6 +2853,11 @@ index 0000000000000000000000000000000000000000..b6f52a4d1649fb766e07eb0d0b8f529e
 +        self.local.as_ptr()
 +    }
 +
++    pub(super) fn device_is_live(&self) -> bool {
++        // SAFETY: The bridge owns a reference to this device.
++        unsafe { self.device.as_ref().GetDeviceRemovedReason() == S_OK }
++    }
++
 +    /// Copy after the producer releases key 1, including before first sampling.
 +    /// Discard this bridge and its producer surface if the transfer fails.
 +    pub(super) fn update(&self) -> bool {
@@ -2824,8 +2876,7 @@ index 0000000000000000000000000000000000000000..b6f52a4d1649fb766e07eb0d0b8f529e
 +            self.context
 +                .as_ref()
 +                .CopyResource(self.local.as_ptr().cast(), self.shared.as_ptr().cast());
-+            self.mutex.as_ref().ReleaseSync(PRODUCER_KEY) == S_OK
-+                && self.device.as_ref().GetDeviceRemovedReason() == S_OK
++            self.mutex.as_ref().ReleaseSync(PRODUCER_KEY) == S_OK && self.device_is_live()
 +        }
 +    }
 +}
@@ -3178,10 +3229,10 @@ index 0000000000000000000000000000000000000000..e9aa3e0e4a48a8f35ba11b6dd37e4cba
 +}
 diff --git a/components/media/backends/gstreamer/render/interop/angle/mod.rs b/components/media/backends/gstreamer/render/interop/angle/mod.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..dcd833987f0c8d2e3a15ba732b380ce439a3c8e5
+index 0000000000000000000000000000000000000000..e3d03f21d527595540692a618e4da2f935aacdc7
 --- /dev/null
 +++ b/components/media/backends/gstreamer/render/interop/angle/mod.rs
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,83 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -3250,6 +3301,15 @@ index 0000000000000000000000000000000000000000..dcd833987f0c8d2e3a15ba732b380ce4
 +    pub(super) fn relock(&mut self) -> bool {
 +        if self.locked || !self.context.is_current() || !self.bridge.update() {
 +            mse_probe::record_transfer_error("angle-refresh");
++            return false;
++        }
++        self.locked = true;
++        true
++    }
++
++    /// Sample the same private texture again without changing either GPU resource.
++    pub(super) fn relock_cached(&mut self) -> bool {
++        if self.reusable().is_none() || !self.bridge.device_is_live() {
 +            return false;
 +        }
 +        self.locked = true;
@@ -4615,10 +4675,10 @@ index 4faf0321c3e40dbb2503cc68efd21eb8c1b05d07..b45fe3fb4ead273465cc041a6491eb21
          }
 diff --git a/components/media/media-thread/native_video.rs b/components/media/media-thread/native_video.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..4367dadeb0e1171c0efcd7e784b8cc7cd7a30a36
+index 0000000000000000000000000000000000000000..8503b2fa828e60ef847eb1beab5db23b667ec10f
 --- /dev/null
 +++ b/components/media/media-thread/native_video.rs
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,193 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -4649,7 +4709,13 @@ index 0000000000000000000000000000000000000000..4367dadeb0e1171c0efcd7e784b8cc7c
 +struct Slot {
 +    id: ExternalImageId,
 +    registry: Arc<Registry>,
-+    frame: Mutex<VideoFrame>,
++    frame: Mutex<FrameSnapshot>,
++}
++
++#[derive(Clone)]
++struct FrameSnapshot {
++    frame: VideoFrame,
++    generation: u64,
 +}
 +
 +impl Drop for Slot {
@@ -4672,7 +4738,10 @@ index 0000000000000000000000000000000000000000..4367dadeb0e1171c0efcd7e784b8cc7c
 +        let slot = Arc::new(Slot {
 +            id,
 +            registry,
-+            frame: Mutex::new(frame.clone()),
++            frame: Mutex::new(FrameSnapshot {
++                frame: frame.clone(),
++                generation: 0,
++            }),
 +        });
 +        slot.registry
 +            .frames
@@ -4684,7 +4753,11 @@ index 0000000000000000000000000000000000000000..4367dadeb0e1171c0efcd7e784b8cc7c
 +
 +    pub fn replace(&self, frame: &VideoFrame) {
 +        // Release the previous GStreamer sample after dropping the slot lock.
-+        let old = std::mem::replace(&mut *self.0.frame.lock().unwrap(), frame.clone());
++        let old = {
++            let mut current = self.0.frame.lock().unwrap();
++            current.generation += 1;
++            std::mem::replace(&mut current.frame, frame.clone())
++        };
 +        drop(old);
 +    }
 +
@@ -4699,12 +4772,14 @@ index 0000000000000000000000000000000000000000..4367dadeb0e1171c0efcd7e784b8cc7c
 +    // navigates or swaps dimensions while WebRender is drawing.
 +    _slot: Arc<Slot>,
 +    size: Size2D<i32>,
++    generation: u64,
 +    depth: u32,
 +}
 +
 +struct IdleTexture {
 +    id: u64,
 +    size: Size2D<i32>,
++    generation: u64,
 +    native: Box<dyn std::any::Any>,
 +}
 +
@@ -4723,14 +4798,17 @@ index 0000000000000000000000000000000000000000..4367dadeb0e1171c0efcd7e784b8cc7c
 +            return Some((locked.texture.name(), locked.size));
 +        }
 +        let slot = self.registry.frames.lock().unwrap().get(&id)?.upgrade()?;
-+        let frame = slot.frame.lock().unwrap().clone();
++        let FrameSnapshot { frame, generation } = slot.frame.lock().unwrap().clone();
 +        let size = Size2D::new(frame.get_width(), frame.get_height());
-+        let reuse = self
++        let idle = self
 +            .idle
 +            .iter()
 +            .rposition(|item| item.id == id && item.size == size)
 +            .or_else(|| self.idle.iter().rposition(|item| item.size == size))
-+            .map(|index| self.idle.remove(index).native);
++            .map(|index| self.idle.remove(index));
++        // The external image ID stays stable as new frames arrive. Capture its
++        // generation with the sample and preserve it through the matching unlock.
++        let reuse = idle.map(|item| (item.native, item.id == id && item.generation == generation));
 +        let texture = frame.native_surface()?.lock(reuse)?;
 +        let name = texture.name();
 +        self.locked.insert(
@@ -4739,6 +4817,7 @@ index 0000000000000000000000000000000000000000..4367dadeb0e1171c0efcd7e784b8cc7c
 +                texture,
 +                _slot: slot,
 +                size,
++                generation,
 +                depth: 1,
 +            },
 +        );
@@ -4771,6 +4850,7 @@ index 0000000000000000000000000000000000000000..4367dadeb0e1171c0efcd7e784b8cc7c
 +                    self.idle.push(IdleTexture {
 +                        id,
 +                        size: finished.size,
++                        generation: finished.generation,
 +                        native,
 +                    });
 +                }
@@ -4956,10 +5036,10 @@ index 0000000000000000000000000000000000000000..af4c5476635a676dcee8bdc9523a8476
 +    field.parse().ok()
 +}
 diff --git a/components/media/player/video.rs b/components/media/player/video.rs
-index 9fe31023fef2d0a45564df475dd58c84412bce10..27c923d858d370f04593f4e84a4d2919dc58f8a1 100644
+index 9fe31023fef2d0a45564df475dd58c84412bce10..e55ce2965aefedbbd445c96e06f088ce23df5fc9 100644
 --- a/components/media/player/video.rs
 +++ b/components/media/player/video.rs
-@@ -12,6 +12,27 @@ pub enum VideoFrameData {
+@@ -12,6 +12,31 @@ pub enum VideoFrameData {
      Raw(#[conditional_malloc_size_of] Arc<Vec<u8>>),
      Texture(u32),
      OESTexture(u32),
@@ -4982,12 +5062,16 @@ index 9fe31023fef2d0a45564df475dd58c84412bce10..27c923d858d370f04593f4e84a4d2919
 +/// A BGRA frame retained on its native decoder or color converter device.
 +#[cfg(windows)]
 +pub trait NativeVideoSurface: Send + Sync {
-+    fn lock(&self, idle: Option<Box<dyn std::any::Any>>) -> Option<Box<dyn NativeVideoLock>>;
++    /// The bool accompanying an idle texture indicates that it already holds this frame.
++    fn lock(
++        &self,
++        idle: Option<(Box<dyn std::any::Any>, bool)>,
++    ) -> Option<Box<dyn NativeVideoLock>>;
 +    fn readback(&self) -> Option<Arc<Vec<u8>>>;
  }
  
  pub trait Buffer: Send + Sync + MallocSizeOf {
-@@ -24,17 +45,67 @@ pub struct VideoFrame {
+@@ -24,17 +49,67 @@ pub struct VideoFrame {
      height: i32,
      data: VideoFrameData,
      #[ignore_malloc_size_of = "Difficult"]
@@ -5072,6 +5156,100 @@ index b0833ada8610314a2efe7998fbfb7186480ea1d7..0dcd0db01dff5e0d80d46cf4d7e53b64
      fn set_capture_mocking(&self, _mock: bool) {}
      /// Allow muting/unmuting the media instances associated with the given client context identifier.
      /// Backend implementations are responsible for keeping a match between client contexts
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+index cd37583373b575aae5ad2566cdc9c6743a427388..720785bd11387cf3c8743487f03247e653a177ef 100644
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -5,7 +5,7 @@
+ use std::collections::HashSet;
+ use std::iter::FromIterator;
+ use std::sync::Arc as StdArc;
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::time::{Duration, SystemTime};
+ 
+ use async_recursion::async_recursion;
+@@ -1278,6 +1278,13 @@ pub async fn http_redirect_fetch(
+     // Step 8: Increase request’s redirect count by 1.
+     request.redirect_count += 1;
+ 
++    // A raw Referer supplied by the embedder without a typed referrer belongs
++    // to the initial navigation only. Never forward it on a redirect. Normal
++    // typed referrers continue through Fetch's usual policy calculation.
++    if request.mode == RequestMode::Navigate && matches!(request.referrer, Referrer::NoReferrer) {
++        request.headers.remove(header::REFERER);
++    }
++
+     // Step 9. If request’s mode is "cors", locationURL includes credentials,
+     // and request’s origin is not same origin with locationURL’s origin, then return a network error.
+     let has_credentials = has_credentials(&location_url);
+@@ -2181,6 +2188,37 @@ impl Drop for ResponseEndTimer {
+     }
+ }
+ 
++static STREAMED_RESPONSES: AtomicU64 = AtomicU64::new(0);
++static STREAMED_BYTES: AtomicU64 = AtomicU64::new(0);
++
++/// Process-wide volume forwarded without a replay copy, never an estimate
++/// of resident memory saved. No request identifiers or addresses are retained.
++pub fn uncached_stream_counts() -> [u64; 2] {
++    [
++        STREAMED_RESPONSES.load(Ordering::Relaxed),
++        STREAMED_BYTES.load(Ordering::Relaxed),
++    ]
++}
++
++// Ordinary asynchronous fetch/XHR consumes Data::Payload chunks. Limit
++// streaming to successes that cannot enter HttpCache. Preloads, SRI,
++// devtools and other consumers may need a complete copy after EOF.
++fn stream_without_replay(request: &Request, response: &Response) -> bool {
++    !cfg!(feature = "devtools") &&
++        pref!(network_stream_uncached_bodies) &&
++        !request.synchronous &&
++        request.destination == Destination::None &&
++        request.initiator == Initiator::None &&
++        request.preload_id.is_none() &&
++        request.integrity_metadata.is_empty() &&
++        matches!(request.mode, RequestMode::CorsMode | RequestMode::SameOrigin) &&
++        (response.status == StatusCode::OK || response.status == StatusCode::PARTIAL_CONTENT) &&
++        (request.cache_mode == CacheMode::NoStore ||
++            request.method == Method::POST ||
++            request.headers.contains_key(AUTHORIZATION) ||
++            response.headers.typed_get::<CacheControl>().is_some_and(|cc| cc.no_store()))
++}
++
+ /// [HTTP network fetch](https://fetch.spec.whatwg.org/#http-network-fetch)
+ #[servo_tracing::instrument(skip_all,fields(url=fetch_params.request.url().as_str()))]
+ async fn http_network_fetch(
+@@ -2412,7 +2450,14 @@ async fn http_network_fetch(
+     }
+     .min(pref!(network_max_content_length) as usize);
+     let _ = done_sender.send(Data::ContentLength(prealloc_size));
+-    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
++    let stream_only = stream_without_replay(request, &response);
++    let capacity = if stream_only {
++        STREAMED_RESPONSES.fetch_add(1, Ordering::Relaxed);
++        0
++    } else {
++        prealloc_size
++    };
++    *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(capacity));
+     let response_body2 = response_body.clone();
+ 
+     spawn_task(
+@@ -2428,7 +2473,11 @@ async fn http_network_fetch(
+                     )));
+                 }
+                 if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
+-                    body.extend_from_slice(&chunk);
++                    if stream_only {
++                        STREAMED_BYTES.fetch_add(chunk.len() as u64, Ordering::Relaxed);
++                    } else {
++                        body.extend_from_slice(&chunk);
++                    }
+                     let _ = done_sender.send(Data::Payload(chunk));
+                 }
+                 future::ready(Ok(response_body_accumulator))
 diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
 index c0678eb9877bc8bb9d7ddc49cbe610dc1a6453d2..2bdb24ccc36ce3c575c1e9a33804628af740f289 100644
 --- a/components/script/dom/globalscope/globalscope.rs
@@ -7509,11 +7687,199 @@ index 0000000000000000000000000000000000000000..03030b8d38b0074b16c11ad8b93d9b1c
 +        self.dropped
 +    }
 +}
+diff --git a/components/script/dom/workers/workerglobalscope.rs b/components/script/dom/workers/workerglobalscope.rs
+index a062abfa4bbdf439652c7ef8846717026cf59b80..6ce3d3a0f1beafd1850fd61dc337a6bd74a3d4de 100644
+--- a/components/script/dom/workers/workerglobalscope.rs
++++ b/components/script/dom/workers/workerglobalscope.rs
+@@ -1193,8 +1193,20 @@ impl WorkerGlobalScope {
+             CommonScriptMsg::Task(_, task, _, _) => task.run_box(cx),
+             CommonScriptMsg::CollectReports(reports_chan) => {
+                 perform_memory_report(|ops| {
+-                    let reports =
+-                        get_reports(cx, format!("url({})", self.get_url()), ops, HashSet::new());
++                    let runtime_kind = if self.is::<DedicatedWorkerGlobalScope>() {
++                        "dedicated-worker"
++                    } else if self.is::<SharedWorkerGlobalScope>() {
++                        "shared-worker"
++                    } else {
++                        "other-worker"
++                    };
++                    let reports = get_reports(
++                        cx,
++                        format!("url({})", self.get_url()),
++                        runtime_kind,
++                        ops,
++                        HashSet::new(),
++                    );
+                     reports_chan.send(ProcessReports::new(reports));
+                 });
+             },
+diff --git a/components/script/dom/xmlhttprequest/xmlhttprequest.rs b/components/script/dom/xmlhttprequest/xmlhttprequest.rs
+index d92346ab7c8a1bbb6833f483857872f67b3c2dd3..4cf5f068625aca6575ade64574d8ad25d2cc662e 100644
+--- a/components/script/dom/xmlhttprequest/xmlhttprequest.rs
++++ b/components/script/dom/xmlhttprequest/xmlhttprequest.rs
+@@ -223,7 +223,7 @@ pub(crate) struct XMLHttpRequest {
+     response_xml: MutNullableDom<Document>,
+     response_blob: MutNullableDom<Blob>,
+     #[ignore_malloc_size_of = "mozjs"]
+-    response_arraybuffer: HeapBufferSource<ArrayBufferU8>,
++    response_arraybuffer: DomRefCell<HeapBufferSource<ArrayBufferU8>>,
+     #[ignore_malloc_size_of = "Defined in rust-mozjs"]
+     response_json: Heap<JSVal>,
+     #[no_trace]
+@@ -270,7 +270,7 @@ impl XMLHttpRequest {
+             response_type: Cell::new(XMLHttpRequestResponseType::_empty),
+             response_xml: Default::default(),
+             response_blob: Default::default(),
+-            response_arraybuffer: HeapBufferSource::default(),
++            response_arraybuffer: DomRefCell::new(HeapBufferSource::default()),
+             response_json: Heap::default(),
+             response_headers: DomRefCell::new(HeaderMap::new()),
+             override_mime_type: DomRefCell::new(None),
+@@ -456,6 +456,7 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
+                 self.send_flag.set(false);
+                 self.upload_listener.set(false);
+                 *self.status.safe_borrow_mut(cx.no_gc()) = HttpStatus::new_error();
++                self.clear_response_body(cx.no_gc());
+ 
+                 // Step 13
+                 if self.ready_state.get() != XMLHttpRequestState::Opened {
+@@ -726,7 +727,7 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
+             let gen_id = self.generation_id.get();
+ 
+             // Step 11.1 Fire a progress event named loadstart at this with 0 and 0.
+-            self.dispatch_response_progress_event(cx, atom!("loadstart"));
++            self.dispatch_progress_event(cx, false, atom!("loadstart"), 0, None);
+             if self.generation_id.get() != gen_id {
+                 return Ok(());
+             }
+@@ -869,7 +870,7 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
+             self.change_ready_state(cx, XMLHttpRequestState::Unsent);
+             self.response_status.set(Err(()));
+             *self.status.safe_borrow_mut(cx.no_gc()) = HttpStatus::new_error();
+-            self.response.safe_borrow_mut(cx.no_gc()).clear();
++            self.clear_response_body(cx.no_gc());
+             self.response_headers.safe_borrow_mut(cx.no_gc()).clear();
+         }
+     }
+@@ -1069,6 +1070,14 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
+ pub(crate) type TrustedXHRAddress = Trusted<XMLHttpRequest>;
+ 
+ impl XMLHttpRequest {
++    fn clear_response_body(&self, no_gc: &NoGC) {
++        *self.response.safe_borrow_mut(no_gc) = BytesMut::new();
++        let mut arraybuffer = self.response_arraybuffer.safe_borrow_mut(no_gc);
++        if arraybuffer.is_initialized() {
++            *arraybuffer = HeapBufferSource::default();
++        }
++    }
++
+     fn change_ready_state(&self, cx: &mut JSContext, rs: XMLHttpRequestState) {
+         assert_ne!(self.ready_state.get(), rs);
+         self.ready_state.set(rs);
+@@ -1249,12 +1258,14 @@ impl XMLHttpRequest {
+                 // Subsubsteps 6-8
+                 self.send_flag.set(false);
+ 
++                // A handler can materialize the ArrayBuffer and release the received bytes.
++                let (loaded, total) = self.response_progress_counts();
+                 self.change_ready_state(cx, XMLHttpRequestState::Done);
+                 return_if_fetch_was_terminated!();
+                 // Subsubsteps 11-12
+-                self.dispatch_response_progress_event(cx, atom!("load"));
++                self.dispatch_progress_event(cx, false, atom!("load"), loaded, total);
+                 return_if_fetch_was_terminated!();
+-                self.dispatch_response_progress_event(cx, atom!("loadend"));
++                self.dispatch_progress_event(cx, false, atom!("loadend"), loaded, total);
+             },
+             XHRProgress::Errored(_, e) => {
+                 self.cancel_timeout(cx.no_gc());
+@@ -1353,14 +1364,19 @@ impl XMLHttpRequest {
+         self.dispatch_progress_event(cx, true, type_, loaded, total);
+     }
+ 
+-    fn dispatch_response_progress_event(&self, cx: &mut JSContext, type_: Atom) {
+-        let len = self.response.borrow().len() as u64;
++    fn response_progress_counts(&self) -> (u64, Option<u64>) {
++        let loaded = self.response.borrow().len() as u64;
+         let total = self
+             .response_headers
+             .borrow()
+             .typed_get::<ContentLength>()
+             .map(|v| v.0);
+-        self.dispatch_progress_event(cx, false, type_, len, total);
++        (loaded, total)
++    }
++
++    fn dispatch_response_progress_event(&self, cx: &mut JSContext, type_: Atom) {
++        let (loaded, total) = self.response_progress_counts();
++        self.dispatch_progress_event(cx, false, type_, loaded, total);
+     }
+ 
+     fn set_timeout(&self, no_gc: &NoGC, duration: Duration) {
+@@ -1415,17 +1431,16 @@ impl XMLHttpRequest {
+         &self,
+         cx: &mut JSContext,
+     ) -> Option<RootedTraceableBox<HeapArrayBuffer>> {
+-        // Step 5: Set the response object to a new ArrayBuffer with the received bytes
+-        // For caching purposes, skip this step if the response is already created
+-        if !self.response_arraybuffer.is_initialized() {
+-            let bytes = self.response.borrow();
+-
+-            // If this is not successful, the response won't be set and the function will return None
+-            self.response_arraybuffer.set_data(cx, &bytes).ok()?;
++        // Step 5: Set the response object to a new ArrayBuffer with the received bytes.
++        let arraybuffer = self.response_arraybuffer.borrow();
++        if !arraybuffer.is_initialized() {
++            arraybuffer.set_data(cx, &self.response.borrow()).ok()?;
++            if self.response_status.get().is_ok() {
++                // Keep only the JS-owned copy of the completed response.
++                *self.response.safe_borrow_mut(cx.no_gc()) = BytesMut::new();
++            }
+         }
+-
+-        // Return the correct ArrayBuffer
+-        self.response_arraybuffer.get_typed_array().ok()
++        arraybuffer.get_typed_array().ok()
+     }
+ 
+     /// <https://xhr.spec.whatwg.org/#document-response>
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+index be6202515a837f0e2d99a6d43ef68fc63181e78c..f58e0cd2338845de41f9b62beeac90f4ad16da0a 100644
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -2876,7 +2876,7 @@ impl ScriptThread {
+             }
+ 
+             let prefix = format!("url({urls})");
+-            reports.extend(get_reports(cx, prefix, ops, computed_objects));
++            reports.extend(get_reports(cx, prefix, "window", ops, computed_objects));
+         });
+ 
+         reports_chan.send(ProcessReports::new(reports));
 diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
-index df0f992f4e599b915b1371467c0a3ff9586497bc..ff17f7db1dcaa74f36aacb653115f8c97b51abec 100644
+index df0f992f4e599b915b1371467c0a3ff9586497bc..b2791e09ca8dc0489dad857f62e02717906b6a14 100644
 --- a/components/script/runtime/script_runtime.rs
 +++ b/components/script/runtime/script_runtime.rs
-@@ -850,6 +850,14 @@ impl Runtime {
+@@ -41,11 +41,12 @@ use js::realm::CurrentRealm;
+ pub(crate) use js::rust::ThreadSafeJSContext;
+ use js::rust::wrappers2::{
+     CollectServoSizes, ContextOptionsRef, DispatchableRun, InitConsumeStreamCallback,
+-    JS_AddExtraGCRootsTracer, JS_GetPromiseResult, JS_InitDestroyPrincipalsCallback,
+-    JS_InitReadPrincipalsCallback, JS_NewStringCopyUTF8N, JS_SetGCCallback, JS_SetGCParameter,
+-    JS_SetGlobalJitCompilerOption, JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks,
+-    SetDOMCallbacks, SetGCSliceCallback, SetPreserveWrapperCallbacks,
+-    SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch,
++    JS_AddExtraGCRootsTracer, JS_GetGCParameter, JS_GetPromiseResult,
++    JS_InitDestroyPrincipalsCallback, JS_InitReadPrincipalsCallback, JS_NewStringCopyUTF8N,
++    JS_SetGCCallback, JS_SetGCParameter, JS_SetGlobalJitCompilerOption,
++    JS_SetOffthreadIonCompilationEnabled, JS_SetSecurityCallbacks, SetDOMCallbacks,
++    SetGCSliceCallback, SetPreserveWrapperCallbacks, SetPromiseRejectionTrackerCallback,
++    SetUpEventLoopDispatch,
+ };
+ use js::rust::{
+     Handle, HandleObject as RustHandleObject, HandleValue, IntoHandle, ParentRuntime,
+@@ -850,6 +851,14 @@ impl Runtime {
              if let Some(val) = in_range(pref!(js_mem_gc_malloc_threshold_base_mb), 0, 10_000) {
                  JS_SetGCParameter(cx, JSGCParamKey::JSGC_MALLOC_THRESHOLD_BASE, val as u32);
              }
@@ -7528,6 +7894,46 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..ff17f7db1dcaa74f36aacb653115f8c9
              if let Some(val) = in_range(pref!(js_mem_gc_urgent_threshold_mb), 0, 10_000) {
                  JS_SetGCParameter(cx, JSGCParamKey::JSGC_URGENT_THRESHOLD_MB, val as u32);
              }
+@@ -1119,9 +1128,19 @@ pub(crate) fn compute_size(
+ pub(crate) fn get_reports(
+     cx: &mut JSContext,
+     path_seg: String,
++    runtime_kind: &'static str,
+     ops: &mut MallocSizeOfOps,
+     already_computed_objects: HashSet<*const JSObject>,
+ ) -> Vec<Report> {
++    // Capture runtime counters before the heap walk, which may finish an ongoing GC.
++    let (nursery_capacity, major_gc_count, minor_gc_count) = unsafe {
++        (
++            JS_GetGCParameter(cx, JSGCParamKey::JSGC_NURSERY_BYTES) as usize,
++            JS_GetGCParameter(cx, JSGCParamKey::JSGC_MAJOR_GC_NUMBER),
++            JS_GetGCParameter(cx, JSGCParamKey::JSGC_MINOR_GC_NUMBER),
++        )
++    };
++
+     MALLOC_SIZE_OF_OPS.with(|ops_tls| ops_tls.set(ops));
+     ALREADY_COMPUTED_OBJECTS.with(|objects| {
+         *objects.borrow_mut() = already_computed_objects;
+@@ -1176,6 +1195,19 @@ pub(crate) fn get_reports(
+         sizes.0.clear();
+     });
+ 
++    // Keep this header adjacent to the runtime totals. Capacity is a
++    // cross-cutting size and GC counts are metadata in the report path.
++    report(
++        path![
++            "runtime",
++            runtime_kind,
++            major_gc_count.to_string(),
++            minor_gc_count.to_string()
++        ],
++        ReportKind::NonExplicitSize,
++        nursery_capacity,
++    );
++
+     // A note about possibly confusing terminology: the JS GC "heap" is allocated via
+     // mmap/VirtualAlloc, which means it's not on the malloc "heap", so we use
+     // `ExplicitNonHeapSize` as its kind.
 diff --git a/components/script_bindings/codegen/Bindings.conf b/components/script_bindings/codegen/Bindings.conf
 index 8c9c17aa7a7ed6c0ef439b525be81c915c492713..beeee9de33d9bcc8edb07c4e54034dc34f5f0620 100644
 --- a/components/script_bindings/codegen/Bindings.conf
@@ -7705,6 +8111,18 @@ index 0000000000000000000000000000000000000000..f48ba995760282e5063f0551f100e660
 +  readonly attribute unsigned long totalVideoFrames;
 +  readonly attribute unsigned long droppedVideoFrames;
 +};
+diff --git a/components/servo/lib.rs b/components/servo/lib.rs
+index 71e2d2f133fb188350127ac907b8c1efda24eead..20ae504686bfea05de0d0b7a7ee59ef4c77805de 100644
+--- a/components/servo/lib.rs
++++ b/components/servo/lib.rs
+@@ -75,6 +75,7 @@ pub use keyboard_types::{
+ pub use media::{
+     GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
+ };
++pub use net::http_loader::uncached_stream_counts;
+ pub use net::image_cache::should_panic_hook_suppress_termination;
+ pub use net_traits::CookieSource;
+ // This API should probably not be exposed in this way. Instead there should be a fully
 diff --git a/components/servo/servo.rs b/components/servo/servo.rs
 index 702b156d6644e3f5067a4664a9a1f843d4ebd1ce..e39410fbb64b82b40a67eb434a58c496997ef4d3 100644
 --- a/components/servo/servo.rs

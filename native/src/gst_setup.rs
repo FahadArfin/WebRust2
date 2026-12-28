@@ -128,18 +128,69 @@ fn load_player_plugins(plugins: &Path) -> Result<bool, String> {
 
 #[cfg(windows)]
 fn restrict_dll_search() -> Result<(), String> {
+    use std::mem::size_of;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessMitigationPolicy, ProcessImageLoadPolicy,
+        SetProcessMitigationPolicy,
+    };
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetDefaultDllDirectories(flags: u32) -> i32;
     }
     const APPLICATION_DIR: u32 = 0x200;
     const SYSTEM32: u32 = 0x800;
+    const NO_REMOTE_IMAGES: u32 = 0x1;
     // SAFETY: these documented search flags apply only to this process.
     if unsafe { SetDefaultDllDirectories(APPLICATION_DIR | SYSTEM32) } == 0 {
         return Err(format!(
             "Could not restrict native DLL loading: {}",
             std::io::Error::last_os_error()
         ));
+    }
+
+    // PROCESS_MITIGATION_IMAGE_LOAD_POLICY consists of one DWORD of flags.
+    let read_image_policy = || {
+        let mut flags = 0_u32;
+        // SAFETY: the current-process handle is valid and the DWORD is writable.
+        if unsafe {
+            GetProcessMitigationPolicy(
+                GetCurrentProcess(),
+                ProcessImageLoadPolicy,
+                (&raw mut flags).cast(),
+                size_of::<u32>(),
+            )
+        } == 0
+        {
+            return Err(format!(
+                "Could not read the native image load policy: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(flags)
+    };
+
+    let flags = read_image_policy()?;
+    if flags & NO_REMOTE_IMAGES != 0 {
+        return Ok(());
+    }
+    let flags = flags | NO_REMOTE_IMAGES;
+    // SAFETY: the call reads one initialized DWORD and affects only this process.
+    if unsafe {
+        SetProcessMitigationPolicy(
+            ProcessImageLoadPolicy,
+            (&raw const flags).cast(),
+            size_of::<u32>(),
+        )
+    } == 0
+    {
+        return Err(format!(
+            "Could not block remote native image loads: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if read_image_policy()? & NO_REMOTE_IMAGES == 0 {
+        return Err("Windows did not enable the remote native image load restriction".into());
     }
     Ok(())
 }

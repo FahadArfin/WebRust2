@@ -11,6 +11,8 @@ use servo_base::generic_channel::GenericCallback;
 
 const LIMIT: Duration = Duration::from_secs(5);
 const MAX_REPORTS: usize = 8_192;
+// Preserve the bounded JSONL record size even on worker-heavy pages.
+const MAX_JS_RUNTIME_ROWS: usize = 64;
 
 type Reply = (Instant, Result<Totals, ()>);
 
@@ -85,6 +87,9 @@ impl MemoryReport {
                 event["status"] = json!(status);
                 event["bytes"] = json!(totals.bytes);
                 event["jsRuntimesReported"] = json!(totals.js_runtimes);
+                if !totals.js_runtime_breakdown.is_empty() {
+                    event["jsRuntimeBreakdown"] = json!(totals.js_runtime_breakdown);
+                }
             }
             Err(status) => event["status"] = json!(status),
         }
@@ -149,10 +154,46 @@ fn process_heap() -> Option<Value> {
     }))
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RuntimeBreakdown {
+    kind: &'static str,
+    nursery_capacity_bytes: u64,
+    major_gc_count: u32,
+    minor_gc_count: u32,
+    bytes: BTreeMap<&'static str, u64>,
+}
+
+impl RuntimeBreakdown {
+    fn from_header(path: &[String], nursery_capacity_bytes: u64) -> Option<Self> {
+        let [_, section, item, kind, major_gc_count, minor_gc_count] = path else {
+            return None;
+        };
+        if section != "js" || item != "runtime" {
+            return None;
+        }
+        let kind = match kind.as_str() {
+            "window" => "window",
+            "dedicated-worker" => "dedicated-worker",
+            "shared-worker" => "shared-worker",
+            "other-worker" => "other-worker",
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            nursery_capacity_bytes,
+            major_gc_count: major_gc_count.parse().ok()?,
+            minor_gc_count: minor_gc_count.parse().ok()?,
+            bytes: BTreeMap::new(),
+        })
+    }
+}
+
 #[derive(Default)]
 struct Totals {
     bytes: BTreeMap<&'static str, u64>,
     js_runtimes: u32,
+    js_runtime_breakdown: Vec<RuntimeBreakdown>,
     truncated: bool,
 }
 
@@ -164,17 +205,44 @@ impl Totals {
             .iter()
             .filter(|process| process.is_main_process)
             .flat_map(|process| &process.reports);
+        // Servo appends each reporter's entries as a block. The runtime header
+        // is followed by its existing JS byte reports, ending with non-heap.
+        let mut pending_runtime: Option<RuntimeBreakdown> = None;
         for (index, entry) in reports.enumerate() {
             if index == MAX_REPORTS {
                 totals.truncated = true;
                 break;
             }
-            if let Some(category) = category(&entry.path) {
+            let size = entry.size as u64;
+            if let Some(runtime) = RuntimeBreakdown::from_header(&entry.path, size) {
+                pending_runtime = Some(runtime);
+                continue;
+            }
+
+            let category = category(&entry.path);
+            if let Some(runtime) = &mut pending_runtime {
+                if let Some(category) = category.filter(|category| category.starts_with("js")) {
+                    runtime.bytes.insert(category, size);
+                } else {
+                    pending_runtime = None;
+                }
+            }
+            if let Some(category) = category {
                 if category == "jsGcHeapUsed" {
                     totals.js_runtimes += 1;
                 }
+                if category == "jsNonHeap"
+                    && let Some(runtime) = pending_runtime.take()
+                    && runtime.bytes.len() == 6
+                {
+                    if totals.js_runtime_breakdown.len() < MAX_JS_RUNTIME_ROWS {
+                        totals.js_runtime_breakdown.push(runtime);
+                    } else {
+                        totals.truncated = true;
+                    }
+                }
                 let total = totals.bytes.entry(category).or_default();
-                *total = total.saturating_add(entry.size as u64);
+                *total = total.saturating_add(size);
             }
         }
         totals

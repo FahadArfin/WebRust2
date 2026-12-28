@@ -1,0 +1,95 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>XHR ArrayBuffer check pending</title>
+<pre id="result">Pending</pre>
+<script>
+'use strict';
+
+function check(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+function request(xhr, method, sequence, onDone) {
+  return new Promise((resolve, reject) => {
+    let body;
+    let length;
+    let loaded = false;
+    const handle = callback => event => {
+      try {
+        callback(event);
+      } catch (error) {
+        reject(error);
+      }
+    };
+    xhr.onreadystatechange = handle(() => {
+      if (xhr.readyState !== XMLHttpRequest.DONE) return;
+      check(xhr.status === 200, 'XHR status ' + xhr.status);
+      body = xhr.response;
+      check(body instanceof ArrayBuffer, 'Missing ArrayBuffer');
+      check(xhr.response === body, 'Repeated reads have different identities');
+      length = body.byteLength;
+      onDone(body);
+    });
+    xhr.onloadstart = handle(event => {
+      check(event.loaded === 0 && event.total === 0, 'Invalid loadstart counters');
+    });
+    const checkCompletion = event => {
+      check(event.loaded === length, event.type + ' lost the received byte count');
+      check(xhr.response === body, event.type + ' lost the cached response');
+      if (method === 'GET') {
+        const contentLength = Number(xhr.getResponseHeader('Content-Length'));
+        check(event.lengthComputable && event.total === contentLength && length === contentLength,
+          event.type + ' does not match Content-Length');
+      }
+    };
+    xhr.onload = handle(event => {
+      checkCompletion(event);
+      loaded = true;
+    });
+    xhr.onloadend = handle(event => {
+      check(loaded, 'Missing load before loadend');
+      checkCompletion(event);
+      resolve(body);
+    });
+    xhr.onerror = () => reject(new Error('XHR network error'));
+    xhr.onabort = () => reject(new Error('XHR aborted'));
+    xhr.ontimeout = () => reject(new Error('XHR timed out'));
+    const url = new URL(location.href);
+    url.searchParams.set('xhr', sequence);
+    xhr.open(method, url);
+    xhr.responseType = 'arraybuffer';
+    xhr.timeout = 5000;
+    xhr.send();
+  });
+}
+
+async function run() {
+  const xhr = new XMLHttpRequest();
+  const first = await request(xhr, 'GET', 'first', buffer => {
+    check(new Uint8Array(buffer)[0] === 60, 'Unexpected first response bytes');
+    if (typeof buffer.transfer === 'function') {
+      buffer.transfer();
+      check(buffer.byteLength === 0, 'Transfer did not detach the first response');
+    } else {
+      new Uint8Array(buffer)[0] = 0;
+    }
+  });
+  await request(xhr, 'GET', 'second', buffer => {
+    check(buffer !== first && new Uint8Array(buffer)[0] === 60, 'Reused XHR returned stale bytes');
+  });
+  await request(xhr, 'HEAD', 'empty', buffer => {
+    check(buffer.byteLength === 0, 'HEAD returned response bytes');
+  });
+}
+
+function finish(status, detail) {
+  const title = 'XHR ArrayBuffer check ' + status;
+  document.title = title;
+  document.getElementById('result').textContent = title + (detail ? '\n' + detail : '');
+  const url = new URL(location.href);
+  url.searchParams.set('result', status);
+  fetch(url, { cache: 'no-store' }).catch(() => {});
+}
+
+run().then(() => finish('passed'), error => finish('failed', error.message));
+</script>
