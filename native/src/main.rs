@@ -14,6 +14,8 @@ mod probe;
 #[cfg(all(windows, feature = "mse"))]
 mod process_heap;
 #[cfg(all(windows, feature = "mse"))]
+mod tab_pipe;
+#[cfg(all(windows, feature = "mse"))]
 mod usage;
 #[cfg(all(windows, feature = "mse"))]
 mod usage_title;
@@ -103,8 +105,16 @@ fn main() -> Result<(), Failure> {
     let event_loop = EventLoop::<Signal>::with_user_event().build()?;
     #[cfg(feature = "mse")]
     let expected = url.as_str().to_owned();
+    #[cfg(all(windows, feature = "mse"))]
+    let shared = !lightweight
+        && report.is_none()
+        && !muted
+        && tab_pipe::start(event_loop.create_proxy(), &url)?;
+    #[cfg(not(all(windows, feature = "mse")))]
+    let shared = false;
     let mut app = App {
         launch: Some(Launch {
+            slot: u64::from(shared),
             url,
             proxy: event_loop.create_proxy(),
             #[cfg(feature = "mse")]
@@ -127,7 +137,8 @@ fn main() -> Result<(), Failure> {
         probe: report
             .map(|file| probe::Probe::new(file, muted, &expected, memory, !lightweight, compact_gc))
             .transpose()?,
-        page: None,
+        pages: Vec::new(),
+        engine: None,
         error: None,
     };
     event_loop.run_app(&mut app)?;
@@ -137,7 +148,13 @@ fn main() -> Result<(), Failure> {
 #[derive(Debug)]
 enum Signal {
     Pump,
-    Close,
+    Close(WindowId),
+    #[cfg(all(windows, feature = "mse"))]
+    OpenTab(u64, Url),
+    #[cfg(all(windows, feature = "mse"))]
+    CloseTab(u64),
+    #[cfg(all(windows, feature = "mse"))]
+    StopHost,
     #[cfg(all(windows, feature = "mse"))]
     HeapOptimization(serde_json::Value),
 }
@@ -163,6 +180,7 @@ impl EventLoopWaker for Wake {
 
 // The delegate has no back-reference to the view that owns it.
 struct Delegate {
+    slot: u64,
     window: Window,
     proxy: EventLoopProxy<Signal>,
     visible: Cell<bool>,
@@ -183,7 +201,12 @@ impl WebViewDelegate for Delegate {
     }
 
     fn request_navigation(&self, _: WebView, request: NavigationRequest) {
-        if destination::allowed(&request.url) {
+        if destination::allowed(&request.url)
+            && (self.slot == 0
+                || (request.url.scheme() == "https"
+                    && request.url.host_str() == Some("x.com")
+                    && request.url.port().is_none()))
+        {
             request.allow();
         } else {
             request.deny();
@@ -191,11 +214,12 @@ impl WebViewDelegate for Delegate {
     }
 
     fn notify_closed(&self, _: WebView) {
-        let _ = self.proxy.send_event(Signal::Close);
+        let _ = self.proxy.send_event(Signal::Close(self.window.id()));
     }
 }
 
 struct Launch {
+    slot: u64,
     url: Url,
     proxy: EventLoopProxy<Signal>,
     #[cfg(feature = "mse")]
@@ -215,16 +239,18 @@ struct Launch {
 struct Page {
     // Drop the view and rendering resources while the native window still exists.
     view: WebView,
-    servo: Servo,
+    servo: Rc<Servo>,
     context: Rc<WindowRenderingContext>,
     delegate: Rc<Delegate>,
-    wake_pending: Arc<AtomicBool>,
+
     input: input::Input,
     occluded: bool,
     #[cfg(all(windows, feature = "mse"))]
     usage: usage_title::Display,
     #[cfg(all(windows, feature = "mse"))]
     heap_optimization_pending: bool,
+    #[cfg(all(windows, feature = "mse"))]
+    reported_load: bool,
     #[cfg(feature = "mse")]
     embed: Option<servo::UrlRequest>,
 }
@@ -280,10 +306,19 @@ fn stream_uncached(focused: bool) -> bool {
 }
 
 impl Page {
-    fn open(event_loop: &ActiveEventLoop, launch: Launch) -> Result<Self, Failure> {
+    fn open(
+        event_loop: &ActiveEventLoop,
+        launch: Launch,
+        engine: &mut Option<Engine>,
+    ) -> Result<Self, Failure> {
         let Launch { url, proxy, .. } = launch;
         let attributes = Window::default_attributes()
-            .with_title(WINDOW_TITLE)
+            .with_title(if launch.slot == 0 {
+                WINDOW_TITLE.to_owned()
+            } else {
+                format!("WebRust2 Tab {}", launch.slot)
+            })
+            .with_visible(launch.slot == 0)
             .with_inner_size(LogicalSize::new(1100, 760));
         let window = event_loop.create_window(attributes)?;
         // Servo rejects empty surfaces. A window launched minimized may have no client area yet.
@@ -404,15 +439,24 @@ impl Page {
             dom_visual_viewport_enabled: true,
             ..Preferences::default()
         };
-        let wake_pending = Arc::new(AtomicBool::new(false));
-        let servo = ServoBuilder::default()
-            .preferences(preferences)
-            .event_loop_waker(Box::new(Wake {
+        let engine = engine.get_or_insert_with(|| {
+            let wake_pending = Arc::new(AtomicBool::new(false));
+            let servo = ServoBuilder::default()
+                .preferences(preferences)
+                .event_loop_waker(Box::new(Wake {
+                    proxy: proxy.clone(),
+                    pending: wake_pending.clone(),
+                }))
+                .build();
+            Engine {
+                servo: Rc::new(servo),
+                wake_pending,
                 proxy: proxy.clone(),
-                pending: wake_pending.clone(),
-            }))
-            .build();
+            }
+        });
+        let servo = engine.servo.clone();
         let delegate = Rc::new(Delegate {
+            slot: launch.slot,
             window,
             proxy,
             visible: Cell::new(true),
@@ -466,13 +510,14 @@ impl Page {
             servo,
             context,
             delegate,
-            wake_pending,
             input: input::Input::default(),
             occluded: false,
             #[cfg(all(windows, feature = "mse"))]
             usage: usage_title::Display::default(),
             #[cfg(all(windows, feature = "mse"))]
             heap_optimization_pending,
+            #[cfg(all(windows, feature = "mse"))]
+            reported_load: false,
             #[cfg(feature = "mse")]
             embed,
         };
@@ -569,7 +614,11 @@ impl Page {
                 is_synthetic,
                 ..
             } if event.logical_key == winit::keyboard::NamedKey::F8 => {
-                if !is_synthetic && event.state.is_pressed() && !event.repeat {
+                if self.delegate.slot == 0
+                    && !is_synthetic
+                    && event.state.is_pressed()
+                    && !event.repeat
+                {
                     self.usage.toggle(&self.delegate.window);
                 }
             }
@@ -589,12 +638,33 @@ impl Page {
     }
 }
 
+struct Engine {
+    servo: Rc<Servo>,
+    wake_pending: Arc<AtomicBool>,
+    #[allow(dead_code)]
+    proxy: EventLoopProxy<Signal>,
+}
+
 struct App {
     launch: Option<Launch>,
     #[cfg(feature = "mse")]
     probe: Option<probe::Probe>,
-    page: Option<Page>,
+    pages: Vec<Page>,
+    engine: Option<Engine>,
     error: Option<Failure>,
+}
+
+impl App {
+    fn close_window(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        if let Some(i) = self.pages.iter().position(|p| p.delegate.window.id() == id) {
+            // The parent owns the shared job and may already have queued the next view.
+            if self.pages[i].delegate.slot == 0 {
+                event_loop.exit()
+            } else {
+                self.pages.remove(i);
+            }
+        }
+    }
 }
 
 impl ApplicationHandler<Signal> for App {
@@ -602,8 +672,8 @@ impl ApplicationHandler<Signal> for App {
         let Some(launch) = self.launch.take() else {
             return;
         };
-        match Page::open(event_loop, launch) {
-            Ok(page) => self.page = Some(page),
+        match Page::open(event_loop, launch, &mut self.engine) {
+            Ok(page) => self.pages.push(page),
             Err(error) => {
                 self.error = Some(error);
                 event_loop.exit();
@@ -613,7 +683,33 @@ impl ApplicationHandler<Signal> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, signal: Signal) {
         match signal {
-            Signal::Close => event_loop.exit(),
+            Signal::Close(id) => self.close_window(event_loop, id),
+            #[cfg(all(windows, feature = "mse"))]
+            Signal::StopHost => event_loop.exit(),
+            #[cfg(all(windows, feature = "mse"))]
+            Signal::OpenTab(slot, url) => {
+                let Some(engine) = &self.engine else {
+                    return event_loop.exit();
+                };
+                let launch = Launch {
+                    slot,
+                    url,
+                    proxy: engine.proxy.clone(),
+                    muted: false,
+                    diagnostics: false,
+                    lightweight: false,
+                    compact_gc: None,
+                    youtube_embed: false,
+                    frame_script: None,
+                };
+                if let Ok(page) = Page::open(event_loop, launch, &mut self.engine) {
+                    self.pages.push(page);
+                }
+            }
+            #[cfg(all(windows, feature = "mse"))]
+            Signal::CloseTab(slot) => {
+                self.pages.retain(|page| page.delegate.slot != slot);
+            }
             #[cfg(all(windows, feature = "mse"))]
             Signal::HeapOptimization(event) => {
                 if let Some(probe) = &mut self.probe {
@@ -628,18 +724,31 @@ impl ApplicationHandler<Signal> for App {
             }
             Signal::Pump => {
                 // Re-arm before draining so work arriving mid-drain can wake us again.
-                if let Some(page) = &self.page {
-                    page.wake_pending.swap(false, Ordering::AcqRel);
+                if let Some(engine) = &self.engine {
+                    engine.wake_pending.swap(false, Ordering::AcqRel);
                 }
             }
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested | WindowEvent::Destroyed => event_loop.exit(),
+            WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                self.close_window(event_loop, id)
+            }
             event => {
-                if let Some(page) = self.page.as_mut() {
+                if let Some(page) = self.pages.iter_mut().find(|p| p.delegate.window.id() == id) {
+                    if page.delegate.slot != 0
+                        && matches!(
+                            &event,
+                            WindowEvent::RedrawRequested
+                                | WindowEvent::Resized(_)
+                                | WindowEvent::ScaleFactorChanged { .. }
+                        )
+                        && page.context.make_current().is_err()
+                    {
+                        return;
+                    }
                     #[cfg(feature = "mse")]
                     page.handle(event, self.probe.as_mut());
                     #[cfg(not(feature = "mse"))]
@@ -650,43 +759,63 @@ impl ApplicationHandler<Signal> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(page) = &mut self.page else { return };
-        page.servo.spin_event_loop();
-        #[cfg(all(windows, feature = "mse"))]
-        page.maybe_optimize_process_heap();
-        #[cfg(feature = "mse")]
-        if page.view.load_status() == servo::LoadStatus::Complete
-            && let Some(request) = page.embed.take()
-        {
-            page.view.load_request(request);
-        }
-        let next = (page.delegate.visible.get() && page.view.animating())
-            .then(|| Instant::now() + Duration::from_millis(16));
-        #[cfg(feature = "mse")]
-        let next = if let Some(probe) = &mut self.probe {
-            match probe.poll(&page.view, &page.servo) {
-                Ok(Some(deadline)) => Some(next.map_or(deadline, |tick| tick.min(deadline))),
-                Ok(None) => {
-                    // Windows can dispatch another about_to_wait while exiting.
-                    self.probe = None;
-                    return event_loop.exit();
-                }
-                Err(error) => {
-                    self.error = Some(error.into());
-                    return event_loop.exit();
+        let Some(engine) = &self.engine else { return };
+        engine.servo.spin_event_loop();
+        let mut earliest: Option<Instant> = None;
+        for page in &mut self.pages {
+            #[cfg(all(windows, feature = "mse"))]
+            {
+                page.maybe_optimize_process_heap();
+                // Presence only. Never publish page text, URLs or account information.
+                if page.delegate.slot != 0
+                    && !page.reported_load
+                    && page.view.load_status() == servo::LoadStatus::Complete
+                    && page
+                        .view
+                        .url()
+                        .is_some_and(|u| u.scheme() == "https" && u.host_str() == Some("x.com"))
+                {
+                    page.reported_load = tab_pipe::mark_loaded(&page.delegate.window);
                 }
             }
-        } else {
-            next
-        };
-        #[cfg(all(windows, feature = "mse"))]
-        let next = page
-            .usage
-            .poll(&page.delegate.window, page.delegate.visible.get(), next);
-        event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+            #[cfg(feature = "mse")]
+            if page.view.load_status() == servo::LoadStatus::Complete
+                && let Some(request) = page.embed.take()
+            {
+                page.view.load_request(request);
+            }
+            let next = (page.delegate.visible.get() && page.view.animating())
+                .then(|| Instant::now() + Duration::from_millis(16));
+            #[cfg(feature = "mse")]
+            let next = if let Some(probe) = &mut self.probe {
+                match probe.poll(&page.view, &page.servo) {
+                    Ok(Some(deadline)) => Some(next.map_or(deadline, |tick| tick.min(deadline))),
+                    Ok(None) => {
+                        // Windows can dispatch another about_to_wait while exiting.
+                        self.probe = None;
+                        return event_loop.exit();
+                    }
+                    Err(error) => {
+                        self.error = Some(error.into());
+                        return event_loop.exit();
+                    }
+                }
+            } else {
+                next
+            };
+            #[cfg(all(windows, feature = "mse"))]
+            let next = page
+                .usage
+                .poll(&page.delegate.window, page.delegate.visible.get(), next);
+            if let Some(at) = next {
+                earliest = Some(earliest.map_or(at, |t| t.min(at)));
+            }
+        }
+        event_loop.set_control_flow(earliest.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        self.page = None;
+        self.pages.clear();
+        self.engine = None;
     }
 }

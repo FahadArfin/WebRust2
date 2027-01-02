@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: MPL-2.0
+
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
+use std::os::windows::io::{FromRawHandle, OwnedHandle, RawHandle};
+use std::thread;
+
+use url::Url;
+use winit::event_loop::EventLoopProxy;
+
+use super::{Failure, Signal, destination};
+
+const HANDLE_ENV: &str = "WEBRUST2_TAB_PIPE";
+const FILE_TYPE_PIPE: u32 = 3;
+const HANDLE_FLAG_INHERIT: u32 = 1;
+const MAX_RECORD_BYTES: usize = 8192;
+const MAX_SLOT: u64 = 256;
+const MAX_ACTIVE: usize = 8;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetFileType(handle: RawHandle) -> u32;
+    fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+}
+
+pub(super) fn start(proxy: EventLoopProxy<Signal>, initial: &Url) -> Result<bool, Failure> {
+    let Some(raw) = std::env::var_os(HANDLE_ENV) else {
+        return Ok(false);
+    };
+    if !allowed(initial) {
+        return Err("Tab pipe requires an initial HTTPS x.com destination on port 443".into());
+    }
+    let handle = raw
+        .to_str()
+        .filter(|s| s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n != 0 && n != usize::MAX)
+        .ok_or("Invalid WEBRUST2_TAB_PIPE handle")? as RawHandle;
+
+    // SAFETY: GetFileType validates the numeric handle without taking ownership.
+    if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+        return Err("WEBRUST2_TAB_PIPE must refer to an inherited pipe".into());
+    }
+    // SAFETY: The launcher transfers the inherited read handle exclusively to this module.
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle) };
+    // SAFETY: The handle is valid and remains owned while its inheritance flag is cleared.
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+
+    thread::Builder::new()
+        .name("webrust2-tab-pipe".into())
+        .spawn(move || {
+            let mut input = BufReader::new(File::from(owned));
+            let mut buffer = Vec::new();
+            let mut slots = Slots::new();
+            while let Some(signal) =
+                read_record(&mut input, &mut buffer).and_then(|record| slots.accept(record))
+            {
+                if proxy.send_event(signal).is_err() {
+                    return;
+                }
+            }
+            let _ = proxy.send_event(Signal::StopHost);
+        })?;
+    Ok(true)
+}
+
+fn allowed(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.host_str() == Some("x.com")
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn read_record<'a>(input: &mut impl BufRead, buffer: &'a mut Vec<u8>) -> Option<&'a str> {
+    buffer.clear();
+    let len = input
+        .take(MAX_RECORD_BYTES as u64)
+        .read_until(b'\n', buffer)
+        .ok()?;
+    let record = buffer[..len].strip_suffix(b"\n")?;
+    std::str::from_utf8(record).ok()
+}
+
+struct Slots {
+    last: u64,
+    active: BTreeSet<u64>,
+}
+
+impl Slots {
+    fn new() -> Self {
+        Self {
+            last: 1,
+            active: BTreeSet::from([1]),
+        }
+    }
+
+    fn accept(&mut self, record: &str) -> Option<Signal> {
+        let (command, rest) = record.split_once(' ')?;
+        match command {
+            "OPEN" => {
+                let (slot, raw_url) = rest.split_once(' ')?;
+                let slot = parse_slot(slot)?;
+                if slot <= self.last || self.active.len() >= MAX_ACTIVE {
+                    return None;
+                }
+                let url = destination::parse(raw_url).filter(allowed)?;
+                self.last = slot;
+                self.active.insert(slot);
+                Some(Signal::OpenTab(slot, url))
+            }
+            "CLOSE" => {
+                let slot = parse_slot(rest)?;
+                self.active.remove(&slot).then_some(Signal::CloseTab(slot))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn parse_slot(raw: &str) -> Option<u64> {
+    if !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse()
+        .ok()
+        .filter(|slot| (1..=MAX_SLOT).contains(slot))
+}
+
+pub(super) fn mark_loaded(window: &winit::window::Window) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetPropA(hwnd: isize, name: *const std::ffi::c_char, value: isize) -> i32;
+    }
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return false;
+    };
+    // SAFETY: this UI thread owns the live window, the key is static and the value is a flag.
+    unsafe { SetPropA(raw.hwnd.get(), c"WebRust2.XLoadComplete".as_ptr(), 1) != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_and_closes_monotonically_numbered_slots() {
+        let mut slots = Slots::new();
+        assert!(matches!(slots.accept("CLOSE 1"), Some(Signal::CloseTab(1))));
+        assert!(slots.accept("CLOSE 1").is_none());
+        assert!(slots.accept("OPEN 1 https://x.com/").is_none());
+        assert!(matches!(
+            slots.accept("OPEN 2 https://x.com/home"),
+            Some(Signal::OpenTab(2, url)) if url.as_str() == "https://x.com/home"
+        ));
+        assert!(matches!(slots.accept("CLOSE 2"), Some(Signal::CloseTab(2))));
+        assert!(slots.accept("OPEN 2 https://x.com/").is_none());
+        assert!(slots.accept("OPEN 257 https://x.com/").is_none());
+        assert!(matches!(
+            slots.accept("OPEN 256 https://x.com:443/"),
+            Some(Signal::OpenTab(256, _))
+        ));
+        assert!(slots.accept("OPEN 255 https://x.com/").is_none());
+    }
+
+    #[test]
+    fn limits_active_slots_including_the_initial_tab() {
+        let mut slots = Slots::new();
+        for slot in 2..=MAX_ACTIVE {
+            assert!(
+                slots
+                    .accept(&format!("OPEN {slot} https://x.com/"))
+                    .is_some()
+            );
+        }
+        assert!(slots.accept("OPEN 9 https://x.com/").is_none());
+        assert!(slots.accept("CLOSE 1").is_some());
+        assert!(slots.accept("OPEN 9 https://x.com/").is_some());
+    }
+
+    #[test]
+    fn rejects_non_x_origins_credentials_and_malformed_commands() {
+        let mut slots = Slots::new();
+        for record in [
+            "OPEN 2 https://x.com.example/",
+            "OPEN 2 https://www.x.com/",
+            "OPEN 2 https://x.com:444/",
+            "OPEN 2 http://x.com/",
+            "OPEN 2 https://user:secret@x.com/",
+            "OPEN 2 https://@x.com/",
+            "OPEN 2 https://x.com\\@example.org/",
+            "OPEN 2 https://x.com/ extra",
+            "OPEN 2 https://x.com/\r",
+            "OPEN +2 https://x.com/",
+            "OPEN  2 https://x.com/",
+            "CLOSE 1 extra",
+            "OPENED 2 https://x.com/",
+        ] {
+            assert!(slots.accept(record).is_none(), "{record:?}");
+        }
+        assert!(slots.accept("OPEN 2 https://x.com/@user").is_some());
+    }
+
+    #[test]
+    fn requires_utf8_lf_terminated_records_within_the_limit() {
+        let mut buffer = Vec::new();
+        let mut input = &b"CLOSE 1\nOPEN 2 https://x.com/\n"[..];
+        assert_eq!(read_record(&mut input, &mut buffer), Some("CLOSE 1"));
+        assert_eq!(
+            read_record(&mut input, &mut buffer),
+            Some("OPEN 2 https://x.com/")
+        );
+        assert!(read_record(&mut input, &mut buffer).is_none());
+        assert!(read_record(&mut &b"CLOSE 1"[..], &mut buffer).is_none());
+        assert!(read_record(&mut &b"\xff\n"[..], &mut buffer).is_none());
+
+        let mut overlong = vec![b'x'; MAX_RECORD_BYTES];
+        overlong.push(b'\n');
+        assert!(read_record(&mut overlong.as_slice(), &mut buffer).is_none());
+        assert_eq!(buffer.len(), MAX_RECORD_BYTES);
+        overlong[MAX_RECORD_BYTES - 1] = b'\n';
+        assert_eq!(
+            read_record(&mut overlong.as_slice(), &mut buffer)
+                .unwrap()
+                .len(),
+            MAX_RECORD_BYTES - 1
+        );
+    }
+}

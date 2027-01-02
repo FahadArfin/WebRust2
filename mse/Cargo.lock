@@ -9654,7 +9654,7 @@ dependencies = [
 
 [[package]]
 name = "webrust2-mse"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "euclid",
  "gstreamer",
