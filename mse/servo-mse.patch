@@ -12461,3 +12461,49 @@ index 7f63ee4bffaef1b855b983233369036c640bfa89..e97996e2e3ea8e56979d5d7c2bdb5008
          }
      }
  }
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 63094fe27c0324c5521336739a9c7fddb25d3b9f..e14833a3edc86df2a2acd2c6e90fe2241f5e823e 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -383,6 +383,8 @@ pub struct Constellation<STF, SWF> {
+ 
+     /// Bookkeeping data for all webviews in the constellation.
+     webviews: FxHashMap<WebViewId, ConstellationWebView>,
++    // Never keep the shared script thread alive after its documents exit.
++    astra_public_loop: Weak<EventLoop>,
+ 
+     /// Channels for the constellation to send messages to the public
+     /// resource-related threads. There are two groups of resource threads: one
+@@ -715,6 +717,7 @@ where
+                     constellation_to_embedder_proxy: state.constellation_to_embedder_proxy,
+                     paint_proxy: state.paint_proxy,
+                     webviews: Default::default(),
++                    astra_public_loop: Weak::new(),
+                     #[cfg(feature = "devtools")]
+                     devtools_sender: state.devtools_sender,
+                     #[cfg(feature = "devtools")]
+@@ -978,7 +981,23 @@ where
+             return Ok(event_loop);
+         }
+ 
+-        let event_loop = EventLoop::spawn(self, is_private)?;
++        // Reuse only execution infrastructure. Keep independent browsing
++        // context groups, globals, navigation state and origin checks. Never
++        // borrow a loop for private, sandboxed, subframe or opaque documents.
++        let pool = !is_private && parent_pipeline_id.is_none()
++            && registered_domain_name.is_some()
++            && load_data.url.as_str().starts_with("https://x.com/")
++            && std::env::var_os("WEBRUST2_TAB_PIPE").is_some()
++            && matches!(std::env::var("WEBRUST2_TAB_POOL").as_deref(), Ok("script" | "both"));
++        let event_loop = if let Some(existing) = pool.then(|| self.astra_public_loop.upgrade()).flatten() {
++            existing
++        } else {
++            let fresh = EventLoop::spawn(self, is_private)?;
++            if pool {
++                self.astra_public_loop = Rc::downgrade(&fresh);
++            }
++            fresh
++        };
+         if let Some(registered_domain_name) = registered_domain_name {
+             self.set_event_loop(&event_loop, registered_domain_name, &webview_id);
+         }

@@ -134,7 +134,11 @@ pub(super) fn mark_loaded(window: &winit::window::Window) -> bool {
     set_property(window, c"WebRust2.XLoadComplete", 1)
 }
 
-fn set_property(window: &winit::window::Window, key: &std::ffi::CStr, value: isize) -> bool {
+pub(super) fn set_property(
+    window: &winit::window::Window,
+    key: &std::ffi::CStr,
+    value: isize,
+) -> bool {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     #[link(name = "user32")]
     unsafe extern "system" {

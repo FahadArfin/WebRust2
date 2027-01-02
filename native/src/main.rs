@@ -183,7 +183,7 @@ impl EventLoopWaker for Wake {
 // The delegate has no back-reference to the view that owns it.
 struct Delegate {
     slot: u64,
-    window: Window,
+    window: Rc<Window>,
     proxy: EventLoopProxy<Signal>,
     visible: Cell<bool>,
     redraw_pending: Cell<bool>,
@@ -238,12 +238,49 @@ struct Launch {
     frame_script: Option<String>,
 }
 
+// Separate WebRender framebuffers, one ANGLE output on the UI thread.
+struct Output {
+    context: Rc<WindowRenderingContext>,
+    bound: std::cell::RefCell<Rc<Window>>,
+    failed: Cell<bool>,
+}
+
+impl Output {
+    fn bind(&self, window: &Rc<Window>, size: PhysicalSize<u32>) -> bool {
+        if self.failed.get() || size.width == 0 || size.height == 0 {
+            return false;
+        }
+        let mut bound = self.bound.borrow_mut();
+        if bound.id() != window.id() {
+            let Ok(handle) = window.window_handle() else {
+                return false;
+            };
+            // Never retry a partial detach or present to the previous HWND.
+            self.failed.set(true);
+            if self.context.take_window().is_err() || self.context.set_window(handle, size).is_err()
+            {
+                return false;
+            }
+            *bound = window.clone();
+            self.failed.set(false);
+        }
+        if self.context.make_current().is_err() {
+            return false;
+        }
+        if self.context.size() != size {
+            self.context.resize(size);
+        }
+        self.context.size() == size
+    }
+}
+
 struct Page {
     // Drop the view and rendering resources while the native window still exists.
     view: WebView,
     servo: Rc<Servo>,
     context: Rc<WindowRenderingContext>,
     delegate: Rc<Delegate>,
+    target: Option<(Rc<Output>, Rc<servo::OffscreenRenderingContext>)>,
 
     input: input::Input,
     occluded: bool,
@@ -253,6 +290,8 @@ struct Page {
     heap_optimization_pending: bool,
     #[cfg(all(windows, feature = "mse"))]
     reported_load: bool,
+    #[cfg(all(windows, feature = "mse"))]
+    presented: bool,
     lean: bool,
     #[cfg(feature = "mse")]
     embed: Option<servo::UrlRequest>,
@@ -329,20 +368,42 @@ impl Page {
             } else {
                 LogicalSize::new(1100, 760)
             });
-        let window = event_loop.create_window(attributes)?;
-        // Servo rejects empty surfaces. A window launched minimized may have no client area yet.
+        let window = Rc::new(event_loop.create_window(attributes)?);
         let size = window.inner_size();
-        let context = Rc::new(
-            WindowRenderingContext::new(
-                event_loop.display_handle()?,
-                window.window_handle()?,
-                PhysicalSize::new(size.width.max(1), size.height.max(1)),
+        let size = PhysicalSize::new(size.width.max(1), size.height.max(1));
+        let pooled = lean
+            && matches!(
+                std::env::var("WEBRUST2_TAB_POOL").as_deref(),
+                Ok("gpu" | "both")
+            );
+        let previous = engine.as_ref().and_then(|e| e.output.clone());
+        let context = if let Some(shared) = &previous {
+            shared.context.clone()
+        } else {
+            Rc::new(
+                WindowRenderingContext::new(
+                    event_loop.display_handle()?,
+                    window.window_handle()?,
+                    size,
+                )
+                .map_err(|e| format!("Failed to create OpenGL: {e:?}"))?,
             )
-            .map_err(|e| format!("Failed to create the OpenGL rendering context: {e:?}"))?,
-        );
+        };
         context
             .make_current()
             .map_err(|e| format!("Failed to activate OpenGL: {e:?}"))?;
+        let output = previous.or_else(|| {
+            pooled.then(|| {
+                Rc::new(Output {
+                    context: context.clone(),
+                    bound: std::cell::RefCell::new(window.clone()),
+                    failed: Cell::new(false),
+                })
+            })
+        });
+        let target = output
+            .as_ref()
+            .map(|shared| (shared.clone(), Rc::new(context.offscreen_context(size))));
         #[cfg(feature = "mse")]
         let compact_js = compact_playback(launch.lightweight);
         #[cfg(feature = "mse")]
@@ -479,6 +540,7 @@ impl Page {
                 .build();
             Engine {
                 servo: Rc::new(servo),
+                output: output.clone(),
                 wake_pending,
                 proxy: proxy.clone(),
             }
@@ -503,7 +565,11 @@ impl Page {
         } else {
             (url, None)
         };
-        let builder = WebViewBuilder::new(&servo, context.clone())
+        let surface: Rc<dyn RenderingContext> = match &target {
+            Some((_, buffer)) => buffer.clone(),
+            None => context.clone(),
+        };
+        let builder = WebViewBuilder::new(&servo, surface)
             .url(url)
             .hidpi_scale_factor(Scale::new(delegate.window.scale_factor() as f32))
             .delegate(delegate.clone());
@@ -538,6 +604,7 @@ impl Page {
             view,
             servo,
             context,
+            target,
             delegate,
             input: input::Input::default(),
             occluded: false,
@@ -547,6 +614,8 @@ impl Page {
             heap_optimization_pending,
             #[cfg(all(windows, feature = "mse"))]
             reported_load: false,
+            #[cfg(all(windows, feature = "mse"))]
+            presented: false,
             lean,
             #[cfg(feature = "mse")]
             embed,
@@ -599,7 +668,7 @@ impl Page {
             return;
         }
 
-        let resized = self.context.size() != size;
+        let resized = self.view.rendering_context().size() != size;
         if resized {
             self.view.resize(size);
         }
@@ -620,13 +689,39 @@ impl Page {
             WindowEvent::RedrawRequested => {
                 self.delegate.redraw_pending.set(false);
                 if self.delegate.visible.get() {
+                    let size = self.delegate.window.inner_size();
+                    if let Some((output, buffer)) = &self.target {
+                        if !output.bind(&self.delegate.window, size) {
+                            return;
+                        }
+                        if buffer.size() != size {
+                            self.view.resize(size);
+                        }
+                    }
                     self.view.paint();
+                    if let Some((_, buffer)) = &self.target {
+                        let Some(blit) = buffer.render_to_parent_callback() else {
+                            return;
+                        };
+                        blit(
+                            &self.context.glow_gl_api(),
+                            euclid::rect(0, 0, size.width as i32, size.height as i32),
+                        );
+                    }
                     #[cfg(feature = "mse")]
                     if let Some(probe) = probe {
                         probe.painted(&self.view, &self.context);
                     }
                     self.delegate.window.pre_present_notify();
                     self.context.present();
+                    #[cfg(all(windows, feature = "mse"))]
+                    if self.target.is_some() && !self.presented {
+                        self.presented = tab_pipe::set_property(
+                            &self.delegate.window,
+                            c"WebRust2.PooledPresent",
+                            1,
+                        );
+                    }
                 }
             }
             WindowEvent::Resized(size) => self.update_surface(size),
@@ -669,8 +764,17 @@ impl Page {
     }
 }
 
+impl Drop for Page {
+    fn drop(&mut self) {
+        if self.target.is_some() {
+            self.delegate.window.set_visible(false);
+        }
+    }
+}
+
 struct Engine {
     servo: Rc<Servo>,
+    output: Option<Rc<Output>>,
     wake_pending: Arc<AtomicBool>,
     #[allow(dead_code)]
     proxy: EventLoopProxy<Signal>,
