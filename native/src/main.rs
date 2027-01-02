@@ -231,12 +231,17 @@ struct Page {
 
 #[cfg(feature = "mse")]
 fn compact_playback(focused: bool) -> bool {
-    focused && std::env::var_os("WEBRUST2_COMPACT_JS").as_deref() != Some(std::ffi::OsStr::new("0"))
+    match std::env::var("WEBRUST2_COMPACT_JS").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => focused,
+    }
 }
 
 #[cfg(feature = "mse")]
 fn startup_gc(focused: bool) -> bool {
-    compact_playback(focused)
+    focused
+        && compact_playback(focused)
         && std::env::var_os("WEBRUST2_STARTUP_GC").as_deref() == Some(std::ffi::OsStr::new("1"))
 }
 
@@ -382,7 +387,11 @@ impl Page {
             },
             network_local_directory_listing_enabled: false,
             #[cfg(feature = "mse")]
-            layout_threads: if launch.lightweight { 1 } else { 2 },
+            layout_threads: if launch.lightweight || compact_js {
+                1
+            } else {
+                2
+            },
             #[cfg(not(feature = "mse"))]
             layout_threads: 2,
             thread_pool_workers_max: 2,
