@@ -8610,7 +8610,7 @@ index d8c298c7c93b8ae6d719e17ab782cc8444861251..317c1092d06db5a3f1756f1073db9a50
              }
          }
 diff --git a/components/paint/painter.rs b/components/paint/painter.rs
-index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f29360d7c3 100644
+index 4a4ba11416da9d4bc7405817a45f54de5cd25715..a4589c874403338bc191bc6ce88de5feabfd4888 100644
 --- a/components/paint/painter.rs
 +++ b/components/paint/painter.rs
 @@ -91,6 +91,14 @@ pub(crate) struct Painter {
@@ -8628,12 +8628,73 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
  
      /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
      refresh_driver: Rc<BaseRefreshDriver>,
-@@ -230,11 +238,17 @@ impl Painter {
-                 .expect("Unable to initialize WebRender worker pool."),
-         ));
- 
+@@ -212,29 +220,61 @@ impl Painter {
+         } else {
+             UploadMethod::PixelBuffer(ONE_TIME_USAGE_HINT)
+         };
+-        let worker_threads = std::thread::available_parallelism()
+-            .map(|i| i.get())
+-            .unwrap_or(pref!(thread_pool_fallback_workers) as usize)
+-            .min(pref!(thread_pool_webrender_workers_max).max(1) as usize);
+-        let workers = Some(Arc::new(
+-            rayon::ThreadPoolBuilder::new()
+-                .num_threads(worker_threads)
+-                .thread_name(|idx| format!("WRWorker#{}", idx))
+-                .start_handler(|_| {
+-                    servo_base::threadboost::boost_thread(
+-                        ThreadPriority::Elevated,
+-                        BoostAffinity::Boost,
+-                    )
+-                })
+-                .build()
+-                .expect("Unable to initialize WebRender worker pool."),
+-        ));
 +        let trim_background = std::env::var_os("WEBRUST2_TAB_PIPE").is_some()
 +            && std::env::var("WEBRUST2_TAB_MEMORY").as_deref() != Ok("baseline");
++
++        let create_workers = || {
++            let worker_threads = std::thread::available_parallelism()
++                .map(|i| i.get())
++                .unwrap_or(pref!(thread_pool_fallback_workers) as usize)
++                .min(pref!(thread_pool_webrender_workers_max).max(1) as usize);
++            Arc::new(
++                rayon::ThreadPoolBuilder::new()
++                    .num_threads(worker_threads)
++                    .thread_name(|idx| format!("WRWorker#{}", idx))
++                    .start_handler(|_| {
++                        servo_base::threadboost::boost_thread(
++                            ThreadPriority::Elevated,
++                            BoostAffinity::Boost,
++                        )
++                    })
++                    .build()
++                    .expect("Unable to initialize WebRender worker pool."),
++            )
++        };
+ 
++        // Share CPU raster workers and recycled frame allocations across
++        // pooled painters. The weak entries follow the renderers' lifetimes.
++        let (workers, chunk_pool) = if trim_background {
++            type Pools = (
++                std::sync::Weak<rayon::ThreadPool>,
++                std::sync::Weak<webrender::ChunkPool>,
++            );
++            thread_local! {
++                static POOLS: std::cell::RefCell<Pools> = const {
++                    std::cell::RefCell::new((std::sync::Weak::new(), std::sync::Weak::new()))
++                };
++            }
++            POOLS.with(|slot| {
++                let mut pools = slot.borrow_mut();
++                let workers = pools.0.upgrade().unwrap_or_else(create_workers);
++                let chunks = pools.1.upgrade()
++                    .unwrap_or_else(|| Arc::new(webrender::ChunkPool::new()));
++                *pools = (Arc::downgrade(&workers), Arc::downgrade(&chunks));
++                (Some(workers), Some(chunks))
++            })
++        } else {
++            (Some(create_workers()), None)
++        };
 +        let mut atlas = webrender::TextureCacheConfig::DEFAULT;
 +        if trim_background {
 +            atlas.color8_linear_texture_size = 512;
@@ -8650,7 +8711,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
                  // We force the use of optimized shaders here because rendering is broken
                  // on Android emulators with unoptimized shaders. This is due to a known
                  // issue in the emulator's OpenGL emulation layer.
-@@ -250,6 +264,8 @@ impl Painter {
+@@ -250,10 +290,13 @@ impl Painter {
                  enable_aa: pref!(gfx_text_antialiasing_enabled),
                  enable_subpixel_aa: pref!(gfx_subpixel_text_antialiasing_enabled),
                  allow_texture_swizzling: pref!(gfx_texture_swizzling_enabled),
@@ -8659,7 +8720,12 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
                  enable_dithering: true,
                  clear_color,
                  upload_method,
-@@ -262,8 +278,48 @@ impl Painter {
+                 workers,
++                chunk_pool,
+                 size_of_op: Some(servo_allocator::usable_size),
+                 // This ensures that we can use the `PainterId` as the `IdNamespace`, which allows mapping
+                 // from `FontKey`, `FontInstanceKey`, and `ImageKey` back to `PainterId`.
+@@ -262,8 +305,48 @@ impl Painter {
                  scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
                  shared_font_namespace: Some(painter_id.into()),
                  ..Default::default()
@@ -8710,7 +8776,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
          )
          .expect("Unable to initialize WebRender.");
  
-@@ -283,6 +339,11 @@ impl Painter {
+@@ -283,6 +366,11 @@ impl Painter {
              rendering_context,
              needs_repaint: Cell::default(),
              pending_frames: Default::default(),
@@ -8722,7 +8788,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
              screenshot_taker: Default::default(),
              refresh_driver,
              animation_refresh_driver_observer,
-@@ -312,6 +373,23 @@ impl Painter {
+@@ -312,6 +400,23 @@ impl Painter {
      }
  
      pub(crate) fn perform_updates(&mut self) {
@@ -8746,7 +8812,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
          let mut need_zoom = false;
          let scroll_offset_updates: Vec<_> = self
              .webview_renderers
-@@ -410,6 +488,10 @@ impl Painter {
+@@ -410,6 +515,10 @@ impl Painter {
  
      #[servo_tracing::instrument(skip_all)]
      pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
@@ -8757,7 +8823,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
          let refresh_driver = self.refresh_driver.clone();
          let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
  
-@@ -420,7 +502,7 @@ impl Painter {
+@@ -420,7 +529,7 @@ impl Painter {
  
          self.rendering_context.prepare_for_rendering();
  
@@ -8766,7 +8832,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
              ProfilerCategory::Painting,
              None,
              time_profiler_channel.clone(),
-@@ -434,7 +516,9 @@ impl Painter {
+@@ -434,7 +543,9 @@ impl Painter {
                  self.clear_background();
                  if let Some(renderer) = self.webrender_renderer.as_mut() {
                      let size = self.rendering_context.size2d().to_i32();
@@ -8777,7 +8843,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
                  }
              }
          );
-@@ -447,8 +531,23 @@ impl Painter {
+@@ -447,8 +558,23 @@ impl Painter {
              self.set_needs_repaint(RepaintReason::FrameStart);
          }
  
@@ -8801,7 +8867,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
      }
  
      fn clear_background(&self) {
-@@ -610,6 +709,30 @@ impl Painter {
+@@ -610,6 +736,30 @@ impl Painter {
      pub(crate) fn generate_frame(&self, transaction: &mut Transaction, reason: RenderReasons) {
          transaction.generate_frame(0, true /* present */, false /* tracked */, reason);
          self.pending_frames.set(self.pending_frames.get() + 1);
@@ -8832,7 +8898,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
      }
  
      pub(crate) fn hit_test_at_point_with_api_and_document(
-@@ -841,8 +964,15 @@ impl Painter {
+@@ -841,8 +991,15 @@ impl Painter {
      }
  
      pub(crate) fn report_memory(&self) -> MemoryReport {
@@ -8850,7 +8916,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
      }
  
      pub(crate) fn change_running_animations_state(
-@@ -1185,6 +1315,24 @@ impl Painter {
+@@ -1185,6 +1342,24 @@ impl Painter {
                      }
                      txn.update_image(key, desc, data.into(), &DirtyRect::All)
                  },
@@ -8875,7 +8941,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
                  ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
                      let Some(image) = self.animation_image_cache.get(&image_key) else {
                          error!("Could not find image key in image cache.");
-@@ -1213,6 +1361,8 @@ impl Painter {
+@@ -1213,6 +1388,8 @@ impl Painter {
  
              self.screenshot_taker
                  .prepare_screenshot_requests_for_render(&*self);
@@ -8884,7 +8950,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
          }
  
          self.send_transaction(txn);
-@@ -1359,6 +1509,10 @@ impl Painter {
+@@ -1359,6 +1536,10 @@ impl Painter {
          if !webview_renderer.set_hidden(hidden) {
              return Ok(());
          }
@@ -8895,7 +8961,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
          self.send_root_pipeline_display_list();
          Ok(())
      }
-@@ -1551,7 +1705,7 @@ impl Painter {
+@@ -1551,7 +1732,7 @@ impl Painter {
          }
      }
  
@@ -8904,7 +8970,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
          if repaint_needed {
              self.refresh_cursor()
          }
-@@ -1567,6 +1721,10 @@ impl Painter {
+@@ -1567,6 +1748,10 @@ impl Painter {
              self.screenshot_taker
                  .maybe_trigger_paint_for_screenshot(self);
          }
@@ -8915,7 +8981,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..f76105da349490721401ef8cf7ea98f2
      }
  
      pub(crate) fn webviews_needing_repaint(&self) -> Vec<WebViewId> {
-@@ -1591,6 +1749,19 @@ impl Painter {
+@@ -1591,6 +1776,19 @@ impl Painter {
      }
  }
  
