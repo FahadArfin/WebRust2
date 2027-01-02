@@ -139,6 +139,8 @@ fn main() -> Result<(), Failure> {
             .transpose()?,
         pages: Vec::new(),
         engine: None,
+        #[cfg(all(windows, feature = "mse"))]
+        maintenance: shared.then(tab_pipe::Maintenance::new),
         error: None,
     };
     event_loop.run_app(&mut app)?;
@@ -251,6 +253,7 @@ struct Page {
     heap_optimization_pending: bool,
     #[cfg(all(windows, feature = "mse"))]
     reported_load: bool,
+    lean: bool,
     #[cfg(feature = "mse")]
     embed: Option<servo::UrlRequest>,
 }
@@ -312,6 +315,8 @@ impl Page {
         engine: &mut Option<Engine>,
     ) -> Result<Self, Failure> {
         let Launch { url, proxy, .. } = launch;
+        let lean =
+            launch.slot != 0 && std::env::var("WEBRUST2_TAB_MEMORY").as_deref() != Ok("baseline");
         let attributes = Window::default_attributes()
             .with_title(if launch.slot == 0 {
                 WINDOW_TITLE.to_owned()
@@ -319,7 +324,11 @@ impl Page {
                 format!("WebRust2 Tab {}", launch.slot)
             })
             .with_visible(launch.slot == 0)
-            .with_inner_size(LogicalSize::new(1100, 760));
+            .with_inner_size(if lean {
+                LogicalSize::new(640, 360)
+            } else {
+                LogicalSize::new(1100, 760)
+            });
         let window = event_loop.create_window(attributes)?;
         // Servo rejects empty surfaces. A window launched minimized may have no client area yet.
         let size = window.inner_size();
@@ -347,6 +356,11 @@ impl Page {
             servo::observe_startup_playback_for_heap_optimization();
         }
         let preferences = Preferences {
+            // Keep the baseline interpreter and WebAssembly compiler. The smaller
+            // policy skips native baseline JS code for every copy of a script.
+            #[cfg(feature = "mse")]
+            js_baseline_jit_enabled: !lean
+                || std::env::var("WEBRUST2_TAB_MEMORY").as_deref() == Ok("balanced"),
             // The YouTube embed follows an initial blank document. The
             // experiment applies its existing reload-on-history policy to any
             // MSE launch, including instrumented loopback navigation.
@@ -379,7 +393,7 @@ impl Page {
             // young generation and trigger collection earlier without a
             // hard cap on live JS objects or WebAssembly allocations.
             #[cfg(feature = "mse")]
-            js_mem_gc_max_nursery_mb: if launch.compact_gc == Some(CompactGc::Nursery) {
+            js_mem_gc_max_nursery_mb: if lean || launch.compact_gc == Some(CompactGc::Nursery) {
                 2
             } else if compact_js {
                 4
@@ -393,7 +407,8 @@ impl Page {
             // for both heap classes, because setting the small-heap factor
             // to 140% also clamps the large-heap factor.
             #[cfg(feature = "mse")]
-            js_mem_gc_low_frequency_heap_growth: if compact_js
+            js_mem_gc_low_frequency_heap_growth: if !lean
+                && compact_js
                 && launch.compact_gc != Some(CompactGc::Growth)
             {
                 150
@@ -401,9 +416,21 @@ impl Page {
                 130
             },
             #[cfg(feature = "mse")]
-            js_mem_gc_high_frequency_heap_growth_min: if compact_js { 140 } else { 125 },
+            js_mem_gc_high_frequency_heap_growth_min: if lean {
+                130
+            } else if compact_js {
+                140
+            } else {
+                125
+            },
             #[cfg(feature = "mse")]
-            js_mem_gc_high_frequency_heap_growth_max: if compact_js { 140 } else { 175 },
+            js_mem_gc_high_frequency_heap_growth_max: if lean {
+                130
+            } else if compact_js {
+                140
+            } else {
+                175
+            },
             #[cfg(feature = "mse")]
             js_mem_gc_high_frequency_low_limit_mb: 32,
             #[cfg(feature = "mse")]
@@ -411,9 +438,11 @@ impl Page {
             #[cfg(feature = "mse")]
             js_mem_gc_empty_chunk_count_min: 0,
             #[cfg(feature = "mse")]
-            js_mem_gc_shrink_after_playback: startup_gc,
+            js_mem_gc_shrink_after_playback: startup_gc || lean,
             #[cfg(feature = "mse")]
-            js_mem_gc_malloc_threshold_base_mb: if launch.compact_gc == Some(CompactGc::Malloc) {
+            js_mem_gc_malloc_threshold_base_mb: if lean
+                || launch.compact_gc == Some(CompactGc::Malloc)
+            {
                 8
             } else if compact_js {
                 12
@@ -518,6 +547,7 @@ impl Page {
             heap_optimization_pending,
             #[cfg(all(windows, feature = "mse"))]
             reported_load: false,
+            lean,
             #[cfg(feature = "mse")]
             embed,
         };
@@ -555,7 +585,8 @@ impl Page {
     fn update_surface(&self, size: PhysicalSize<u32>) {
         // A minimized Win32 window can retain nonzero dimensions. Check IsIconic
         // through winit on lifecycle events, never on every animation tick.
-        let visible = !self.occluded
+        let visible = (!self.lean || self.delegate.window.is_visible() != Some(false))
+            && !self.occluded
             && size.width != 0
             && size.height != 0
             && self.delegate.window.is_minimized() != Some(true);
@@ -651,6 +682,8 @@ struct App {
     probe: Option<probe::Probe>,
     pages: Vec<Page>,
     engine: Option<Engine>,
+    #[cfg(all(windows, feature = "mse"))]
+    maintenance: Option<tab_pipe::Maintenance>,
     error: Option<Failure>,
 }
 
@@ -762,7 +795,16 @@ impl ApplicationHandler<Signal> for App {
         let Some(engine) = &self.engine else { return };
         engine.servo.spin_event_loop();
         let mut earliest: Option<Instant> = None;
+        #[cfg(all(windows, feature = "mse"))]
+        if let Some(maintenance) = &mut self.maintenance {
+            earliest = Some(maintenance.tick(&engine.servo, &self.pages));
+        }
         for page in &mut self.pages {
+            // A Win32 parent can be hidden without sending Occluded to its child.
+            if page.lean && page.delegate.window.is_visible() == Some(!page.delegate.visible.get())
+            {
+                page.update_surface(page.delegate.window.inner_size());
+            }
             #[cfg(all(windows, feature = "mse"))]
             {
                 page.maybe_optimize_process_heap();

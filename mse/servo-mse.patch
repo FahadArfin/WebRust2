@@ -11809,7 +11809,7 @@ index d5903710b60cff3664b7a3f2b093b3ee8e33e9ca..41466a500ffe1d1cca24918d43f5aba6
  pub(crate) use script_bindings::reflector::{DomObject, MutDomObject, Reflector};
  
 diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
-index df0f992f4e599b915b1371467c0a3ff9586497bc..86f0bcd4bd05bae1791c510ccd0e6f43cffb70c5 100644
+index df0f992f4e599b915b1371467c0a3ff9586497bc..27caf72edacd824079ee8798c7f1c2c68415d7d6 100644
 --- a/components/script/runtime/script_runtime.rs
 +++ b/components/script/runtime/script_runtime.rs
 @@ -16,7 +16,10 @@ use std::ops::{Deref, DerefMut};
@@ -11840,7 +11840,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..86f0bcd4bd05bae1791c510ccd0e6f43
      SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch,
  };
  use js::rust::{
-@@ -545,6 +549,79 @@ struct RuntimeCallbackData {
+@@ -545,6 +549,80 @@ struct RuntimeCallbackData {
      script_thread: Option<Weak<ScriptThread>>,
  }
  
@@ -11913,6 +11913,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..86f0bcd4bd05bae1791c510ccd0e6f43
 +}
 +
 +struct StartupGc {
++    page_load: bool,
 +    eligible_at: Instant,
 +    elapsed: Cell<Option<Duration>>,
 +}
@@ -11920,7 +11921,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..86f0bcd4bd05bae1791c510ccd0e6f43
  #[derive(JSTraceable, MallocSizeOf)]
  pub(crate) struct Runtime {
      #[ignore_malloc_size_of = "Type from mozjs"]
-@@ -552,9 +629,75 @@ pub(crate) struct Runtime {
+@@ -552,9 +630,81 @@ pub(crate) struct Runtime {
      job_queue: JobQueue,
      /// The data that is set on the SpiderMonkey runtime callbacks as a pointer.
      runtime_callback_data: Box<RuntimeCallbackData>,
@@ -11939,12 +11940,18 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..86f0bcd4bd05bae1791c510ccd0e6f43
 +        if startup_gc.elapsed.get().is_some() {
 +            return;
 +        }
-+        let Some(playback_started) = FIRST_VIDEO_PLAYBACK.get() else {
++        // Ordinary page loads need not play a video. Schedule their single
++        // shrink at a normal idle checkpoint, independently of the media clock.
++        let playback_started = if startup_gc.page_load {
++            &startup_gc.eligible_at
++        } else if let Some(started) = FIRST_VIDEO_PLAYBACK.get() {
++            started
++        } else {
 +            return;
 +        };
 +
 +        let now = Instant::now();
-+        let playback_age = now.duration_since(*playback_started);
++        let playback_age = now.saturating_duration_since(*playback_started);
 +        if now < startup_gc.eligible_at
 +            || !(STARTUP_GC_WARMUP..STARTUP_GC_WINDOW).contains(&playback_age)
 +        {
@@ -11996,7 +12003,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..86f0bcd4bd05bae1791c510ccd0e6f43
      /// Create a new runtime, optionally with the given [`SendableTaskSource`] for networking.
      ///
      /// # Safety
-@@ -850,6 +993,14 @@ impl Runtime {
+@@ -850,6 +1000,14 @@ impl Runtime {
              if let Some(val) = in_range(pref!(js_mem_gc_malloc_threshold_base_mb), 0, 10_000) {
                  JS_SetGCParameter(cx, JSGCParamKey::JSGC_MALLOC_THRESHOLD_BASE, val as u32);
              }
@@ -12011,18 +12018,19 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..86f0bcd4bd05bae1791c510ccd0e6f43
              if let Some(val) = in_range(pref!(js_mem_gc_urgent_threshold_mb), 0, 10_000) {
                  JS_SetGCParameter(cx, JSGCParamKey::JSGC_URGENT_THRESHOLD_MB, val as u32);
              }
-@@ -858,6 +1009,10 @@ impl Runtime {
+@@ -858,6 +1016,11 @@ impl Runtime {
              rt: runtime,
              job_queue,
              runtime_callback_data: unsafe { Box::from_raw(runtime_callback_data) },
 +            startup_gc: pref!(js_mem_gc_shrink_after_playback).then(|| StartupGc {
++                page_load: std::env::var_os("WEBRUST2_TAB_PIPE").is_some(),
 +                eligible_at: Instant::now() + STARTUP_GC_MIN_RUNTIME_AGE,
 +                elapsed: Cell::new(None),
 +            }),
          }
      }
  
-@@ -1119,9 +1274,20 @@ pub(crate) fn compute_size(
+@@ -1119,9 +1282,20 @@ pub(crate) fn compute_size(
  pub(crate) fn get_reports(
      cx: &mut JSContext,
      path_seg: String,
@@ -12043,7 +12051,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..86f0bcd4bd05bae1791c510ccd0e6f43
      MALLOC_SIZE_OF_OPS.with(|ops_tls| ops_tls.set(ops));
      ALREADY_COMPUTED_OBJECTS.with(|objects| {
          *objects.borrow_mut() = already_computed_objects;
-@@ -1176,6 +1342,24 @@ pub(crate) fn get_reports(
+@@ -1176,6 +1350,24 @@ pub(crate) fn get_reports(
          sizes.0.clear();
      });
  

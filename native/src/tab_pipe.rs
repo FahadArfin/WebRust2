@@ -131,6 +131,10 @@ fn parse_slot(raw: &str) -> Option<u64> {
 }
 
 pub(super) fn mark_loaded(window: &winit::window::Window) -> bool {
+    set_property(window, c"WebRust2.XLoadComplete", 1)
+}
+
+fn set_property(window: &winit::window::Window, key: &std::ffi::CStr, value: isize) -> bool {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -142,8 +146,77 @@ pub(super) fn mark_loaded(window: &winit::window::Window) -> bool {
     let RawWindowHandle::Win32(raw) = handle.as_raw() else {
         return false;
     };
-    // SAFETY: this UI thread owns the live window, the key is static and the value is a flag.
-    unsafe { SetPropA(raw.hwnd.get(), c"WebRust2.XLoadComplete".as_ptr(), 1) != 0 }
+    // SAFETY: this UI thread owns the live window, the key is NUL terminated and the value is numeric.
+    unsafe { SetPropA(raw.hwnd.get(), key.as_ptr(), value) != 0 }
+}
+
+use std::time::{Duration, Instant};
+
+pub(super) struct Maintenance {
+    start: Instant,
+    trim: bool,
+    report: bool,
+    pending: Option<super::memory_report::MemoryReport>,
+}
+impl Maintenance {
+    pub(super) fn new() -> Self {
+        Self {
+            start: Instant::now(),
+            trim: std::env::var("WEBRUST2_TAB_MEMORY").as_deref() != Ok("baseline"),
+            report: std::env::var("WEBRUST2_TAB_REPORT").as_deref() == Ok("1"),
+            pending: None,
+        }
+    }
+    pub(super) fn tick(&mut self, servo: &servo::Servo, pages: &[super::Page]) -> Instant {
+        let now = Instant::now();
+        let age = now.duration_since(self.start);
+        if self.trim && pages.len() > 1 && age >= Duration::from_secs(14) {
+            self.trim = false;
+            // Release free segments once after concurrent startup. Never page
+            // live allocations out of the process to lower a working-set counter.
+            let _ = thread::Builder::new().name("tab-heap".into()).spawn(|| {
+                let _ = super::process_heap::optimize();
+            });
+        }
+        if self.report && age >= Duration::from_secs(16) {
+            self.report = false;
+            self.pending = Some(super::memory_report::MemoryReport::request(servo, now));
+        }
+        if let Some(event) = self.pending.as_mut().and_then(|p| p.poll(now)) {
+            self.pending = None;
+            if let Some(page) = pages.first() {
+                let window = &page.delegate.window;
+                for (key, metric) in [
+                    (c"WebRust2.JsMalloc", "jsMallocHeap"),
+                    (c"WebRust2.JsNonHeap", "jsNonHeap"),
+                    (c"WebRust2.JsUsed", "jsGcHeapUsed"),
+                    (c"WebRust2.JsUnused", "jsGcHeapUnused"),
+                    (c"WebRust2.JsAdmin", "jsGcHeapAdmin"),
+                    (c"WebRust2.HttpCache", "httpCache"),
+                    (c"WebRust2.Images", "imageCache"),
+                    (c"WebRust2.RenderImages", "webRenderImages"),
+                    (c"WebRust2.Dom", "domTreeNodes"),
+                    (c"WebRust2.Layout", "layoutTrees"),
+                ] {
+                    if let Some(bytes) = event["bytes"][metric].as_u64() {
+                        set_property(window, key, bytes as isize);
+                    }
+                }
+                for (key, metric) in [
+                    (c"WebRust2.HeapLive", "allocated"),
+                    (c"WebRust2.HeapCommit", "committed"),
+                ] {
+                    if let Some(bytes) = event["processHeap"][metric].as_u64() {
+                        set_property(window, key, bytes as isize);
+                    }
+                }
+                if let Some(count) = event["jsRuntimesReported"].as_u64() {
+                    set_property(window, c"WebRust2.Runtimes", count as isize);
+                }
+            }
+        }
+        now + Duration::from_millis(100)
+    }
 }
 
 #[cfg(test)]
