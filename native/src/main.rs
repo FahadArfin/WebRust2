@@ -293,6 +293,7 @@ struct Page {
     #[cfg(all(windows, feature = "mse"))]
     presented: bool,
     hidden_since: Cell<Option<Instant>>,
+    activated: Cell<Option<Instant>>,
     headless_trial: bool,
     verify: bool,
     phase: u8,
@@ -441,7 +442,13 @@ impl Page {
             #[cfg(not(feature = "mse"))]
             session_history_max_length: 1,
             // Servo 0.9 measures the HTTP cache using UnitWeighter.
-            network_http_cache_size: if cfg!(feature = "mse") { 64 } else { 256 },
+            network_http_cache_size: if pooled {
+                24
+            } else if cfg!(feature = "mse") {
+                64
+            } else {
+                256
+            },
             #[cfg(feature = "mse")]
             network_stream_uncached_bodies: stream_uncached(launch.lightweight),
             #[cfg(feature = "mse")]
@@ -626,6 +633,7 @@ impl Page {
             #[cfg(all(windows, feature = "mse"))]
             presented: false,
             hidden_since: Cell::new(None),
+            activated: Cell::new(None),
             headless_trial: lean && std::env::var_os("WEBRUST2_NONINTERACTIVE").is_some(),
             verify: pooled && std::env::var_os("WEBRUST2_VERIFY_SLOTS").is_some(),
             phase: 0,
@@ -687,7 +695,13 @@ impl Page {
         if !visible {
             if was_visible {
                 self.delegate.redraw_pending.set(false);
-                self.view.hide();
+                // An unvisited pooled view already owns a private offscreen scene.
+                // Keep its root pipeline ready until first selection, but never
+                // paint or present it to the shared window while hidden.
+                if self.target.is_none() || self.activated.get().is_some() {
+                    self.view.hide();
+                }
+                self.view.set_focused(false);
                 self.hidden_since.set(Some(Instant::now()));
             }
             return;
@@ -699,6 +713,7 @@ impl Page {
             self.view.resize(size);
         }
         if !was_visible {
+            self.activated.set(Some(Instant::now()));
             self.view.show();
         }
         if resized || !was_visible {
@@ -714,7 +729,7 @@ impl Page {
         match event {
             WindowEvent::RedrawRequested => {
                 self.delegate.redraw_pending.set(false);
-                if self.delegate.visible.get() {
+                if self.delegate.visible.get() && (!self.lean || self.selected()) {
                     let size = self.delegate.window.inner_size();
                     if let Some((output, buffer)) = &self.target {
                         if !output.bind(&self.delegate.window, size) {
@@ -787,8 +802,9 @@ impl Page {
                 }
             }
             WindowEvent::Focused(focused) => {
-                self.view.set_focused(focused);
                 self.update_surface(self.delegate.window.inner_size());
+                self.view
+                    .set_focused(focused && self.delegate.visible.get());
                 if !focused {
                     self.input = input::Input::default();
                 }
@@ -935,6 +951,13 @@ impl ApplicationHandler<Signal> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(engine) = &self.engine else { return };
+        // Queue show/resize before processing the compositor turn. Do not
+        // spend a turn servicing a stale surface after the parent changed.
+        for page in &self.pages {
+            if page.lean && page.selected() != page.delegate.visible.get() {
+                page.update_surface(page.delegate.window.inner_size());
+            }
+        }
         engine.servo.spin_event_loop();
         let mut earliest: Option<Instant> = None;
         #[cfg(all(windows, feature = "mse"))]
@@ -977,12 +1000,18 @@ impl ApplicationHandler<Signal> for App {
                         page.delegate.redraw();
                     }
                 }
-                if page.headless_trial
-                    && page.phase == 2
-                    && !page.pixel_pass
+                // Request a short burst of compositor turns after activation.
+                // Only draw on actual invalidation. Replaying stale frames can
+                // block on Present and starve the new scene, especially on ANGLE.
+                if page.target.is_some()
                     && page.delegate.visible.get()
+                    && page
+                        .activated
+                        .get()
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(350))
                 {
-                    page.delegate.redraw_pending.set(true);
+                    let tick = Instant::now() + Duration::from_millis(16);
+                    earliest = Some(earliest.map_or(tick, |at| at.min(tick)));
                 }
                 if page.headless_trial
                     && page.delegate.visible.get()

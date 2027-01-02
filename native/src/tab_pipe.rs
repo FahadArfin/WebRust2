@@ -160,6 +160,7 @@ pub(super) struct Maintenance {
     start: Instant,
     trim: bool,
     compacted: bool,
+    reclaimed: Option<Instant>,
     report: bool,
     pending: Option<super::memory_report::MemoryReport>,
 }
@@ -168,6 +169,7 @@ impl Maintenance {
         Self {
             start: Instant::now(),
             compacted: false,
+            reclaimed: None,
             trim: std::env::var("WEBRUST2_TAB_MEMORY").as_deref() != Ok("baseline"),
             report: std::env::var("WEBRUST2_TAB_REPORT").as_deref() == Ok("1"),
             pending: None,
@@ -191,6 +193,21 @@ impl Maintenance {
         {
             self.compacted = true;
             let _ = thread::Builder::new().name("tab-idle".into()).spawn(|| {
+                let _ = super::process_heap::optimize();
+            });
+        }
+        // Compact only free heap segments after a burst of pooled tab
+        // switches, once the painters have finished releasing stale resources.
+        if self.compacted
+            && pages.iter().filter_map(|p| p.activated.get()).count() >= 2
+            && let Some(last) = pages.iter().filter_map(|p| p.activated.get()).max()
+            && now.duration_since(last) >= Duration::from_secs(2)
+            && self.reclaimed.is_none_or(|prev| {
+                last > prev && now.duration_since(prev) >= Duration::from_secs(45)
+            })
+        {
+            self.reclaimed = Some(now);
+            let _ = thread::Builder::new().name("tab-reclaim".into()).spawn(|| {
                 let _ = super::process_heap::optimize();
             });
         }
