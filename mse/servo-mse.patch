@@ -12461,6 +12461,59 @@ index 7f63ee4bffaef1b855b983233369036c640bfa89..e97996e2e3ea8e56979d5d7c2bdb5008
          }
      }
  }
+diff --git a/components/shared/paint/rendering_context.rs b/components/shared/paint/rendering_context.rs
+index 26ab1866b8870f8d603713fe265c2baba106ad85..b3f9c6c792802d56c9e50ec9a8a69ae3856d897f 100644
+--- a/components/shared/paint/rendering_context.rs
++++ b/components/shared/paint/rendering_context.rs
+@@ -765,6 +765,7 @@ pub struct OffscreenRenderingContext {
+     parent_context: Rc<WindowRenderingContext>,
+     size: Cell<PhysicalSize<u32>>,
+     framebuffer: RefCell<Framebuffer>,
++    parked: Cell<bool>,
+ }
+ 
+ type RenderToParentCallback = Box<dyn Fn(&glow::Context, Rect<i32>) + Send + Sync>;
+@@ -781,6 +782,18 @@ impl OffscreenRenderingContext {
+             parent_context,
+             size: Cell::new(size),
+             framebuffer,
++            parked: Cell::new(false),
++        }
++    }
++
++    /// Release only the offscreen attachments while retaining the logical
++    /// viewport. The next paint recreates the backing store before binding.
++    pub fn park_backing_store(&self) {
++        if !self.parked.get() && self.parent_context.make_current().is_ok() {
++            self.framebuffer.replace(Framebuffer::new(
++                self.parent_context.gleam_gl_api(), PhysicalSize::new(1, 1),
++            ));
++            self.parked.set(true);
+         }
+     }
+ 
+@@ -870,6 +883,9 @@ impl RenderingContext for OffscreenRenderingContext {
+             std::mem::replace(&mut *self.framebuffer.borrow_mut(), new_framebuffer);
+         self.size.set(new_size);
+ 
++        if self.parked.replace(false) {
++            return;
++        }
+         let blit_size = new_size.min(old_size);
+         let rect = Rect::new(
+             Point2D::origin(),
+@@ -894,6 +910,11 @@ impl RenderingContext for OffscreenRenderingContext {
+     }
+ 
+     fn prepare_for_rendering(&self) {
++        if self.parked.replace(false) {
++            self.framebuffer.replace(Framebuffer::new(
++                self.parent_context.gleam_gl_api(), self.size.get(),
++            ));
++        }
+         self.framebuffer.borrow().bind();
+     }
+ 
 diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
 index 63094fe27c0324c5521336739a9c7fddb25d3b9f..e14833a3edc86df2a2acd2c6e90fe2241f5e823e 100644
 --- a/components/constellation/constellation.rs

@@ -159,6 +159,7 @@ use std::time::{Duration, Instant};
 pub(super) struct Maintenance {
     start: Instant,
     trim: bool,
+    compacted: bool,
     report: bool,
     pending: Option<super::memory_report::MemoryReport>,
 }
@@ -166,6 +167,7 @@ impl Maintenance {
     pub(super) fn new() -> Self {
         Self {
             start: Instant::now(),
+            compacted: false,
             trim: std::env::var("WEBRUST2_TAB_MEMORY").as_deref() != Ok("baseline"),
             report: std::env::var("WEBRUST2_TAB_REPORT").as_deref() == Ok("1"),
             pending: None,
@@ -179,6 +181,16 @@ impl Maintenance {
             // Release free segments once after concurrent startup. Never page
             // live allocations out of the process to lower a working-set counter.
             let _ = thread::Builder::new().name("tab-heap".into()).spawn(|| {
+                let _ = super::process_heap::optimize();
+            });
+        }
+        if !self.compacted
+            && age >= Duration::from_secs(20)
+            && pages.len() > 1
+            && pages.iter().all(|p| p.target.is_some() && p.reported_load)
+        {
+            self.compacted = true;
+            let _ = thread::Builder::new().name("tab-idle".into()).spawn(|| {
                 let _ = super::process_heap::optimize();
             });
         }
@@ -310,4 +322,94 @@ mod tests {
             MAX_RECORD_BYTES - 1
         );
     }
+}
+
+// Noninteractive stations report IsWindowVisible=false even for a selected
+// child. Read only the host container style, never focus or inject input.
+pub(super) fn selected(window: &winit::window::Window) -> bool {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetParent(hwnd: isize) -> isize;
+        fn GetWindowLongW(hwnd: isize, index: i32) -> i32;
+    }
+    let Ok(handle) = window.window_handle() else {
+        return false;
+    };
+    let RawWindowHandle::Win32(raw) = handle.as_raw() else {
+        return false;
+    };
+    // SAFETY: read-only Win32 queries on a live child window, no pointers.
+    unsafe {
+        let parent = GetParent(raw.hwnd.get());
+        parent != 0 && GetWindowLongW(parent, -16) & 0x10000000 != 0
+    }
+}
+
+pub(super) fn verify_state(page: &super::Page, write: bool) {
+    let n = page.delegate.slot;
+    let window = page.delegate.window.clone();
+    let rgb = color(n);
+    let script = if write {
+        format!(
+            r#"(()=>{{
+          if (Object.hasOwn(window,'__astraTestSlot') || document.getElementById('astra-test-slot')) return 'collision';
+          window.__astraTestSlot = {n};
+          const box = document.createElement('div');
+          box.id='astra-test-slot';
+          box.dataset.slot='{n}';
+          box.style.cssText='position:fixed!important;inset:30%!important;z-index:2147483647!important;background:rgb({},{},{})!important';
+          document.documentElement.appendChild(box);
+          return 'pass';
+        }})()"#,
+            rgb[0], rgb[1], rgb[2]
+        )
+    } else {
+        format!(
+            "window.__astraTestSlot === {n} && document.getElementById('astra-test-slot')?.dataset.slot === '{n}' ? 'pass' : 'fail'"
+        )
+    };
+    page.view.evaluate_javascript(script, move |result| {
+        if matches!(result,Ok(servo::JSValue::String(s)) if s == "pass") {
+            set_property(
+                &window,
+                if write {
+                    c"WebRust2.TestWrite"
+                } else {
+                    c"WebRust2.TestRead"
+                },
+                1,
+            );
+        }
+    });
+}
+
+fn color(slot: u64) -> [u8; 3] {
+    let n = slot as u8;
+    [
+        if n & 1 == 0 { 32 } else { 216 },
+        if n & 2 == 0 { 48 } else { 208 },
+        if n & 4 == 0 { 64 } else { 192 },
+    ]
+}
+
+// Diagnostic profile only. Check the synthetic marker just before presentation.
+// Never store framebuffer contents or send any site data to the parent.
+pub(super) fn verify_pixel(page: &super::Page) -> bool {
+    use servo::RenderingContext;
+    let size = page.context.size();
+    let x = (size.width / 2) as i32;
+    let y = (size.height / 2) as i32;
+    let area = euclid::Box2D::new(euclid::point2(x, y), euclid::point2(x + 1, y + 1));
+    let Some(pixel) = page.context.read_to_image(area) else {
+        return false;
+    };
+    let expected = color(page.delegate.slot);
+    pixel
+        .get_pixel(0, 0)
+        .0
+        .iter()
+        .zip(expected)
+        .all(|(a, b)| a.abs_diff(b) <= 4)
+        && set_property(&page.delegate.window, c"WebRust2.TestPixel", 1)
 }

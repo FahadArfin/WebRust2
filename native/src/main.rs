@@ -292,6 +292,12 @@ struct Page {
     reported_load: bool,
     #[cfg(all(windows, feature = "mse"))]
     presented: bool,
+    hidden_since: Cell<Option<Instant>>,
+    headless_trial: bool,
+    verify: bool,
+    phase: u8,
+    created: Instant,
+    pixel_pass: bool,
     lean: bool,
     #[cfg(feature = "mse")]
     embed: Option<servo::UrlRequest>,
@@ -454,7 +460,9 @@ impl Page {
             // young generation and trigger collection earlier without a
             // hard cap on live JS objects or WebAssembly allocations.
             #[cfg(feature = "mse")]
-            js_mem_gc_max_nursery_mb: if lean || launch.compact_gc == Some(CompactGc::Nursery) {
+            js_mem_gc_max_nursery_mb: if pooled {
+                1
+            } else if lean || launch.compact_gc == Some(CompactGc::Nursery) {
                 2
             } else if compact_js {
                 4
@@ -616,6 +624,12 @@ impl Page {
             reported_load: false,
             #[cfg(all(windows, feature = "mse"))]
             presented: false,
+            hidden_since: Cell::new(None),
+            headless_trial: lean && std::env::var_os("WEBRUST2_NONINTERACTIVE").is_some(),
+            verify: pooled && std::env::var_os("WEBRUST2_VERIFY_SLOTS").is_some(),
+            phase: 0,
+            created: Instant::now(),
+            pixel_pass: false,
             lean,
             #[cfg(feature = "mse")]
             embed,
@@ -651,11 +665,19 @@ impl Page {
         }
     }
 
+    fn selected(&self) -> bool {
+        #[cfg(all(windows, feature = "mse"))]
+        if self.headless_trial {
+            return tab_pipe::selected(&self.delegate.window);
+        }
+        self.delegate.window.is_visible() != Some(false)
+    }
+
     fn update_surface(&self, size: PhysicalSize<u32>) {
         // A minimized Win32 window can retain nonzero dimensions. Check IsIconic
         // through winit on lifecycle events, never on every animation tick.
-        let visible = (!self.lean || self.delegate.window.is_visible() != Some(false))
-            && !self.occluded
+        let visible = (!self.lean || self.selected())
+            && (self.headless_trial || !self.occluded)
             && size.width != 0
             && size.height != 0
             && self.delegate.window.is_minimized() != Some(true);
@@ -664,10 +686,12 @@ impl Page {
             if was_visible {
                 self.delegate.redraw_pending.set(false);
                 self.view.hide();
+                self.hidden_since.set(Some(Instant::now()));
             }
             return;
         }
 
+        self.hidden_since.set(None);
         let resized = self.view.rendering_context().size() != size;
         if resized {
             self.view.resize(size);
@@ -711,6 +735,10 @@ impl Page {
                     #[cfg(feature = "mse")]
                     if let Some(probe) = probe {
                         probe.painted(&self.view, &self.context);
+                    }
+                    #[cfg(all(windows, feature = "mse"))]
+                    if self.phase == 2 && !self.pixel_pass {
+                        self.pixel_pass = tab_pipe::verify_pixel(self);
                     }
                     self.delegate.window.pre_present_notify();
                     self.context.present();
@@ -905,12 +933,38 @@ impl ApplicationHandler<Signal> for App {
         }
         for page in &mut self.pages {
             // A Win32 parent can be hidden without sending Occluded to its child.
-            if page.lean && page.delegate.window.is_visible() == Some(!page.delegate.visible.get())
-            {
+            if page.lean && page.selected() != page.delegate.visible.get() {
                 page.update_surface(page.delegate.window.inner_size());
             }
             #[cfg(all(windows, feature = "mse"))]
             {
+                if !page.delegate.visible.get()
+                    && page
+                        .hidden_since
+                        .get()
+                        .is_some_and(|t| t.elapsed() >= Duration::from_millis(500))
+                {
+                    page.hidden_since.set(None);
+                    if let Some((_, buffer)) = &page.target {
+                        buffer.park_backing_store();
+                    }
+                }
+                if page.verify && page.reported_load {
+                    if page.phase == 0 && page.created.elapsed() >= Duration::from_secs(15) {
+                        page.phase = 1;
+                        tab_pipe::verify_state(page, true);
+                    } else if page.phase == 1 && page.created.elapsed() >= Duration::from_secs(21) {
+                        page.phase = 2;
+                        tab_pipe::verify_state(page, false);
+                        page.delegate.redraw();
+                    }
+                }
+                if page.headless_trial
+                    && page.delegate.visible.get()
+                    && page.delegate.redraw_pending.get()
+                {
+                    page.handle(WindowEvent::RedrawRequested, None);
+                }
                 page.maybe_optimize_process_heap();
                 // Presence only. Never publish page text, URLs or account information.
                 if page.delegate.slot != 0
