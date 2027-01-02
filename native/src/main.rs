@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 // Embedding follows the Servo Project Developers' winit_minimal example (v0.9.0).
 
+#[cfg(feature = "mse")]
+mod ad_block;
 mod destination;
 #[cfg(feature = "mse")]
 mod gst_setup;
@@ -19,6 +21,8 @@ mod tab_pipe;
 mod usage;
 #[cfg(all(windows, feature = "mse"))]
 mod usage_title;
+#[cfg(all(windows, feature = "mse"))]
+mod x_session;
 
 const WINDOW_TITLE: &str = "WebRust2 • Experimental Servo";
 
@@ -154,6 +158,8 @@ enum Signal {
     #[cfg(all(windows, feature = "mse"))]
     OpenTab(u64, Url),
     #[cfg(all(windows, feature = "mse"))]
+    NavigateTab(u64, Url),
+    #[cfg(all(windows, feature = "mse"))]
     CloseTab(u64),
     #[cfg(all(windows, feature = "mse"))]
     StopHost,
@@ -182,6 +188,10 @@ impl EventLoopWaker for Wake {
 
 // The delegate has no back-reference to the view that owns it.
 struct Delegate {
+    #[cfg(feature = "mse")]
+    block_ads: bool,
+    #[cfg(feature = "mse")]
+    autoplay: bool,
     slot: u64,
     window: Rc<Window>,
     proxy: EventLoopProxy<Signal>,
@@ -198,17 +208,22 @@ impl Delegate {
 }
 
 impl WebViewDelegate for Delegate {
+    #[cfg(feature = "mse")]
+    fn load_web_resource(&self, _: WebView, load: servo::WebResourceLoad) {
+        if self.block_ads {
+            ad_block::intercept(load);
+        }
+    }
     fn notify_new_frame_ready(&self, _: WebView) {
         self.redraw();
     }
 
     fn request_navigation(&self, _: WebView, request: NavigationRequest) {
-        if destination::allowed(&request.url)
-            && (self.slot == 0
-                || (request.url.scheme() == "https"
-                    && request.url.host_str() == Some("x.com")
-                    && request.url.port().is_none()))
-        {
+        #[cfg(all(windows, feature = "mse"))]
+        let allowed = self.slot == 0 || x_session::allows_navigation(&request.url);
+        #[cfg(not(all(windows, feature = "mse")))]
+        let allowed = self.slot == 0;
+        if allowed && destination::allowed(&request.url) {
             request.allow();
         } else {
             request.deny();
@@ -547,7 +562,14 @@ impl Page {
         };
         let engine = engine.get_or_insert_with(|| {
             let wake_pending = Arc::new(AtomicBool::new(false));
-            let servo = ServoBuilder::default()
+            let builder = ServoBuilder::default();
+            #[cfg(all(windows, feature = "mse"))]
+            let builder = if launch.slot != 0 {
+                builder.opts(x_session::options())
+            } else {
+                builder
+            };
+            let servo = builder
                 .preferences(preferences)
                 .event_loop_waker(Box::new(Wake {
                     proxy: proxy.clone(),
@@ -563,6 +585,11 @@ impl Page {
         });
         let servo = engine.servo.clone();
         let delegate = Rc::new(Delegate {
+            #[cfg(feature = "mse")]
+            block_ads: launch.slot != 0 && ad_block::enabled_for(&url),
+            #[cfg(feature = "mse")]
+            autoplay: launch.slot != 0
+                && std::env::var("WEBRUST2_SMART_AUTOPLAY").as_deref() == Ok("1"),
             slot: launch.slot,
             window,
             proxy,
@@ -590,31 +617,40 @@ impl Page {
             .hidpi_scale_factor(Scale::new(delegate.window.scale_factor() as f32))
             .delegate(delegate.clone());
         #[cfg(feature = "mse")]
-        let builder = if launch.muted || launch.diagnostics {
-            // Servo 0.9 has no per-WebView mute method. Keep the DOM state
-            // consistent with the backend mute for newly started media.
-            let content = Rc::new(servo::UserContentManager::new(&servo));
-            if let Some(script) = launch.frame_script {
-                content.add_script(Rc::new(servo::UserScript::new(script, None)));
-            }
-            if launch.diagnostics {
-                content.add_script(Rc::new(servo::UserScript::from(include_str!(
-                    "probe_issues.js"
-                ))));
-            }
-            if launch.muted {
-                content.add_script(Rc::new(servo::UserScript::from(
-                    r#"for (const name of ["loadstart", "play"]) {
+        let builder =
+            if launch.muted || launch.diagnostics || delegate.autoplay || delegate.block_ads {
+                // Servo 0.9 has no per-WebView mute method. Keep the DOM state
+                // consistent with the backend mute for newly started media.
+                let content = Rc::new(servo::UserContentManager::new(&servo));
+                if delegate.autoplay {
+                    content.add_script(Rc::new(servo::UserScript::from(include_str!(
+                        "x_autoplay.js"
+                    ))));
+                }
+                if delegate.block_ads {
+                    ad_block::add_timeline_filter(&content);
+                }
+                if let Some(script) = launch.frame_script {
+                    content.add_script(Rc::new(servo::UserScript::new(script, None)));
+                }
+                if launch.diagnostics {
+                    content.add_script(Rc::new(servo::UserScript::from(include_str!(
+                        "probe_issues.js"
+                    ))));
+                }
+                if launch.muted {
+                    content.add_script(Rc::new(servo::UserScript::from(
+                        r#"for (const name of ["loadstart", "play"]) {
                     document.addEventListener(name, event => {
                         if (event.target instanceof HTMLMediaElement) event.target.muted = true;
                     }, true);
                 }"#,
-                )));
-            }
-            builder.user_content_manager(content)
-        } else {
-            builder
-        };
+                    )));
+                }
+                builder.user_content_manager(content)
+            } else {
+                builder
+            };
         let view = builder.build();
         let page = Self {
             view,
@@ -683,6 +719,19 @@ impl Page {
         self.delegate.window.is_visible() != Some(false)
     }
 
+    #[cfg(feature = "mse")]
+    fn sync_media_visibility(&self) {
+        if self.delegate.autoplay {
+            self.view.evaluate_javascript(
+                if self.delegate.visible.get() {
+                    "document[Symbol.for('webrust2.xAutoplay')]?.setVisible(true)"
+                } else {
+                    "document[Symbol.for('webrust2.xAutoplay')]?.setVisible(false)"
+                },
+                |_| {},
+            );
+        }
+    }
     fn update_surface(&self, size: PhysicalSize<u32>) {
         // A minimized Win32 window can retain nonzero dimensions. Check IsIconic
         // through winit on lifecycle events, never on every animation tick.
@@ -692,15 +741,14 @@ impl Page {
             && size.height != 0
             && self.delegate.window.is_minimized() != Some(true);
         let was_visible = self.delegate.visible.replace(visible);
+        #[cfg(feature = "mse")]
+        if was_visible != visible {
+            self.sync_media_visibility();
+        }
         if !visible {
             if was_visible {
                 self.delegate.redraw_pending.set(false);
-                // An unvisited pooled view already owns a private offscreen scene.
-                // Keep its root pipeline ready until first selection, but never
-                // paint or present it to the shared window while hidden.
-                if self.target.is_none() || self.activated.get().is_some() {
-                    self.view.hide();
-                }
+                self.view.hide();
                 self.view.set_focused(false);
                 self.hidden_since.set(Some(Instant::now()));
             }
@@ -898,6 +946,17 @@ impl ApplicationHandler<Signal> for App {
                 }
             }
             #[cfg(all(windows, feature = "mse"))]
+            Signal::NavigateTab(slot, url) => {
+                if let Some(page) = self
+                    .pages
+                    .iter_mut()
+                    .find(|page| page.delegate.slot == slot)
+                {
+                    page.view.load(url);
+                    page.reported_load = false;
+                }
+            }
+            #[cfg(all(windows, feature = "mse"))]
             Signal::CloseTab(slot) => {
                 self.pages.retain(|page| page.delegate.slot != slot);
             }
@@ -956,6 +1015,14 @@ impl ApplicationHandler<Signal> for App {
         for page in &self.pages {
             if page.lean && page.selected() != page.delegate.visible.get() {
                 page.update_surface(page.delegate.window.inner_size());
+            }
+        }
+        let now = Instant::now();
+        for page in &mut self.pages {
+            if !page.delegate.visible.get() {
+                page.input.cancel_scroll();
+            } else if let Some(frame) = page.input.take_scroll_frame(now) {
+                page.view.notify_input_event(frame);
             }
         }
         engine.servo.spin_event_loop();
@@ -1029,6 +1096,7 @@ impl ApplicationHandler<Signal> for App {
                         .url()
                         .is_some_and(|u| u.scheme() == "https" && u.host_str() == Some("x.com"))
                 {
+                    page.sync_media_visibility();
                     page.reported_load = tab_pipe::mark_loaded(&page.delegate.window);
                 }
             }
@@ -1061,6 +1129,9 @@ impl ApplicationHandler<Signal> for App {
             let next = page
                 .usage
                 .poll(&page.delegate.window, page.delegate.visible.get(), next);
+            if let Some(at) = page.input.scroll_deadline() {
+                earliest = Some(earliest.map_or(at, |t| t.min(at)));
+            }
             if let Some(at) = next {
                 earliest = Some(earliest.map_or(at, |t| t.min(at)));
             }

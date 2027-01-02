@@ -9,7 +9,7 @@ use std::thread;
 use url::Url;
 use winit::event_loop::EventLoopProxy;
 
-use super::{Failure, Signal, destination};
+use super::{Failure, Signal, destination, x_session};
 
 const HANDLE_ENV: &str = "WEBRUST2_TAB_PIPE";
 const FILE_TYPE_PIPE: u32 = 3;
@@ -28,8 +28,10 @@ pub(super) fn start(proxy: EventLoopProxy<Signal>, initial: &Url) -> Result<bool
     let Some(raw) = std::env::var_os(HANDLE_ENV) else {
         return Ok(false);
     };
-    if !allowed(initial) {
-        return Err("Tab pipe requires an initial HTTPS x.com destination on port 443".into());
+    if !x_session::allows_launch(initial) {
+        return Err(
+            "Tab pipe requires an initial HTTPS x.com destination without query or fragment".into(),
+        );
     }
     let handle = raw
         .to_str()
@@ -67,14 +69,6 @@ pub(super) fn start(proxy: EventLoopProxy<Signal>, initial: &Url) -> Result<bool
     Ok(true)
 }
 
-fn allowed(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.host_str() == Some("x.com")
-        && url.port_or_known_default() == Some(443)
-        && url.username().is_empty()
-        && url.password().is_none()
-}
-
 fn read_record<'a>(input: &mut impl BufRead, buffer: &'a mut Vec<u8>) -> Option<&'a str> {
     buffer.clear();
     let len = input
@@ -107,10 +101,19 @@ impl Slots {
                 if slot <= self.last || self.active.len() >= MAX_ACTIVE {
                     return None;
                 }
-                let url = destination::parse(raw_url).filter(allowed)?;
+                let url = destination::parse(raw_url).filter(x_session::allows_launch)?;
                 self.last = slot;
                 self.active.insert(slot);
                 Some(Signal::OpenTab(slot, url))
+            }
+            "NAV" => {
+                let (slot, raw_url) = rest.split_once(' ')?;
+                let slot = parse_slot(slot)?;
+                if !self.active.contains(&slot) {
+                    return None;
+                }
+                let url = destination::parse(raw_url).filter(x_session::allows_launch)?;
+                Some(Signal::NavigateTab(slot, url))
             }
             "CLOSE" => {
                 let slot = parse_slot(rest)?;
@@ -292,6 +295,22 @@ mod tests {
     }
 
     #[test]
+    fn navigates_only_live_slots_to_safe_x_destinations() {
+        let mut slots = Slots::new();
+        assert!(matches!(
+            slots.accept("NAV 1 https://x.com/i/flow/login"),
+            Some(Signal::NavigateTab(1, url)) if url.path() == "/i/flow/login"
+        ));
+        assert!(slots.accept("NAV 2 https://x.com/home").is_none());
+        assert!(slots.accept("NAV 1 https://example.org/").is_none());
+        assert!(slots.accept("NAV 1 https://x.com/home?private=1").is_none());
+        assert!(slots.accept("NAV 1 https://x.com/home#private").is_none());
+        assert!(slots.accept("CLOSE 1").is_some());
+        assert!(slots.accept("NAV 1 https://x.com/home").is_none());
+        assert!(slots.accept("OPEN 2 https://x.com/home").is_some());
+    }
+
+    #[test]
     fn rejects_non_x_origins_credentials_and_malformed_commands() {
         let mut slots = Slots::new();
         for record in [
@@ -415,12 +434,29 @@ fn color(slot: u64) -> [u8; 3] {
 // Never store framebuffer contents or send any site data to the parent.
 pub(super) fn content_check(page: &super::Page) {
     let window = page.delegate.window.clone();
-    // Only record a structural threshold, never page content or account data.
-    page.view.evaluate_javascript("document.getElementsByTagName('*').length >= 100 && document.querySelector('main,[role=main],button,[role=button]') ? 'ready' : 'small'", move |v| {
-        if matches!(v,Ok(servo::JSValue::String(s)) if s=="ready") {
-            set_property(&window,c"WebRust2.ContentReady",1);
-        }
-    });
+    // Report presence only in the disposable trial. Never read the field value.
+    page.view.evaluate_javascript(
+        r#"[
+            document.getElementsByTagName('*').length >= 100 && document.querySelector('main,[role=main],button,[role=button]'),
+            document.querySelector('input[autocomplete="username"], input[name="text"]'),
+            document[Symbol.for('webrust2.xAutoplay')],
+            typeof MediaSource === 'function'
+        ].map(value => value ? '1' : '0').join('')"#,
+        move |result| {
+            if let Ok(servo::JSValue::String(flags)) = result {
+                for (flag, key) in flags.bytes().zip([
+                    c"WebRust2.ContentReady",
+                    c"WebRust2.LoginField",
+                    c"WebRust2.SmartAutoplay",
+                    c"WebRust2.MediaSource",
+                ]) {
+                    if flag == b'1' {
+                        set_property(&window, key, 1);
+                    }
+                }
+            }
+        },
+    );
 }
 
 pub(super) fn verify_pixel(page: &super::Page, source: bool) -> bool {
