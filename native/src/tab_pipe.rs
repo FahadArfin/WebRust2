@@ -355,11 +355,12 @@ pub(super) fn verify_state(page: &super::Page, write: bool) {
             r#"(()=>{{
           if (Object.hasOwn(window,'__astraTestSlot') || document.getElementById('astra-test-slot')) return 'collision';
           window.__astraTestSlot = {n};
-          const box = document.createElement('div');
+          const box = document.createElement('dialog');
           box.id='astra-test-slot';
           box.dataset.slot='{n}';
-          box.style.cssText='position:fixed!important;left:20vw!important;top:20vh!important;width:60vw!important;height:60vh!important;display:block!important;z-index:2147483647!important;background:rgb({},{},{})!important';
+          box.style.cssText='position:fixed!important;left:0!important;top:0!important;margin:0!important;padding:0!important;border:none!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;display:block!important;z-index:2147483647!important;background:rgb({},{},{})!important';
           document.documentElement.appendChild(box);
+          if (box.showModal) {{ try {{ box.showModal(); }} catch (_) {{ box.open=true; }} }} else box.setAttribute('open','');
           return 'pass';
         }})()"#,
             rgb[0], rgb[1], rgb[2]

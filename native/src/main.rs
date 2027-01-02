@@ -978,6 +978,13 @@ impl ApplicationHandler<Signal> for App {
                     }
                 }
                 if page.headless_trial
+                    && page.phase == 2
+                    && !page.pixel_pass
+                    && page.delegate.visible.get()
+                {
+                    page.delegate.redraw_pending.set(true);
+                }
+                if page.headless_trial
                     && page.delegate.visible.get()
                     && page.delegate.redraw_pending.get()
                 {
