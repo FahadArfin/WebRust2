@@ -7255,8 +7255,10 @@ index 12b3b0b9fbda8cf97afac09bc4bd860f5f2fa819..05597316e140a7083ab2865af946af1a
      // Step 1: Let request be fetchParam's request.
      let request = &mut fetch_params.request;
 +    // The tab host's delegate does not see redirect targets or every
-+    // embedder-initiated load. Check each navigation before resource loading.
-+    if request.mode == RequestMode::Navigate && std::env::var_os("WEBRUST2_TAB_PIPE").is_some() {
++    // embedder-initiated load. Check the destination before URL upgrades.
++    let tab_navigation_blocked = if request.mode == RequestMode::Navigate &&
++        std::env::var_os("WEBRUST2_TAB_PIPE").is_some()
++    {
 +        let url = request.current_url();
 +        let local_document = matches!(url.as_str(), "about:blank" | "about:srcdoc");
 +        let allowed_origin = url.scheme() == "https" &&
@@ -7264,16 +7266,41 @@ index 12b3b0b9fbda8cf97afac09bc4bd860f5f2fa819..05597316e140a7083ab2865af946af1a
 +            url.port_or_known_default() == Some(443) &&
 +            url.username().is_empty() &&
 +            url.password().is_none();
-+        if !local_document && !allowed_origin {
-+            return Response::network_error(NetworkError::ResourceLoadError(
-+                "Navigation is outside the shared tab host's origin".to_owned(),
-+            ));
-+        }
-+    }
++        !local_document && !allowed_origin
++    } else {
++        false
++    };
      send_early_httprequest_to_devtools(request, context);
      // Step 2: Let response be null.
      let mut response = None;
-@@ -923,6 +952,10 @@ async fn wait_for_response(
+@@ -550,13 +579,19 @@ pub async fn main_fetch(
+     let current_url = request.current_url();
+     let current_scheme = current_url.scheme();
+ 
+-    // Intercept the request and maybe override the response.
+-    context
+-        .request_interceptor
+-        .lock()
+-        .await
+-        .intercept_request(request, &mut response, &fetch_params.timing_info)
+-        .await;
++    if tab_navigation_blocked {
++        response = Some(Response::network_error(NetworkError::ResourceLoadError(
++            "Navigation is outside the shared tab host's origin".to_owned(),
++        )));
++    } else {
++        // Intercept the request and maybe override the response.
++        context
++            .request_interceptor
++            .lock()
++            .await
++            .intercept_request(request, &mut response, &fetch_params.timing_info)
++            .await;
++    }
+ 
+     let mut response = match response {
+         Some(response) => response,
+@@ -923,6 +958,10 @@ async fn wait_for_response(
                      }
                      target.process_response_chunk(request, bytes);
                  },
