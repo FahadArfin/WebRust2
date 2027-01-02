@@ -7202,7 +7202,7 @@ index 3ebfbd422a8f1696b0f5890641888429e0e9baa9..638615b50302bb8bd639efa85590d186
              )
          } else {
 diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
-index 12b3b0b9fbda8cf97afac09bc4bd860f5f2fa819..314f7bf04446ada965b6c120da6509c3ed7417e6 100644
+index 12b3b0b9fbda8cf97afac09bc4bd860f5f2fa819..a98afeae2c5576ee4b86424b3825fe59caa20d23 100644
 --- a/components/net/fetch/methods.rs
 +++ b/components/net/fetch/methods.rs
 @@ -43,6 +43,7 @@ use servo_base::generic_channel::CallbackSetter;
