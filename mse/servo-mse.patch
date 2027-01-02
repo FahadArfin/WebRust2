@@ -8610,14 +8610,17 @@ index d8c298c7c93b8ae6d719e17ab782cc8444861251..317c1092d06db5a3f1756f1073db9a50
              }
          }
 diff --git a/components/paint/painter.rs b/components/paint/painter.rs
-index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe648dea6f39 100644
+index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbabf099d8e2 100644
 --- a/components/paint/painter.rs
 +++ b/components/paint/painter.rs
-@@ -91,6 +91,11 @@
+@@ -91,6 +91,14 @@ pub(crate) struct Painter {
  
      /// The number of frames pending to receive from WebRender.
      pub(crate) pending_frames: Cell<usize>,
 +    /// A visible native video image changed after the last requested frame.
++    trim_background: bool,
++    hidden_at: Option<std::time::Instant>,
++    drain_updates: u8,
 +    native_video_frame_pending: Cell<bool>,
 +    // Track a single dirty slot when possible. Several dirty slots use the
 +    // ordinary follow-up so one image can never suppress another's update.
@@ -8625,16 +8628,67 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe64
  
      /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
      refresh_driver: Rc<BaseRefreshDriver>,
-@@ -283,6 +288,8 @@
+@@ -230,6 +238,14 @@ impl Painter {
+                 .expect("Unable to initialize WebRender worker pool."),
+         ));
+ 
++        let trim_background = std::env::var_os("WEBRUST2_TAB_PIPE").is_some()
++            && std::env::var("WEBRUST2_TAB_MEMORY").as_deref() != Ok("baseline");
++        let mut atlas = webrender::TextureCacheConfig::DEFAULT;
++        if trim_background {
++            atlas.color8_linear_texture_size = 1024;
++            atlas.color8_glyph_texture_size = 1024;
++            atlas.alpha8_glyph_texture_size = 1024;
++        }
+         let painter_id = PainterId::next();
+         let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
+             webrender_gl.clone(),
+@@ -250,6 +266,8 @@ impl Painter {
+                 enable_aa: pref!(gfx_text_antialiasing_enabled),
+                 enable_subpixel_aa: pref!(gfx_subpixel_text_antialiasing_enabled),
+                 allow_texture_swizzling: pref!(gfx_texture_swizzling_enabled),
++                texture_cache_config: atlas,
++                picture_tile_size: trim_background.then(|| webrender_api::units::DeviceIntSize::new(512, 256)),
+                 enable_dithering: true,
+                 clear_color,
+                 upload_method,
+@@ -283,6 +301,11 @@ impl Painter {
              rendering_context,
              needs_repaint: Cell::default(),
              pending_frames: Default::default(),
++            trim_background,
++            hidden_at: None,
++            drain_updates: 0,
 +            native_video_frame_pending: Cell::new(false),
 +            native_video_pending_image: Cell::new(None),
              screenshot_taker: Default::default(),
              refresh_driver,
              animation_refresh_driver_observer,
-@@ -410,6 +417,10 @@
+@@ -312,6 +335,23 @@ impl Painter {
+     }
+ 
+     pub(crate) fn perform_updates(&mut self) {
++        // Only reclaim a wholly hidden painter. Keep the view, JS realm,
++        // viewport and display list alive. A quick return cancels eviction.
++        if self.hidden_at.is_some_and(|t| t.elapsed().as_millis() >= 450) {
++            self.hidden_at = None;
++            if self.webview_renderers.values().all(|view| view.hidden()) {
++                self.webrender_api.notify_memory_pressure();
++                // The backend posts texture deletions asynchronously. Hidden
++                // views never call render(), so drain without presenting.
++                self.drain_updates = 3;
++            }
++        }
++        if self.drain_updates > 0 && self.rendering_context.make_current().is_ok() {
++            self.drain_updates -= 1;
++            if let Some(renderer) = self.webrender_renderer.as_mut() {
++                renderer.update();
++            }
++        }
+         let mut need_zoom = false;
+         let scroll_offset_updates: Vec<_> = self
+             .webview_renderers
+@@ -410,6 +450,10 @@ impl Painter {
  
      #[servo_tracing::instrument(skip_all)]
      pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
@@ -8645,7 +8699,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe64
          let refresh_driver = self.refresh_driver.clone();
          let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
  
-@@ -420,7 +431,7 @@
+@@ -420,7 +464,7 @@ impl Painter {
  
          self.rendering_context.prepare_for_rendering();
  
@@ -8654,7 +8708,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe64
              ProfilerCategory::Painting,
              None,
              time_profiler_channel.clone(),
-@@ -434,7 +445,9 @@
+@@ -434,7 +478,9 @@ impl Painter {
                  self.clear_background();
                  if let Some(renderer) = self.webrender_renderer.as_mut() {
                      let size = self.rendering_context.size2d().to_i32();
@@ -8665,7 +8719,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe64
                  }
              }
          );
-@@ -447,8 +460,23 @@
+@@ -447,8 +493,23 @@ impl Painter {
              self.set_needs_repaint(RepaintReason::FrameStart);
          }
  
@@ -8689,7 +8743,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe64
      }
  
      fn clear_background(&self) {
-@@ -610,6 +638,30 @@
+@@ -610,6 +671,30 @@ impl Painter {
      pub(crate) fn generate_frame(&self, transaction: &mut Transaction, reason: RenderReasons) {
          transaction.generate_frame(0, true /* present */, false /* tracked */, reason);
          self.pending_frames.set(self.pending_frames.get() + 1);
@@ -8720,7 +8774,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe64
      }
  
      pub(crate) fn hit_test_at_point_with_api_and_document(
-@@ -841,8 +893,15 @@
+@@ -841,8 +926,15 @@ impl Painter {
      }
  
      pub(crate) fn report_memory(&self) -> MemoryReport {
@@ -8738,7 +8792,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe64
      }
  
      pub(crate) fn change_running_animations_state(
-@@ -1185,6 +1244,24 @@
+@@ -1185,6 +1277,24 @@ impl Painter {
                      }
                      txn.update_image(key, desc, data.into(), &DirtyRect::All)
                  },
@@ -8763,7 +8817,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe64
                  ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
                      let Some(image) = self.animation_image_cache.get(&image_key) else {
                          error!("Could not find image key in image cache.");
-@@ -1213,6 +1290,8 @@
+@@ -1213,6 +1323,8 @@ impl Painter {
  
              self.screenshot_taker
                  .prepare_screenshot_requests_for_render(&*self);
@@ -8772,7 +8826,18 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe64
          }
  
          self.send_transaction(txn);
-@@ -1551,7 +1630,7 @@
+@@ -1359,6 +1471,10 @@ impl Painter {
+         if !webview_renderer.set_hidden(hidden) {
+             return Ok(());
+         }
++        if self.trim_background {
++            self.hidden_at = hidden.then(std::time::Instant::now);
++            self.drain_updates = 0;
++        }
+         self.send_root_pipeline_display_list();
+         Ok(())
+     }
+@@ -1551,7 +1667,7 @@ impl Painter {
          }
      }
  
@@ -8781,7 +8846,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe64
          if repaint_needed {
              self.refresh_cursor()
          }
-@@ -1567,6 +1646,10 @@
+@@ -1567,6 +1683,10 @@ impl Painter {
              self.screenshot_taker
                  .maybe_trigger_paint_for_screenshot(self);
          }
@@ -8792,12 +8857,10 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe64
      }
  
      pub(crate) fn webviews_needing_repaint(&self) -> Vec<WebViewId> {
-@@ -1589,6 +1672,19 @@
-             .map(|renderer| renderer.scroll_trees_memory_usage(ops))
-             .sum::<usize>()
+@@ -1591,6 +1711,19 @@ impl Painter {
      }
-+}
-+
+ }
+ 
 +fn native_video_paint_cadence_enabled() -> bool {
 +    #[cfg(windows)]
 +    {
@@ -8809,9 +8872,11 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e4fec3c340a8b7f6f58ad6de5b56fe64
 +    }
 +    #[cfg(not(windows))]
 +    false
- }
- 
++}
++
  /// A struct that is reponsible for delaying frame requests until all new canvas images
+ /// for a particular "update the rendering" call in the `ScriptThread` have been
+ /// sent to WebRender.
 diff --git a/components/script/dom/fetch/response.rs b/components/script/dom/fetch/response.rs
 index e1850c22cefd2d81a0a685469a71fbb18c0f11af..0afcb4d84f76f00d20b8ce6b9c622aef58507f34 100644
 --- a/components/script/dom/fetch/response.rs
