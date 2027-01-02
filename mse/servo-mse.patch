@@ -8610,7 +8610,7 @@ index d8c298c7c93b8ae6d719e17ab782cc8444861251..317c1092d06db5a3f1756f1073db9a50
              }
          }
 diff --git a/components/paint/painter.rs b/components/paint/painter.rs
-index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbabf099d8e2 100644
+index 4a4ba11416da9d4bc7405817a45f54de5cd25715..0ae28238f50ea88026db0d1564fffa9996a9715f 100644
 --- a/components/paint/painter.rs
 +++ b/components/paint/painter.rs
 @@ -91,6 +91,14 @@ pub(crate) struct Painter {
@@ -8628,7 +8628,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
  
      /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
      refresh_driver: Rc<BaseRefreshDriver>,
-@@ -230,6 +238,14 @@ impl Painter {
+@@ -230,6 +238,15 @@ impl Painter {
                  .expect("Unable to initialize WebRender worker pool."),
          ));
  
@@ -8636,14 +8636,15 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
 +            && std::env::var("WEBRUST2_TAB_MEMORY").as_deref() != Ok("baseline");
 +        let mut atlas = webrender::TextureCacheConfig::DEFAULT;
 +        if trim_background {
-+            atlas.color8_linear_texture_size = 1024;
-+            atlas.color8_glyph_texture_size = 1024;
-+            atlas.alpha8_glyph_texture_size = 1024;
++            atlas.color8_linear_texture_size = 512;
++            atlas.alpha8_texture_size = 512;
++            atlas.color8_glyph_texture_size = 512;
++            atlas.alpha8_glyph_texture_size = 512;
 +        }
          let painter_id = PainterId::next();
          let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
              webrender_gl.clone(),
-@@ -250,6 +266,8 @@ impl Painter {
+@@ -250,6 +267,8 @@ impl Painter {
                  enable_aa: pref!(gfx_text_antialiasing_enabled),
                  enable_subpixel_aa: pref!(gfx_subpixel_text_antialiasing_enabled),
                  allow_texture_swizzling: pref!(gfx_texture_swizzling_enabled),
@@ -8652,7 +8653,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
                  enable_dithering: true,
                  clear_color,
                  upload_method,
-@@ -283,6 +301,11 @@ impl Painter {
+@@ -283,6 +302,11 @@ impl Painter {
              rendering_context,
              needs_repaint: Cell::default(),
              pending_frames: Default::default(),
@@ -8664,7 +8665,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
              screenshot_taker: Default::default(),
              refresh_driver,
              animation_refresh_driver_observer,
-@@ -312,6 +335,23 @@ impl Painter {
+@@ -312,6 +336,23 @@ impl Painter {
      }
  
      pub(crate) fn perform_updates(&mut self) {
@@ -8688,7 +8689,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
          let mut need_zoom = false;
          let scroll_offset_updates: Vec<_> = self
              .webview_renderers
-@@ -410,6 +450,10 @@ impl Painter {
+@@ -410,6 +451,10 @@ impl Painter {
  
      #[servo_tracing::instrument(skip_all)]
      pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
@@ -8699,7 +8700,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
          let refresh_driver = self.refresh_driver.clone();
          let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
  
-@@ -420,7 +464,7 @@ impl Painter {
+@@ -420,7 +465,7 @@ impl Painter {
  
          self.rendering_context.prepare_for_rendering();
  
@@ -8708,7 +8709,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
              ProfilerCategory::Painting,
              None,
              time_profiler_channel.clone(),
-@@ -434,7 +478,9 @@ impl Painter {
+@@ -434,7 +479,9 @@ impl Painter {
                  self.clear_background();
                  if let Some(renderer) = self.webrender_renderer.as_mut() {
                      let size = self.rendering_context.size2d().to_i32();
@@ -8719,7 +8720,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
                  }
              }
          );
-@@ -447,8 +493,23 @@ impl Painter {
+@@ -447,8 +494,23 @@ impl Painter {
              self.set_needs_repaint(RepaintReason::FrameStart);
          }
  
@@ -8743,7 +8744,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
      }
  
      fn clear_background(&self) {
-@@ -610,6 +671,30 @@ impl Painter {
+@@ -610,6 +672,30 @@ impl Painter {
      pub(crate) fn generate_frame(&self, transaction: &mut Transaction, reason: RenderReasons) {
          transaction.generate_frame(0, true /* present */, false /* tracked */, reason);
          self.pending_frames.set(self.pending_frames.get() + 1);
@@ -8774,7 +8775,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
      }
  
      pub(crate) fn hit_test_at_point_with_api_and_document(
-@@ -841,8 +926,15 @@ impl Painter {
+@@ -841,8 +927,15 @@ impl Painter {
      }
  
      pub(crate) fn report_memory(&self) -> MemoryReport {
@@ -8792,7 +8793,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
      }
  
      pub(crate) fn change_running_animations_state(
-@@ -1185,6 +1277,24 @@ impl Painter {
+@@ -1185,6 +1278,24 @@ impl Painter {
                      }
                      txn.update_image(key, desc, data.into(), &DirtyRect::All)
                  },
@@ -8817,7 +8818,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
                  ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
                      let Some(image) = self.animation_image_cache.get(&image_key) else {
                          error!("Could not find image key in image cache.");
-@@ -1213,6 +1323,8 @@ impl Painter {
+@@ -1213,6 +1324,8 @@ impl Painter {
  
              self.screenshot_taker
                  .prepare_screenshot_requests_for_render(&*self);
@@ -8826,7 +8827,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
          }
  
          self.send_transaction(txn);
-@@ -1359,6 +1471,10 @@ impl Painter {
+@@ -1359,6 +1472,10 @@ impl Painter {
          if !webview_renderer.set_hidden(hidden) {
              return Ok(());
          }
@@ -8837,7 +8838,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
          self.send_root_pipeline_display_list();
          Ok(())
      }
-@@ -1551,7 +1667,7 @@ impl Painter {
+@@ -1551,7 +1668,7 @@ impl Painter {
          }
      }
  
@@ -8846,7 +8847,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
          if repaint_needed {
              self.refresh_cursor()
          }
-@@ -1567,6 +1683,10 @@ impl Painter {
+@@ -1567,6 +1684,10 @@ impl Painter {
              self.screenshot_taker
                  .maybe_trigger_paint_for_screenshot(self);
          }
@@ -8857,7 +8858,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..acfa053956de78a1dbe419d56cc9cbab
      }
  
      pub(crate) fn webviews_needing_repaint(&self) -> Vec<WebViewId> {
-@@ -1591,6 +1711,19 @@ impl Painter {
+@@ -1591,6 +1712,19 @@ impl Painter {
      }
  }
  
@@ -11874,7 +11875,7 @@ index d5903710b60cff3664b7a3f2b093b3ee8e33e9ca..41466a500ffe1d1cca24918d43f5aba6
  pub(crate) use script_bindings::reflector::{DomObject, MutDomObject, Reflector};
  
 diff --git a/components/script/runtime/script_runtime.rs b/components/script/runtime/script_runtime.rs
-index df0f992f4e599b915b1371467c0a3ff9586497bc..27caf72edacd824079ee8798c7f1c2c68415d7d6 100644
+index df0f992f4e599b915b1371467c0a3ff9586497bc..f0fc2b2035b4e545c39005540a5997f0dbe6ca4b 100644
 --- a/components/script/runtime/script_runtime.rs
 +++ b/components/script/runtime/script_runtime.rs
 @@ -16,7 +16,10 @@ use std::ops::{Deref, DerefMut};
@@ -11905,7 +11906,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..27caf72edacd824079ee8798c7f1c2c6
      SetPromiseRejectionTrackerCallback, SetUpEventLoopDispatch,
  };
  use js::rust::{
-@@ -545,6 +549,80 @@ struct RuntimeCallbackData {
+@@ -545,6 +549,81 @@ struct RuntimeCallbackData {
      script_thread: Option<Weak<ScriptThread>>,
  }
  
@@ -11978,6 +11979,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..27caf72edacd824079ee8798c7f1c2c6
 +}
 +
 +struct StartupGc {
++    settled: Cell<bool>,
 +    page_load: bool,
 +    eligible_at: Instant,
 +    elapsed: Cell<Option<Duration>>,
@@ -11986,7 +11988,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..27caf72edacd824079ee8798c7f1c2c6
  #[derive(JSTraceable, MallocSizeOf)]
  pub(crate) struct Runtime {
      #[ignore_malloc_size_of = "Type from mozjs"]
-@@ -552,9 +630,81 @@ pub(crate) struct Runtime {
+@@ -552,9 +631,87 @@ pub(crate) struct Runtime {
      job_queue: JobQueue,
      /// The data that is set on the SpiderMonkey runtime callbacks as a pointer.
      runtime_callback_data: Box<RuntimeCallbackData>,
@@ -12002,7 +12004,12 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..27caf72edacd824079ee8798c7f1c2c6
 +        let Some(startup_gc) = &self.startup_gc else {
 +            return;
 +        };
-+        if startup_gc.elapsed.get().is_some() {
++        // A pooled script loop can still be parsing the other documents
++        // at its first collection. Permit one final staggered idle reclaim.
++        let second = startup_gc.elapsed.get().is_some();
++        if second && (!startup_gc.page_load || startup_gc.settled.get()
++            || startup_gc.eligible_at.elapsed() < Duration::from_secs(16)
++            || std::env::var_os("WEBRUST2_TAB_POOL").is_none()) {
 +            return;
 +        }
 +        // Ordinary page loads need not play a video. Schedule their single
@@ -12049,6 +12056,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..27caf72edacd824079ee8798c7f1c2c6
 +            PrepareForFullGC(cx);
 +            NonIncrementalGC(cx, GCOptions::Shrink, GCReason::API);
 +            let finished = Instant::now();
++            startup_gc.settled.set(second);
 +            startup_gc.elapsed.set(Some(finished.duration_since(start)));
 +            *last_collection = Some(finished);
 +            #[cfg(windows)]
@@ -12068,7 +12076,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..27caf72edacd824079ee8798c7f1c2c6
      /// Create a new runtime, optionally with the given [`SendableTaskSource`] for networking.
      ///
      /// # Safety
-@@ -850,6 +1000,14 @@ impl Runtime {
+@@ -850,6 +1007,14 @@ impl Runtime {
              if let Some(val) = in_range(pref!(js_mem_gc_malloc_threshold_base_mb), 0, 10_000) {
                  JS_SetGCParameter(cx, JSGCParamKey::JSGC_MALLOC_THRESHOLD_BASE, val as u32);
              }
@@ -12083,11 +12091,12 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..27caf72edacd824079ee8798c7f1c2c6
              if let Some(val) = in_range(pref!(js_mem_gc_urgent_threshold_mb), 0, 10_000) {
                  JS_SetGCParameter(cx, JSGCParamKey::JSGC_URGENT_THRESHOLD_MB, val as u32);
              }
-@@ -858,6 +1016,11 @@ impl Runtime {
+@@ -858,6 +1023,12 @@ impl Runtime {
              rt: runtime,
              job_queue,
              runtime_callback_data: unsafe { Box::from_raw(runtime_callback_data) },
 +            startup_gc: pref!(js_mem_gc_shrink_after_playback).then(|| StartupGc {
++                settled: Cell::new(false),
 +                page_load: std::env::var_os("WEBRUST2_TAB_PIPE").is_some(),
 +                eligible_at: Instant::now() + STARTUP_GC_MIN_RUNTIME_AGE,
 +                elapsed: Cell::new(None),
@@ -12095,7 +12104,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..27caf72edacd824079ee8798c7f1c2c6
          }
      }
  
-@@ -1119,9 +1282,20 @@ pub(crate) fn compute_size(
+@@ -1119,9 +1290,20 @@ pub(crate) fn compute_size(
  pub(crate) fn get_reports(
      cx: &mut JSContext,
      path_seg: String,
@@ -12116,7 +12125,7 @@ index df0f992f4e599b915b1371467c0a3ff9586497bc..27caf72edacd824079ee8798c7f1c2c6
      MALLOC_SIZE_OF_OPS.with(|ops_tls| ops_tls.set(ops));
      ALREADY_COMPUTED_OBJECTS.with(|objects| {
          *objects.borrow_mut() = already_computed_objects;
-@@ -1176,6 +1350,24 @@ pub(crate) fn get_reports(
+@@ -1176,6 +1358,24 @@ pub(crate) fn get_reports(
          sizes.0.clear();
      });
  

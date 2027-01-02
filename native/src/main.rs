@@ -298,6 +298,7 @@ struct Page {
     phase: u8,
     created: Instant,
     pixel_pass: bool,
+    content_checked: bool,
     lean: bool,
     #[cfg(feature = "mse")]
     embed: Option<servo::UrlRequest>,
@@ -630,6 +631,7 @@ impl Page {
             phase: 0,
             created: Instant::now(),
             pixel_pass: false,
+            content_checked: false,
             lean,
             #[cfg(feature = "mse")]
             embed,
@@ -727,6 +729,14 @@ impl Page {
                         let Some(blit) = buffer.render_to_parent_callback() else {
                             return;
                         };
+                        #[cfg(all(windows, feature = "mse"))]
+                        if self.phase == 2 && !self.pixel_pass {
+                            tab_pipe::verify_pixel(self, true);
+                        }
+                        // Servo's parent callback clears the currently bound
+                        // target before it binds READ and DRAW. Preserve the
+                        // source framebuffer by binding the window first.
+                        self.context.prepare_for_rendering();
                         blit(
                             &self.context.glow_gl_api(),
                             euclid::rect(0, 0, size.width as i32, size.height as i32),
@@ -738,7 +748,7 @@ impl Page {
                     }
                     #[cfg(all(windows, feature = "mse"))]
                     if self.phase == 2 && !self.pixel_pass {
-                        self.pixel_pass = tab_pipe::verify_pixel(self);
+                        self.pixel_pass = tab_pipe::verify_pixel(self, false);
                     }
                     self.delegate.window.pre_present_notify();
                     self.context.present();
@@ -948,6 +958,14 @@ impl ApplicationHandler<Signal> for App {
                     if let Some((_, buffer)) = &page.target {
                         buffer.park_backing_store();
                     }
+                }
+                if page.headless_trial
+                    && !page.content_checked
+                    && page.reported_load
+                    && page.created.elapsed() >= Duration::from_secs(23)
+                {
+                    page.content_checked = true;
+                    tab_pipe::content_check(page);
                 }
                 if page.verify && page.reported_load {
                     if page.phase == 0 && page.created.elapsed() >= Duration::from_secs(15) {

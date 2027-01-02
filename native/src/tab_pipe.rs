@@ -358,7 +358,7 @@ pub(super) fn verify_state(page: &super::Page, write: bool) {
           const box = document.createElement('div');
           box.id='astra-test-slot';
           box.dataset.slot='{n}';
-          box.style.cssText='position:fixed!important;inset:30%!important;z-index:2147483647!important;background:rgb({},{},{})!important';
+          box.style.cssText='position:fixed!important;left:20vw!important;top:20vh!important;width:60vw!important;height:60vh!important;display:block!important;z-index:2147483647!important;background:rgb({},{},{})!important';
           document.documentElement.appendChild(box);
           return 'pass';
         }})()"#,
@@ -395,13 +395,28 @@ fn color(slot: u64) -> [u8; 3] {
 
 // Diagnostic profile only. Check the synthetic marker just before presentation.
 // Never store framebuffer contents or send any site data to the parent.
-pub(super) fn verify_pixel(page: &super::Page) -> bool {
+pub(super) fn content_check(page: &super::Page) {
+    let window = page.delegate.window.clone();
+    // Only record a structural threshold, never page content or account data.
+    page.view.evaluate_javascript("document.getElementsByTagName('*').length >= 100 && document.querySelector('main,[role=main],button,[role=button]') ? 'ready' : 'small'", move |v| {
+        if matches!(v,Ok(servo::JSValue::String(s)) if s=="ready") {
+            set_property(&window,c"WebRust2.ContentReady",1);
+        }
+    });
+}
+
+pub(super) fn verify_pixel(page: &super::Page, source: bool) -> bool {
     use servo::RenderingContext;
     let size = page.context.size();
     let x = (size.width / 2) as i32;
     let y = (size.height / 2) as i32;
     let area = euclid::Box2D::new(euclid::point2(x, y), euclid::point2(x + 1, y + 1));
-    let Some(pixel) = page.context.read_to_image(area) else {
+    let data = if source {
+        page.view.rendering_context().read_to_image(area)
+    } else {
+        page.context.read_to_image(area)
+    };
+    let Some(pixel) = data else {
         return false;
     };
     let expected = color(page.delegate.slot);
@@ -411,5 +426,13 @@ pub(super) fn verify_pixel(page: &super::Page) -> bool {
         .iter()
         .zip(expected)
         .all(|(a, b)| a.abs_diff(b) <= 4)
-        && set_property(&page.delegate.window, c"WebRust2.TestPixel", 1)
+        && set_property(
+            &page.delegate.window,
+            if source {
+                c"WebRust2.TestSource"
+            } else {
+                c"WebRust2.TestPixel"
+            },
+            1,
+        )
 }
